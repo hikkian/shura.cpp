@@ -207,6 +207,9 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
             ctx_http.post("/vram/simulate",    ex_wrapper(routes.post_vram_simulate));
         }
     }
+    if (params.vram_test_hooks) {   // SHURA (VRAMLOGIC4): the pause task at an exact position (tests; also without a governor, on the CPU)
+        ctx_http.post("/test/pause",          ex_wrapper(routes.post_test_pause));
+    }
     ctx_http.post("/v1/responses",             ex_wrapper(routes.post_responses_oai));
     ctx_http.post("/responses",                ex_wrapper(routes.post_responses_oai));
     ctx_http.post("/v1/audio/transcriptions",  ex_wrapper(routes.post_transcriptions_oai));
