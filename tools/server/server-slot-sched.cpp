@@ -86,7 +86,8 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     for (auto it = states.begin(); it != states.end(); ++it) {
         const int cur_lcp_len = it->prompt.tokens.get_common_prefix(prompt.tokens);
 
-        if (cur_lcp_len == (int) prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
+        // SHURA (PATCH1): the same tokens under another card set are another state
+        if (cur_lcp_len == (int) prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora) && it->prompt.patch_hash == prompt.patch_hash) {
             SRV_TRC("%s", " - prompt is already in the cache, skipping\n");
             return nullptr;
         }
@@ -111,7 +112,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     for (auto it = states.begin(); it != states.end();) {
         const int len = it->prompt.tokens.get_common_prefix(prompt.tokens);
 
-        if (len == (int) it->prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
+        if (len == (int) it->prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora) && it->prompt.patch_hash == prompt.patch_hash) { // SHURA (PATCH1)
             SRV_TRC(" - removing obsolete cached prompt with length %d\n", len);
 
             it = states.erase(it);
@@ -154,6 +155,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
             /*.tokens      =*/ prompt.tokens.clone(),
             /*.checkpoints =*/ prompt.checkpoints,
             /*.lora        =*/ prompt.lora,
+            /*.patch_hash  =*/ prompt.patch_hash,   // SHURA (PATCH1)
         },
         /*.data   =*/ {
             /*.main =*/ std::move(state_data_tgt),
@@ -166,7 +168,8 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
 
 bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
     // a prompt made with another lora config is cleared before the new one starts, so it counts as empty
-    const bool is_empty = prompt.tokens.empty() || lora_should_clear_cache(prompt.lora, lora_new);
+    // SHURA (PATCH1): a slot state computed with another card set is not a prefix of anything
+    const bool is_empty = prompt.tokens.empty() || lora_should_clear_cache(prompt.lora, lora_new) || prompt.patch_hash != active_patch_hash;
 
     int lcp_best = is_empty ? 0 : prompt.tokens.get_common_prefix(tokens_new);
 
@@ -182,6 +185,10 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         if (lora_should_clear_cache(it->prompt.lora, lora_new)) {
             SRV_TRC("   - prompt with length %7zu, skipping, other lora config\n", it->prompt.tokens.size());
             continue;
+        }
+
+        if (it->prompt.patch_hash != active_patch_hash) {
+            continue;   // SHURA (PATCH1): computed with another card set
         }
 
         const int lcp_cur = it->prompt.tokens.get_common_prefix(tokens_new);

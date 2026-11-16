@@ -97,6 +97,9 @@ struct task_params {
 
     std::map<int, float> lora; // mapping adapter ID -> scale
 
+    std::string patch_set; // SHURA (PATCH1): the card set of the request: card names joined by '+', "" = the base
+    bool patch_exposure = false; // SHURA (PATCH1): count how often the replaced experts are selected (costs decode speed)
+
     std::vector<std::string> antiprompt;
     std::vector<std::string> response_fields;
 
@@ -203,6 +206,8 @@ struct server_task {
         int id_slot;
         std::string filename;
         std::string filepath;
+        bool        has_patch_set = false;   // SHURA (PATCH1): a restore that names its card set switches to it first
+        std::string patch_set;
     };
     slot_action slot_action;
 
