@@ -13819,6 +13819,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+    // the K/V heads are converted to f16 in groups when the copy would be large (INK5): 98304 cells, 8 heads, tile kernel
+    test_cases.emplace_back(new test_flash_attn_ext_rel(98304, 8, GGML_TYPE_Q8_0, false));
+    test_cases.emplace_back(new test_flash_attn_ext_rel(98304, 8, GGML_TYPE_Q4_0, true));
     // the whole cache of 303104 cells: only a single token (the dense-mask variant of a batch would have more than 2^31 elements)
     for (ggml_type tkv : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
         test_cases.emplace_back(new test_flash_attn_ext_rel(303104, 1, tkv, true));

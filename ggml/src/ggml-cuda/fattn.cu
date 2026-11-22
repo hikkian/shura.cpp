@@ -800,21 +800,16 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     return BEST_FATTN_KERNEL_TILE;
 }
 
-size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst) {
-    GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);
+// SHURA (INK5): the f16 copy of a quantized K/V that the tile (and the vec fallback) kernels read, made for a group of K/V heads at a
+// time: the copy of the whole cache would need 1.2 GiB at 300k tokens. A group is a view of the same tensors, its output goes
+// to a small scratch and is copied into dst.
+struct fattn_group_view {
+    ggml_tensor dst, q, k, v, sinks, table;
+};
 
-    const ggml_tensor * Q = dst->src[0];
-    const ggml_tensor * K = dst->src[1];
-    const ggml_tensor * V = dst->src[2];
-
-    GGML_ASSERT(K != nullptr);
-    GGML_ASSERT(V != nullptr);
-
-    const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel(device, dst);
-
-    bool need_f16_K = false;
-    bool need_f16_V = false;
-
+static void fattn_need_f16(best_fattn_kernel kernel, const ggml_tensor * Q, const ggml_tensor * K, const ggml_tensor * V, bool & need_f16_K, bool & need_f16_V) {
+    need_f16_K = false;
+    need_f16_V = false;
     switch (kernel) {
         case BEST_FATTN_KERNEL_TILE:
         case BEST_FATTN_KERNEL_MMA_F16:
@@ -829,6 +824,84 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
         case BEST_FATTN_KERNEL_NONE:
             break;
     }
+}
+
+// number of K/V heads per group, 0: no grouping
+static int fattn_rel_group_heads(int device, const ggml_tensor * dst) {
+    if (!ggml_cuda_fattn_has_rel(dst) || dst->src[0]->ne[3] != 1) {
+        return 0;
+    }
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+    bool nK, nV;
+    fattn_need_f16(ggml_cuda_get_best_fattn_kernel(device, dst), Q, K, V, nK, nV);
+    const size_t bytes = (nK && K->type != GGML_TYPE_F16 ? ggml_nelements(K)*sizeof(half) : 0) +
+                         (nV && V->type != GGML_TYPE_F16 ? ggml_nelements(V)*sizeof(half) : 0);
+    const size_t limit = size_t(256) << 20;
+    if (bytes <= limit || K->ne[2] <= 1) {
+        return 0;
+    }
+    const int64_t nkv = K->ne[2];
+    int64_t G = std::max<int64_t>(1, (int64_t) ((size_t(192) << 20) / (bytes / nkv)));
+    G = std::min(G, nkv);
+    while (nkv % G != 0) {
+        --G;
+    }
+    return G >= nkv ? 0 : (int) G;
+}
+
+static void fattn_make_group(const ggml_tensor * dst, int G, int g, fattn_group_view & o, uintptr_t out_scratch) {
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+    const int64_t gqa = Q->ne[2] / K->ne[2];
+    const int64_t kv0 = (int64_t) g*G;
+    const int64_t q0  = kv0*gqa;
+    const int64_t nqh = G*gqa;
+
+    o.k = *K; o.k.ne[2] = G; o.k.data = (char *) K->data + kv0*K->nb[2];
+    o.v = *V; o.v.ne[2] = G; o.v.data = (char *) V->data + kv0*V->nb[2];
+    o.q = *Q; o.q.ne[2] = nqh; o.q.data = (char *) Q->data + q0*Q->nb[2];
+    o.table = *dst->src[6]; o.table.ne[1] = nqh; o.table.data = (char *) dst->src[6]->data + q0*dst->src[6]->nb[1];
+    o.dst = *dst;
+    o.dst.ne[1] = nqh;
+    o.dst.nb[2] = o.dst.nb[1]*nqh;
+    o.dst.nb[3] = o.dst.nb[2]*o.dst.ne[2];
+    o.dst.data  = (void *) out_scratch;
+    o.dst.extra = (void *) (out_scratch + ggml_nbytes(&o.dst));
+    o.dst.src[0] = &o.q;
+    o.dst.src[1] = &o.k;
+    o.dst.src[2] = &o.v;
+    o.dst.src[6] = &o.table;
+    if (dst->src[4]) {
+        o.sinks = *dst->src[4]; o.sinks.ne[0] = nqh; o.sinks.data = (char *) dst->src[4]->data + q0*sizeof(float);
+        o.dst.src[4] = &o.sinks;
+    }
+}
+
+size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst) {
+    GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);
+
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+
+    GGML_ASSERT(K != nullptr);
+    GGML_ASSERT(V != nullptr);
+
+    const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel(device, dst);
+
+    bool need_f16_K = false;
+    bool need_f16_V = false;
+    fattn_need_f16(kernel, Q, K, V, need_f16_K, need_f16_V);
+
+    if (const int G = fattn_rel_group_heads(device, dst)) {
+        fattn_group_view o;
+        fattn_make_group(dst, G, 0, o, GGML_PAD((uintptr_t) dst->data + ggml_nbytes(dst), 128));
+        const ggml_cuda_flash_attn_ext_f16_extra_data f16_extra = ggml_cuda_flash_attn_ext_get_f16_extra_data(&o.dst, need_f16_K, need_f16_V);
+        return f16_extra.end - (uintptr_t) dst->data;
+    }
 
     const ggml_cuda_flash_attn_ext_f16_extra_data f16_extra =
         ggml_cuda_flash_attn_ext_get_f16_extra_data(dst, need_f16_K, need_f16_V);
@@ -836,9 +909,8 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     return f16_extra.end - (uintptr_t) dst->data;
 }
 
-void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    ggml_cuda_set_device(ctx.device);
-    switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
+static void ggml_cuda_flash_attn_ext_run(ggml_backend_cuda_context & ctx, ggml_tensor * dst, best_fattn_kernel kernel) {
+    switch (kernel) {
         case BEST_FATTN_KERNEL_NONE:
             GGML_ABORT("fatal error");
         case BEST_FATTN_KERNEL_TILE:
@@ -851,6 +923,30 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);
             break;
     }
+}
+
+void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    ggml_cuda_set_device(ctx.device);
+    const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst);
+
+    if (const int G = fattn_rel_group_heads(ctx.device, dst)) {
+        const ggml_tensor * K = dst->src[1];
+        const int64_t n_groups = K->ne[2] / G;
+        const int64_t gqa = dst->src[0]->ne[2] / K->ne[2];
+        const uintptr_t scratch = GGML_PAD((uintptr_t) dst->data + ggml_nbytes(dst), 128);
+        for (int64_t g = 0; g < n_groups; ++g) {
+            fattn_group_view o;
+            fattn_make_group(dst, G, (int) g, o, scratch);
+            GGML_ASSERT(ggml_cuda_get_best_fattn_kernel(ctx.device, &o.dst) == kernel);
+            ggml_cuda_flash_attn_ext_run(ctx, &o.dst, kernel);
+            // [DV, nqh, n_q] -> the head columns of dst
+            CUDA_CHECK(cudaMemcpy2DAsync((char *) dst->data + g*G*gqa*dst->nb[1], dst->nb[2], o.dst.data, o.dst.nb[2],
+                        o.dst.ne[1]*dst->nb[1], dst->ne[2], cudaMemcpyDeviceToDevice, ctx.stream()));
+        }
+        return;
+    }
+
+    ggml_cuda_flash_attn_ext_run(ctx, dst, kernel);
 }
 
 bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
