@@ -682,7 +682,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         }
     }
 
-    // SHURA (INK5): select kernels that support relative bias
+    // SHURA (INK5): the relative bias is read inside the vec and the tile kernel only
     if (ggml_cuda_fattn_has_rel(dst)) {
         if (kv_rows || !mask) {
             return BEST_FATTN_KERNEL_NONE;
@@ -690,14 +690,6 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         const bool vec_ok = Q->ne[0] <= 256 && Q->ne[0] % 64 == 0 && Q->ne[0] != 192 && K->ne[1] % FATTN_KQ_STRIDE == 0;
         if (vec_ok && Q->ne[1] <= 2 && (Q->ne[3] == 1 || !ggml_is_quantized(K->type))) {
             return BEST_FATTN_KERNEL_VEC;
-        }
-        static const bool rel_mma_enabled = []() {
-            const char * e = getenv("SHURA_INK_FA_MMA");
-            return !e || strcmp(e, "0") != 0;
-        }();
-        if (rel_mma_enabled && (amd_wmma_available(cc) || turing_mma_available(cc)) &&
-                Q->ne[0] == 128 && Q->ne[1] >= 64 && K->ne[1] % FATTN_KQ_STRIDE == 0) {
-            return BEST_FATTN_KERNEL_MMA_F16;
         }
         return BEST_FATTN_KERNEL_TILE;
     }

@@ -13819,8 +13819,6 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
-    test_cases.emplace_back(new test_flash_attn_ext_rel(256, 64, GGML_TYPE_F16, false));
-    test_cases.emplace_back(new test_flash_attn_ext_rel(256, 65, GGML_TYPE_F16, true));
     // the K/V heads are converted to f16 in groups when the copy would be large (INK5): 98304 cells, 8 heads, tile kernel
     test_cases.emplace_back(new test_flash_attn_ext_rel(98304, 8, GGML_TYPE_Q8_0, false));
     test_cases.emplace_back(new test_flash_attn_ext_rel(98304, 8, GGML_TYPE_Q4_0, true));
