@@ -52,7 +52,8 @@ static __global__ void flash_attn_ext_vec(
                             const int32_t nb11, const int32_t nb12, const int64_t nb13,
                             const int32_t nb21, const int32_t nb22, const int64_t nb23,
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
-                            const int32_t nb31, const int64_t nb32, const int64_t nb33) {
+                            const int32_t nb31, const int64_t nb32, const int64_t nb33,
+        const fattn_rel_t rel) {
     ggml_cuda_pdl_lc();
 #ifdef FLASH_ATTN_AVAILABLE
     const char * GGML_CUDA_RESTRICT Q        = Q_ptr;
@@ -410,6 +411,10 @@ static __global__ void flash_attn_ext_vec(
                 if (mask && (ncols1 == 1 || ic0 + j/ncols2 < int(ne01.z))) {
                     sum += slope*__half2float(maskh[(j/ncols2)*ne11 + i_KQ]);
                 }
+                if (ncols2 == 1 && rel.table && (ncols1 == 1 || ic0 + j < int(ne01.z))) {
+                    // SHURA (INK5): relative bias of the query ic0 + j on the cell k_VKQ_0 + i_KQ
+                    sum += fattn_rel_bias(rel, sequence, head, ic0 + j, k_VKQ_0 + i_KQ);
+                }
 
                 KQ_max_new[j] = fmaxf(KQ_max_new[j], sum + FATTN_KQ_MAX_OFFSET);
 
@@ -684,6 +689,9 @@ static inline bool ggml_cuda_fattn_gqa_vec_applies(const ggml_tensor * dst) {
     static const bool enabled = []() { const char * e = getenv("GGML_HIP_FA_GQA_VEC"); return e && e[0] == '1'; }();
     if (!enabled) {
         return false;
+    }
+    if (ggml_cuda_fattn_has_rel(dst)) {
+        return false; // INK5: the relative bias is read per head
     }
     const ggml_tensor * Q = dst->src[0];
     const ggml_tensor * K = dst->src[1];

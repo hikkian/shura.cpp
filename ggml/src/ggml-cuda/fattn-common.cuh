@@ -18,6 +18,30 @@
 // The macro on the following line shifts it by a factor of 2**3=8, as was needed to fix https://github.com/ggml-org/llama.cpp/issues/18606 .
 #define FATTN_KQ_MAX_OFFSET (3.0f*0.6931f)
 
+// SHURA (INK5): relative bias inside the kernel (ggml_flash_attn_ext_rel); table == nullptr: off
+struct fattn_rel_t {
+    const float * table;   // [extent + 1, n_head, n_q, n_seq]
+    const int   * pos_k;   // [n_kv, pos_k_streams]
+    const int   * pos_q;   // [n_q, n_seq]
+    int32_t extent;
+    int32_t n_head;
+    int32_t n_q;
+    int32_t n_kv;
+    int32_t pos_k_streams;
+};
+
+static __device__ __forceinline__ float fattn_rel_bias(const fattn_rel_t & rel, const int seq, const int head, const int q, const int k) {
+    const int pq = rel.pos_q[(int64_t) seq*rel.n_q + q];
+    const int pk = rel.pos_k[(int64_t) (seq % rel.pos_k_streams)*rel.n_kv + k];
+    const int d  = pq - pk;
+    const int row = (pk < 0 || d < 0 || d >= rel.extent) ? rel.extent : d;
+    return rel.table[(((int64_t) seq*rel.n_q + q)*rel.n_head + head)*(rel.extent + 1) + row];
+}
+
+static inline bool ggml_cuda_fattn_has_rel(const ggml_tensor * dst) {
+    return dst->src[6] != nullptr;
+}
+
 typedef void (* fattn_kernel_t)(
         const char * __restrict__ Q,
         const char * __restrict__ K,
@@ -40,7 +64,8 @@ typedef void (* fattn_kernel_t)(
                             const int32_t nb11, const int32_t nb12, const int64_t nb13,
                             const int32_t nb21, const int32_t nb22, const int64_t nb23,
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
-                            const int32_t nb31, const int64_t nb32, const int64_t nb33);
+                            const int32_t nb31, const int64_t nb32, const int64_t nb33,
+        const fattn_rel_t rel);
 
 typedef float (*vec_dot_KQ_t)(
     const char * __restrict__ K_c, const void * __restrict__ Q_v, const int * __restrict__ Q_q8 , const void * __restrict__ Q_ds);
@@ -1309,6 +1334,20 @@ void launch_fattn(
 
     GGML_ASSERT(block_dim.x % warp_size == 0);
 
+    fattn_rel_t rel = {};
+    if (dst->src[6]) {
+        const ggml_tensor * t = dst->src[6];
+        rel.table = (const float *) t->data;
+        rel.pos_k = (const int *) dst->src[7]->data;
+        rel.pos_q = (const int *) dst->src[8]->data;
+        rel.extent = (int32_t) (t->ne[0] - 1);
+        rel.n_head = (int32_t) t->ne[1];
+        rel.n_q    = (int32_t) t->ne[2];
+        rel.n_kv   = (int32_t) dst->src[7]->ne[0];
+        rel.pos_k_streams = (int32_t) dst->src[7]->ne[1];
+        GGML_ASSERT(!kv_rows && !use_sparse);
+    }
+
     ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num, block_dim, nbytes_shared, main_stream);
     ggml_cuda_kernel_launch(fattn_kernel, launch_params,
         (const char *) Q->data,
@@ -1324,7 +1363,8 @@ void launch_fattn(
         K->ne[0], n_kv, K->ne[2], K->ne[3], nb11, nb12, nb13,
         nb21, nb22, nb23,
         mask ? mask->ne[1] : 0, mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0,
-        mask ? mask->nb[1] : 0, mask ? mask->nb[2] : 0, mask ? mask->nb[3] : 0
+        mask ? mask->nb[1] : 0, mask ? mask->nb[2] : 0, mask ? mask->nb[3] : 0,
+        rel
     );
     CUDA_CHECK(cudaGetLastError());
 
