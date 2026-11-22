@@ -88,6 +88,7 @@ request; a card that does not load stops the start with the reason). Cards need 
 - **Exposure.** `"patch_exposure": true` adds `timings.patch.exposure` = `{layer: {expert: selections}}` of the replaced experts. It is
   one switch for the context: it changes only while no slot is processing. It costs decode speed and turns off the fused top-k routing
   kernel (the numbers change): measure quality and speed without it, exposure in a separate pass.
+- **Looped models (Inkling 2 Mini).** A slice for an expert of layers 6-17 acts in all three passes of the loop (the weights are shared); a slice of an NVFP4 expert comes with the whole `.scale` tensor of that weight as one more slice (`tools/patch/make_card.py` adds it).
 - **For the gateway's session cache:** add the set `hash` to the compatibility key; send the conversation's `patch_set` with every
   request of the conversation, with slot restores and with `resume`.
 

@@ -6108,6 +6108,44 @@ struct test_mul_mat_id : public test_case {
     }
 };
 
+// INK13 (Inkling 2 Mini): MUL_MAT / MUL_MAT_ID followed by the `.scale` of the weight, as llm_graph_context::build_lora_mm (a scalar) and build_lora_mm_id
+// (a scale per expert, gathered by the ids) do it in src/llama-graph.cpp
+struct test_mul_mat_scaled : public test_mul_mat {
+    using test_mul_mat::test_mul_mat;
+    std::string vars() override { return test_mul_mat::vars() + ",scaled=1"; }
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * out = test_mul_mat::build_graph(ctx);
+        ggml_tensor * s = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+        ggml_set_name(s, "w_scale");
+        out = ggml_mul(ctx, out, s);
+        ggml_set_name(out, "out_scaled");
+        return out;
+    }
+};
+
+struct test_mul_mat_id_scaled : public test_mul_mat_id {
+    using test_mul_mat_id::test_mul_mat_id;
+    std::string vars() override { return test_mul_mat_id::vars() + ",scaled=1"; }
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * out = test_mul_mat_id::build_graph(ctx);                      // [m, n_used, n]
+        ggml_tensor * ids = nullptr;
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op == GGML_OP_NONE && t->type == GGML_TYPE_I32) { ids = t; }
+        }
+        if (n_used != n_mats || ids_offset) {
+            ids = ggml_view_2d(ctx, ids, n_used, n, ids->nb[1], ids_offset ? sizeof(int32_t) : 0);
+        }
+        ggml_tensor * w_s = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_mats);        // one scale per expert
+        ggml_set_name(w_s, "w_scale");
+        ggml_tensor * s = ggml_reshape_3d(ctx, w_s, 1, n_mats, 1);
+        s = ggml_repeat_4d(ctx, s, 1, n_mats, n, 1);
+        s = ggml_get_rows(ctx, s, ids);                                              // [1, n_used, n]
+        out = ggml_mul(ctx, out, s);
+        ggml_set_name(out, "out_scaled");
+        return out;
+    }
+};
+
 // MUL_MAT_ID with expert ids repeated within a token's row
 struct test_mul_mat_id_dup : public test_mul_mat_id {
     using test_mul_mat_id::test_mul_mat_id;
@@ -12764,6 +12802,23 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t nr2 : {8, 16, 32}) {
         test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32,
                                                   256, 16, 16, {1, 1}, {nr2, 1}));
+    }
+
+    // INK13: Inkling 2 Mini. Width 2304, 128 experts of which 8 are used, expert width 1152 (gate_up is one tensor of 2 x 1152 rows, down is 1152 -> 2304).
+    // Types of our UD-Q3_K_XL file: gate_up IQ2_XS IQ2_S IQ3_XXS NVFP4 Q3_K IQ3_S, down NVFP4 IQ4_NL. A batch of 1, 8 and 512 tokens; the .scale of the weight is applied after.
+    for (int n : {1, 8, 512}) {
+        for (ggml_type type_a : {GGML_TYPE_NVFP4, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, GGML_TYPE_Q3_K}) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 2304, n, 2304, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat_scaled(type_a, GGML_TYPE_F32, 2304, n, 2304, {1, 1}, {1, 1}));
+        }
+        for (ggml_type type_a : {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_NVFP4, GGML_TYPE_Q3_K, GGML_TYPE_IQ3_S}) {
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128, 8, true, 2304, n, 2304));          // gate_up, the same activation for the 8 experts
+            test_cases.emplace_back(new test_mul_mat_id_scaled(type_a, GGML_TYPE_F32, 128, 8, true, 2304, n, 2304));
+        }
+        for (ggml_type type_a : {GGML_TYPE_NVFP4, GGML_TYPE_IQ4_NL}) {
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128, 8, false, 2304, n, 1152));         // down, one activation per used expert
+            test_cases.emplace_back(new test_mul_mat_id_scaled(type_a, GGML_TYPE_F32, 128, 8, false, 2304, n, 1152));
+        }
     }
 
     // add_id

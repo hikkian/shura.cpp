@@ -11,6 +11,9 @@ Slices:
                       e.g. RUMIX0's recipe hy_qwen_5 (Qwen3.6 APEX experts over Tiel);
   --identity N        N expert slices with the base's own bytes (a card that changes nothing: the identity check);
   --whole T           a whole base tensor with the base's own bytes (tests).
+  .scale              a stacked expert tensor with a companion `blk.L.ffn_<k>_exps.scale` (Inkling's NVFP4 experts carry one F32 scale per expert) gets the companion
+                      as ONE whole-tensor slice (expert -1: the loader does not take a single entry of a 1-d tensor) in the same card: the base bytes with the entries
+                      of the changed experts replaced by the donor's (identity: unchanged). Without that the new expert would be read with the old expert's scale.
 The base file is only read. Card format (all little endian, GGUF v3):
   shura.patch.version          u32  1
   shura.patch.manifest         str  JSON (data only): name, content_sha256, base {file, file_sha256, layout_sha256}, recipe, switch,
@@ -27,7 +30,7 @@ import argparse, hashlib, json, mmap, os, sys, time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "gguf-py"))
 import numpy as np  # noqa: E402
-from gguf import GGUFReader, GGUFWriter  # noqa: E402
+from gguf import GGUFReader, GGUFWriter, GGMLQuantizationType  # noqa: E402
 
 MAX_SLICES = 1 << 20
 
@@ -124,7 +127,7 @@ def main():
     if a.identity:
         import random
         rnd = random.Random(a.identity_seed)
-        exps = [t for t in rb.tensors if "_exps" in t.name and t.name.startswith("blk.")]
+        exps = [t for t in rb.tensors if t.name.endswith("_exps.weight") and t.name.startswith("blk.") and len(t.shape) == 3]
         seen = {(n, e) for n, e, *_ in plan}
         added = 0
         while added < a.identity:
@@ -136,6 +139,24 @@ def main():
             per, ob = expert_slice(t, e)
             plan.append((t.name, e, bm[ob:ob + per], t.tensor_type, [int(t.shape[0]), int(t.shape[1]), 1]))
             added += 1
+    # INK13: the companion scale of every expert-sliced tensor, as one whole-tensor slice with the changed entries
+    changed = {}
+    for n, e, data, ty, ne in plan:
+        if e >= 0 and n.endswith("_exps.weight"):
+            changed.setdefault(n[:-len("weight")] + "scale", {})[e] = (n, data)
+    for sn, ents in sorted(changed.items()):
+        if sn not in tb:
+            continue
+        st = tb[sn]
+        assert st.tensor_type == GGMLQuantizationType.F32 and len(st.shape) == 1, f"{sn}: expected a 1-d F32 scale"
+        buf = bytearray(bm[int(st.data_offset):int(st.data_offset) + int(st.n_bytes)])
+        if a.donor:
+            sd = td.get(sn)
+            if sd is None or list(sd.shape) != list(st.shape) or sd.tensor_type != st.tensor_type:
+                sys.exit(f"{sn}: the donor has no matching scale")
+            for e in ents:
+                buf[4 * e:4 * e + 4] = dm[int(sd.data_offset) + 4 * e:int(sd.data_offset) + 4 * e + 4]
+        plan.append((sn, -1, bytes(buf), st.tensor_type, [int(x) for x in st.shape]))
     for n in [x for x in a.whole.split(",") if x]:
         t = tb[n]
         ob = int(t.data_offset)
