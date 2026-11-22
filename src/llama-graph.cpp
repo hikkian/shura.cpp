@@ -4498,6 +4498,13 @@ ggml_tensor * llm_graph_context::build_attn(
     //       needs a kv_rows flash attention with a per-head mask (CUDA has none)
     GGML_ASSERT(attn_mask.rows == nullptr);
 
+    // SHURA (INK5): the dense per-head mask has n_kv x n_tokens x n_head elements, and the index math of the kernels is 32 bit
+    if ((uint64_t) kq_b->ne[0] * kq_b->ne[1] * kq_b->ne[2] * kq_b->ne[3] >= (uint64_t) 1 << 31) {
+        LLAMA_LOG_ERROR("%s: the dense relative-bias mask would have %lld x %lld x %lld elements (>= 2^31): use the default relative bias inside flash attention (unset SHURA_INK_FA=0) or a smaller -ub\n",
+                __func__, (long long) kq_b->ne[0], (long long) kq_b->ne[1], (long long) kq_b->ne[2]);
+        GGML_ABORT("relative bias mask too large");
+    }
+
     // a mask per head, in the dense layout of the input mask, which flash attention takes in F16
     ggml_tensor * kq_mask = attn_mask.raw;
     if (kq_mask->type != GGML_TYPE_F32) {

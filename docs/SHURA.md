@@ -115,6 +115,15 @@ restores the slot and sends the request again with `"resume": {"tokens_file": ..
 - **Tests:** `POST /test/pause` (only with `--vram-test-hooks`) posts the same pause task, at once or right after the n-th generated
   token (`{"after_tokens": n}`); it works without a governor too (the CPU tests).
 
+## Inkling 2 Mini attention (INK5)
+
+The relative position bias of Inkling is read inside flash attention (`ggml_flash_attn_ext_rel`): the graph passes the per-token bias
+table, the cell positions and the query positions; no `[n_kv, n_batch, n_head]` mask and no distance input exist any more. Kernels: vec
+(batch 1-2) and tile (larger batches) on HIP/CUDA, plus the CPU reference. A quantized K/V is converted to f16 for the tile kernel one
+group of K/V heads at a time, so the temporary copy stays near 190 MiB at any context. `SHURA_INK_FA=0` brings the old dense-mask path
+back (it stops with a message when the mask would reach 2^31 elements). With several streams (`kv_unified` off and more than one
+sequence) the old path is used. The MMA/WMMA kernel does not read the bias (AMD WMMA has no `ncols2 == 1` instance).
+
 ## Known limits
 
 - **Expansion cards (PATCH1b).** A set switch waits until no slot is processing; while requests of the old set keep arriving it can
