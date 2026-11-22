@@ -8981,6 +8981,10 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
     const ggml_tensor * mask  = dst->src[3];
     const ggml_tensor * sinks = dst->src[4];
     const ggml_tensor * kv_rows = dst->src[5];
+    // SHURA (INK5): relative bias read inside the kernel, see ggml_flash_attn_ext_rel
+    const ggml_tensor * rel_table = dst->src[6];
+    const ggml_tensor * rel_pos_k = dst->src[7];
+    const ggml_tensor * rel_pos_q = dst->src[8];
 
     GGML_TENSOR_LOCALS(int64_t, neq, q,   ne)
     GGML_TENSOR_LOCALS(size_t,  nbq, q,   nb)
@@ -9085,6 +9089,23 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
 
         const int32_t * rows = kv_rows ? (const int32_t *) ((const char *) kv_rows->data + iq3*kv_rows->nb[1]) : nullptr;
 
+        // relative bias: table[row, h, t, s], row = distance pos_q - pos_k, clamped to the last row
+        const float   * rel_bias = nullptr;
+        const int32_t * rel_pk   = nullptr;
+        int32_t         rel_pq   = 0;
+        int32_t         rel_ext  = 0;
+        if (rel_table) {
+            rel_ext  = (int32_t) rel_table->ne[0] - 1;
+            rel_bias = (const float *) ((const char *) rel_table->data + iq1*rel_table->nb[2] + iq2*rel_table->nb[1] + iq3*rel_table->nb[3]);
+            rel_pk   = (const int32_t *) ((const char *) rel_pos_k->data + (rel_pos_k->ne[1] == 1 ? 0 : iq3)*rel_pos_k->nb[1]);
+            rel_pq   = *(const int32_t *) ((const char *) rel_pos_q->data + iq1*rel_pos_q->nb[0] + iq3*rel_pos_q->nb[1]);
+        }
+        auto rel_row = [&](int64_t j) -> int32_t {
+            const int32_t pk = rel_pk[j];
+            const int32_t d  = rel_pq - pk;
+            return (pk < 0 || d < 0 || d >= rel_ext) ? rel_ext : d;
+        };
+
         // online softmax / attention
         // loop over n_kv and n_head_kv
         // ref: https://arxiv.org/pdf/2112.05682.pdf
@@ -9112,6 +9133,10 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
             }
 
             s += mv; // apply mask
+
+            if (rel_table) {
+                s += rel_bias[rel_row(ic)];
+            }
 
             const float Mold = M;
 
@@ -9608,7 +9633,9 @@ static void ggml_compute_forward_flash_attn_ext_f16(
     const int64_t n_kv_cols = kv_rows ? kv_rows->ne[0] : nek1;
 
     const bool kv_is_f32_or_f16 = (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16);
-    const bool use_split_kv_path = !use_ref && !kv_rows && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
+    // the relative bias (src[6]) is only implemented in the plain one-chunk path
+    const bool has_rel = dst->src[6] != nullptr;
+    const bool use_split_kv_path = !use_ref && !kv_rows && !has_rel && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
 
     if (use_split_kv_path) {
         const int64_t chunk_size = (nek1 + nth - 1) / nth;
@@ -9665,7 +9692,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
         const int64_t dr = (nr + nchunk - 1) / nchunk;
 
         static constexpr int64_t Q_TILE_SZ  = ggml_fa_tile_config::Q;
-        bool use_tiled = !use_ref &&
+        bool use_tiled = !use_ref && !has_rel &&
                                (q->type == GGML_TYPE_F32 &&
                                 kv_is_f32_or_f16 &&
                                 k->type == v->type &&

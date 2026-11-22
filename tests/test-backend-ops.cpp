@@ -9465,6 +9465,115 @@ struct test_flash_attn_ext_peaky : public test_flash_attn_ext {
     }
 };
 
+// SHURA (INK5) GGML_OP_FLASH_ATTN_EXT with the relative bias (ggml_flash_attn_ext_rel) in the shapes of Inkling 2 Mini: head 128, 24 query heads on 8 K/V heads, extent 1024.
+// score = scale*q.k + mask + table[row(t, j), h, t], row = distance pos_q - pos_k, or `extent` for a distance outside [0, extent) and for an empty cell (pos_k < 0).
+// The graph has two outputs stacked along dim 3: [0] the rel op, [1] the plain ggml_flash_attn_ext with a dense mask [n_kv, n_batch, n_head] = mask + table[rp[j, t], h, t], built in the graph
+// from the same table and the row indices `rp` (computed by initialize_tensors from pos_k/pos_q with the formula above). So the CPU backend is not trusted as the reference of the rel
+// kernel: err() compares the backend against the CPU (both halves) AND the two halves of the backend's own output with each other (rel against the dense-mask variant on the same backend).
+// The table holds multiples of 1/32, so it is exact in f16 and the dense mask loses nothing. The cells of the batch are written last in the cache; the last cells may be empty.
+struct test_flash_attn_ext_rel : public test_case {
+    static constexpr int64_t HS = 128, N_KV_HEADS = 8, N_Q_HEADS = 24, EXTENT = 1024;
+    const int64_t kv;
+    const int64_t nb;
+    const ggml_type type_KV;
+    const bool shuffled; // cells in a shuffled order of positions (with gaps in the positions) instead of consecutive ones
+
+    std::string vars() override { return VARS_TO_STR4(kv, nb, type_KV, shuffled); }
+
+    double max_nmse_err() override {
+        const char * e = getenv("REL_NMSE");  // set REL_NMSE=1e-12 to print every case's error
+        return e ? atof(e) : 5e-4;
+    }
+
+    uint64_t op_flops(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return 2 * N_Q_HEADS * nb * 2 * HS * kv;
+    }
+
+    bool run_whole_graph() override { return true; }   // only `out` is compared: err() needs the stacked output
+
+    test_flash_attn_ext_rel(int64_t kv, int64_t nb, ggml_type type_KV, bool shuffled) : kv(kv), nb(nb), type_KV(type_KV), shuffled(shuffled) {}
+
+    // positions: pos_k[kv], pos_q[nb]
+    void positions(std::vector<int32_t> & pk, std::vector<int32_t> & pq) const {
+        pk.assign(kv, -1); pq.assign(nb, 0);
+        const int64_t n_empty = (kv - nb >= 16) ? 8 : 0;
+        const int64_t n_past  = kv - nb - n_empty;
+        uint64_t rs = 0x9E3779B97F4A7C15ull + kv * 31 + nb;
+        auto rnd = [&]() { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return rs; };
+        int64_t p = 5000;   // positions above extent, so that rows beyond the table happen too
+        for (int64_t j = 0; j < n_past; ++j) { if (shuffled && j > 0 && rnd() % 50 == 0) p += 1 + rnd() % 3000; pk[j] = (int32_t) p++; }
+        for (int64_t i = 0; i < nb; ++i) { pq[i] = (int32_t) (p + i); pk[n_past + i] = pq[i]; }
+        if (shuffled) { for (int64_t j = kv - 1; j > 0; --j) { std::swap(pk[j], pk[rnd() % (j + 1)]); } }
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, HS, nb, N_Q_HEADS, 1); ggml_set_name(q, "q");
+        ggml_tensor * k = ggml_new_tensor_4d(ctx, type_KV, HS, kv, N_KV_HEADS, 1); ggml_set_name(k, "k");
+        ggml_tensor * v = ggml_new_tensor_4d(ctx, type_KV, HS, kv, N_KV_HEADS, 1); ggml_set_name(v, "v");
+        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, 1); ggml_set_name(m, "m");
+        ggml_tensor * t = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, EXTENT + 1, N_Q_HEADS, nb, 1); ggml_set_name(t, "t");
+        ggml_tensor * pk = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kv, 1); ggml_set_name(pk, "pk");
+        ggml_tensor * pq = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, nb, 1); ggml_set_name(pq, "pq");
+        ggml_tensor * rp = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kv, nb); ggml_set_name(rp, "rp");
+        ggml_tensor * s  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, N_Q_HEADS); ggml_set_name(s, "s");
+        const float scale = 1.0f/sqrtf((float) HS);
+
+        ggml_tensor * out_rel = ggml_flash_attn_ext_rel(ctx, q, k, v, m, t, pk, pq, scale, 0.0f, 0.0f);
+        ggml_flash_attn_ext_add_sinks(out_rel, s);
+        ggml_prec_set_acc(out_rel, GGML_PREC_F32);
+
+        // the dense variant: the way the graph of Inkling builds kq_b today
+        ggml_tensor * tp = ggml_cont(ctx, ggml_permute(ctx, t, 1, 0, 2, 3));          // [n_head, extent + 1, nb]
+        ggml_tensor * kb = ggml_get_rows(ctx, tp, rp);                               // [n_head, kv, nb]
+        kb = ggml_cont(ctx, ggml_permute(ctx, kb, 2, 0, 1, 3));                      // [kv, nb, n_head]
+        ggml_tensor * dm = ggml_cast(ctx, ggml_add(ctx, kb, ggml_cast(ctx, m, GGML_TYPE_F32)), GGML_TYPE_F16);
+        ggml_tensor * out_dense = ggml_flash_attn_ext(ctx, q, k, v, dm, scale, 0.0f, 0.0f);
+        ggml_flash_attn_ext_add_sinks(out_dense, s);
+        ggml_prec_set_acc(out_dense, GGML_PREC_F32);
+
+        ggml_tensor * out = ggml_concat(ctx, out_rel, out_dense, 3);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::vector<int32_t> pk, pq; positions(pk, pq);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE) { continue; }   // views and results (the permuted view of the table shares its memory, it must not be randomized)
+            if (strcmp(t->name, "s") == 0) {
+                init_tensor_uniform(t, -2.0f, 2.0f);
+            } else if (strcmp(t->name, "t") == 0) {
+                std::vector<float> d(ggml_nelements(t));
+                uint64_t rs = 12345; for (auto & x : d) { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; x = (float) ((int) (rs % 257) - 128) / 32.0f; }   // multiples of 1/32 in [-4, 4]
+                ggml_backend_tensor_set(t, d.data(), 0, d.size()*sizeof(float));
+            } else if (strcmp(t->name, "pk") == 0) {
+                ggml_backend_tensor_set(t, pk.data(), 0, pk.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "pq") == 0) {
+                ggml_backend_tensor_set(t, pq.data(), 0, pq.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "m") == 0) {
+                std::vector<ggml_fp16_t> d((size_t) kv*nb);
+                for (int64_t i = 0; i < nb; ++i) for (int64_t j = 0; j < kv; ++j) d[i*kv + j] = ggml_fp32_to_fp16((pk[j] < 0 || pk[j] > pq[i]) ? -INFINITY : 0.0f);
+                ggml_backend_tensor_set(t, d.data(), 0, d.size()*sizeof(ggml_fp16_t));
+            } else if (strcmp(t->name, "rp") == 0) {
+                std::vector<int32_t> d((size_t) kv*nb);
+                for (int64_t i = 0; i < nb; ++i) for (int64_t j = 0; j < kv; ++j) {
+                    const int32_t dist = pq[i] - pk[j];
+                    d[i*kv + j] = (pk[j] < 0 || dist < 0 || dist >= EXTENT) ? (int32_t) EXTENT : dist;
+                }
+                ggml_backend_tensor_set(t, d.data(), 0, d.size()*sizeof(int32_t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        const size_t h = n/2;
+        return std::max(nmse(a, b, n), nmse(a, a + h, h));   // the backend against the CPU (both halves), and its rel half against its own dense-mask half
+    }
+};
+
 // GGML_OP_FLASH_ATTN_EXT with kv_rows: each q slice attends to its own list of K/V cache rows
 struct test_flash_attn_ext_kv_rows : public test_case {
     const int64_t hs;
@@ -13698,6 +13807,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext_large_logits(256, 256,  4, {4, 1}, 1024, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext_large_logits(256, 256,  4, {4, 1}, 1024, 75, true, false, 0, 10.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext_large_logits(256, 256,  4, {4, 1}, 1024, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_BF16, GGML_TYPE_BF16));
+
+    // FLASH_ATTN_EXT with the relative bias inside the kernel (INK5), shapes of Inkling 2 Mini
+    for (ggml_type tkv : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q5_0, GGML_TYPE_Q4_0}) {
+        for (int64_t kv : {256, 1280, 4096}) {
+            for (int64_t nb : {1, 2, 8, 512}) {
+                if (nb > kv) { continue; }
+                for (bool shuffled : {false, true}) {
+                    test_cases.emplace_back(new test_flash_attn_ext_rel(kv, nb, tkv, shuffled));
+                }
+            }
+        }
+    }
+    // the whole cache of 303104 cells: only a single token (the dense-mask variant of a batch would have more than 2^31 elements)
+    for (ggml_type tkv : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+        test_cases.emplace_back(new test_flash_attn_ext_rel(303104, 1, tkv, true));
+    }
 
     test_cases.emplace_back(new test_cross_entropy_loss     (GGML_TYPE_F32, {   10, 5, 4, 3}));
     test_cases.emplace_back(new test_cross_entropy_loss     (GGML_TYPE_F32, {30000, 1, 1, 1}));
