@@ -807,6 +807,12 @@ public:
     ggml_tensor * self_rel_pos     = nullptr; // I32 [n_kv,     n_batch]
     ggml_tensor * self_rel_pos_swa = nullptr; // I32 [n_kv_swa, n_batch]
 
+    // SHURA (INK5): with rel_fa the bias is read inside flash attention from the positions: these replace the two inputs above
+    bool          rel_fa           = false;
+    ggml_tensor * self_pos_k       = nullptr; // I32 [n_kv, 1]
+    ggml_tensor * self_pos_k_swa   = nullptr; // I32 [n_kv_swa, 1]
+    ggml_tensor * inp_pos_q        = nullptr; // I32 [n_batch, 1]
+
     const uint32_t extent;
     const uint32_t extent_swa;
 
@@ -1345,6 +1351,11 @@ struct llm_graph_context {
     // attention
     //
 
+    // SHURA (INK5): set by build_attn_rel() for the one build_attn_mha() call that follows
+    mutable ggml_tensor * rel_table = nullptr;
+    mutable ggml_tensor * rel_pos_k = nullptr;
+    mutable ggml_tensor * rel_pos_q = nullptr;
+
     ggml_tensor * build_attn_mha(
             ggml_tensor * q,       // [n_embd_head_q, n_head_q, n_tokens]
             ggml_tensor * k,       // [n_embd_head_k, n_head_k, n_tokens]
@@ -1553,6 +1564,17 @@ struct llm_graph_context {
     llm_graph_input_mem_hybrid_iswa_rel * build_inp_mem_hybrid_iswa_rel(
             uint32_t extent,
             uint32_t extent_swa) const;
+
+    // SHURA (INK5): the same with the bias inside flash attention (inp->rel_fa), table: [extent + 1, n_head_q, n_tokens] F32
+    ggml_tensor * build_attn_rel(
+            llm_graph_input_mem_hybrid_iswa_rel * inp,
+            ggml_tensor * q_cur, // [n_embd_head_q, n_head_q, n_tokens]
+            ggml_tensor * k_cur, // [n_embd_head_k, n_head_k, n_tokens]
+            ggml_tensor * v_cur, // [n_embd_head_v, n_head_v, n_tokens]
+            ggml_tensor * table,
+            ggml_tensor * sinks, // [n_head_q]
+                  float   kq_scale,
+                    int   il) const;
 
     // kq_b is added to the KQ mask, after the KQ scale
     ggml_tensor * build_attn(

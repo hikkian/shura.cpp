@@ -1415,8 +1415,16 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
         attn_ctx->get_base()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
     }
 
-    if (self_rel_pos->buffer) {
+    if (self_rel_pos && self_rel_pos->buffer) {
         attn_ctx->get_base()->set_input_relative_pos(self_rel_pos, ubatch, extent);
+    }
+
+    if (self_pos_k && self_pos_k->buffer) {
+        attn_ctx->get_base()->set_input_pos_k(self_pos_k);
+    }
+
+    if (inp_pos_q && inp_pos_q->buffer) {
+        ggml_backend_tensor_set(inp_pos_q, ubatch->pos, 0, ggml_nbytes(inp_pos_q));
     }
 
     // swa tensors may not be allocated if there are no SWA attention layers
@@ -1429,8 +1437,12 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
         attn_ctx->get_swa()->set_input_attn_mask(inp_attn->self_attn_mask_swa, ubatch, cparams.causal_attn);
     }
 
-    if (self_rel_pos_swa->buffer) {
+    if (self_rel_pos_swa && self_rel_pos_swa->buffer) {
         attn_ctx->get_swa()->set_input_relative_pos(self_rel_pos_swa, ubatch, extent_swa);
+    }
+
+    if (self_pos_k_swa && self_pos_k_swa->buffer) {
+        attn_ctx->get_swa()->set_input_pos_k(self_pos_k_swa);
     }
 
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
@@ -1464,8 +1476,14 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
 
     res &= can_reuse_kq_mask(inp_attn->self_attn_mask.raw, attn_ctx->get_base(), params.ubatch, params.cparams);
 
-    res &= self_rel_pos->ne[0] == attn_ctx->get_base()->get_n_kv();
-    res &= self_rel_pos->ne[1] == params.ubatch.n_tokens;
+    if (self_rel_pos) {
+        res &= self_rel_pos->ne[0] == attn_ctx->get_base()->get_n_kv();
+        res &= self_rel_pos->ne[1] == params.ubatch.n_tokens;
+    }
+    if (self_pos_k) {
+        res &= self_pos_k->ne[0] == attn_ctx->get_base()->get_n_kv();
+        res &= inp_pos_q->ne[0] == params.ubatch.n_tokens;
+    }
 
     // swa tensors may not be allocated if there are no SWA attention layers
     if (inp_attn->self_k_idxs_swa && inp_attn->self_k_idxs_swa->buffer) {
@@ -1474,8 +1492,13 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
 
     res &= can_reuse_kq_mask(inp_attn->self_attn_mask_swa.raw, attn_ctx->get_swa(), params.ubatch, params.cparams);
 
-    res &= self_rel_pos_swa->ne[0] == attn_ctx->get_swa()->get_n_kv();
-    res &= self_rel_pos_swa->ne[1] == params.ubatch.n_tokens;
+    if (self_rel_pos_swa) {
+        res &= self_rel_pos_swa->ne[0] == attn_ctx->get_swa()->get_n_kv();
+        res &= self_rel_pos_swa->ne[1] == params.ubatch.n_tokens;
+    }
+    if (self_pos_k_swa) {
+        res &= self_pos_k_swa->ne[0] == attn_ctx->get_swa()->get_n_kv();
+    }
 
     res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
 
@@ -3164,7 +3187,14 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             v = ggml_cast(ctx0, v, GGML_TYPE_F16);
         }
 
-        if (kv_rows) {
+        if (rel_table) {
+            GGML_ASSERT(!kv_rows && n_stream == 1);
+            cur = ggml_flash_attn_ext_rel(ctx0, q, k, v, kq_mask,
+                    ggml_reshape_4d(ctx0, rel_table, rel_table->ne[0], rel_table->ne[1], rel_table->ne[2]/n_stream, n_stream),
+                    rel_pos_k, rel_pos_q, kq_scale, hparams.f_max_alibi_bias,
+                    hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
+            rel_table = rel_pos_k = rel_pos_q = nullptr;
+        } else if (kv_rows) {
             cur = ggml_flash_attn_ext_rows(ctx0, q, k, v, kq_mask, kv_rows, kq_scale, hparams.f_max_alibi_bias,
                                            hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
         } else {
@@ -4389,15 +4419,61 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
 
     auto inp = std::make_unique<llm_graph_input_mem_hybrid_iswa_rel>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur, extent, extent_swa);
 
-    inp->self_rel_pos = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_base()->get_n_kv(), ubatch.n_tokens);
-    ggml_set_input(inp->self_rel_pos);
-    ggml_set_name(inp->self_rel_pos, "attn_inp_rel_pos");
+    // SHURA (INK5): the bias inside flash attention; SHURA_INK_FA=0 brings the dense per-head mask back
+    static const bool rel_fa_env = []() { const char * e = getenv("SHURA_INK_FA"); return !(e && e[0] == '0'); }();
+    inp->rel_fa = rel_fa_env && cparams.flash_attn && inp->inp_attn->self_attn_mask.raw->ne[3] == 1 && inp->inp_attn->self_attn_mask_swa.raw->ne[3] == 1;
 
-    inp->self_rel_pos_swa = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_swa()->get_n_kv(), ubatch.n_tokens);
-    ggml_set_input(inp->self_rel_pos_swa);
-    ggml_set_name(inp->self_rel_pos_swa, "attn_inp_rel_pos_swa");
+    if (inp->rel_fa) {
+        inp->self_pos_k = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_base()->get_n_kv(), 1);
+        ggml_set_input(inp->self_pos_k);
+        ggml_set_name(inp->self_pos_k, "attn_inp_pos_k");
+
+        inp->self_pos_k_swa = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_swa()->get_n_kv(), 1);
+        ggml_set_input(inp->self_pos_k_swa);
+        ggml_set_name(inp->self_pos_k_swa, "attn_inp_pos_k_swa");
+
+        inp->inp_pos_q = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, ubatch.n_tokens, 1);
+        ggml_set_input(inp->inp_pos_q);
+        ggml_set_name(inp->inp_pos_q, "attn_inp_pos_q");
+    } else {
+        inp->self_rel_pos = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_base()->get_n_kv(), ubatch.n_tokens);
+        ggml_set_input(inp->self_rel_pos);
+        ggml_set_name(inp->self_rel_pos, "attn_inp_rel_pos");
+
+        inp->self_rel_pos_swa = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_swa()->get_n_kv(), ubatch.n_tokens);
+        ggml_set_input(inp->self_rel_pos_swa);
+        ggml_set_name(inp->self_rel_pos_swa, "attn_inp_rel_pos_swa");
+    }
 
     return (llm_graph_input_mem_hybrid_iswa_rel *) res->add_input(std::move(inp));
+}
+
+ggml_tensor * llm_graph_context::build_attn_rel(
+        llm_graph_input_mem_hybrid_iswa_rel * inp,
+        ggml_tensor * q_cur,
+        ggml_tensor * k_cur,
+        ggml_tensor * v_cur,
+        ggml_tensor * table,
+        ggml_tensor * sinks,
+            float     kq_scale,
+            int       il) const {
+    GGML_ASSERT(inp->rel_fa && cparams.flash_attn);
+    const bool is_swa = hparams.is_swa(il);
+
+    auto * inp_attn = inp->get_attn();
+    const auto & attn_mask = is_swa ? inp_attn->self_attn_mask_swa : inp_attn->self_attn_mask;
+    GGML_ASSERT(attn_mask.rows == nullptr);
+
+    ggml_tensor * kq_mask = attn_mask.raw;
+    if (kq_mask->type != GGML_TYPE_F16) {
+        kq_mask = ggml_cast(ctx0, kq_mask, GGML_TYPE_F16);
+    }
+
+    rel_table = table;
+    rel_pos_k = is_swa ? inp->self_pos_k_swa : inp->self_pos_k;
+    rel_pos_q = inp->inp_pos_q;
+
+    return build_attn_iswa_impl(*this, inp_attn, nullptr, nullptr, nullptr, q_cur, k_cur, v_cur, nullptr, kq_mask, nullptr, sinks, nullptr, kq_scale, il);
 }
 
 ggml_tensor * llm_graph_context::build_attn(
