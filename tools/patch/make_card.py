@@ -14,6 +14,9 @@ Slices:
   .scale              a stacked expert tensor with a companion `blk.L.ffn_<k>_exps.scale` (Inkling's NVFP4 experts carry one F32 scale per expert) gets the companion
                       as ONE whole-tensor slice (expert -1: the loader does not take a single entry of a 1-d tensor) in the same card: the base bytes with the entries
                       of the changed experts replaced by the donor's (identity: unchanged). Without that the new expert would be read with the old expert's scale.
+                      Limits of the loader (src/llama-patch.cpp, not changed by INK13): a whole-tensor slice of `..._exps.scale` marks ALL experts of that layer as replaced in the
+                      exposure accounting, and two cards of one set that touch experts of the same tensor both carry the whole scale: the loader refuses the overlap
+                      (the cards of such a set must be built as one card). `--no-scales` turns the pairing off.
 The base file is only read. Card format (all little endian, GGUF v3):
   shura.patch.version          u32  1
   shura.patch.manifest         str  JSON (data only): name, content_sha256, base {file, file_sha256, layout_sha256}, recipe, switch,
@@ -97,6 +100,7 @@ def main():
     ap.add_argument("--privacy", default="local")
     ap.add_argument("--previous", default="")
     ap.add_argument("--full-base-hash", action="store_true")
+    ap.add_argument("--no-scales", action="store_true", help="do not pair the companion .scale of an expert tensor (the new expert would then be read with the old expert's scale)")
     a = ap.parse_args()
 
     rb = GGUFReader(a.base)
@@ -148,7 +152,12 @@ def main():
         if sn not in tb:
             continue
         st = tb[sn]
-        assert st.tensor_type == GGMLQuantizationType.F32 and len(st.shape) == 1, f"{sn}: expected a 1-d F32 scale"
+        if a.no_scales:
+            continue
+        if st.tensor_type != GGMLQuantizationType.F32 or len(st.shape) != 1:
+            sys.exit(f"{sn}: expected a 1-d F32 scale, got {st.tensor_type.name} {list(st.shape)}")
+        if int(st.shape[0]) != int(tb[sn[:-len('scale')] + 'weight'].shape[-1]):
+            sys.exit(f"{sn}: {int(st.shape[0])} scales for {int(tb[sn[:-len('scale')] + 'weight'].shape[-1])} experts")
         buf = bytearray(bm[int(st.data_offset):int(st.data_offset) + int(st.n_bytes)])
         if a.donor:
             sd = td.get(sn)
@@ -157,6 +166,8 @@ def main():
             for e in ents:
                 buf[4 * e:4 * e + 4] = dm[int(sd.data_offset) + 4 * e:int(sd.data_offset) + 4 * e + 4]
         plan.append((sn, -1, bytes(buf), st.tensor_type, [int(x) for x in st.shape]))
+        print(f"note: {sn} goes into the card as a whole-tensor slice (experts {sorted(ents)} changed). Another card of the same set that touches experts of this tensor "
+              f"carries the whole scale as well and conflicts with this one (the loader refuses the overlap); src/llama-patch.cpp marks all experts of the layer as replaced for it.", file=sys.stderr)
     for n in [x for x in a.whole.split(",") if x]:
         t = tb[n]
         ob = int(t.data_offset)

@@ -34,9 +34,9 @@ class Draft(unittest.TestCase):
     def test_wrong_shapes_are_named(self):
         make(self.p, shapes={"markov_w2.weight": (RANK, V - 1), "blk.1.attn_k.weight": (E, 3)}); bad, _, _ = C.check(str(self.p))
         self.assertTrue(any(b.startswith("markov_w2.weight has shape") for b in bad)); self.assertTrue(any(b.startswith("blk.1.attn_k.weight has shape") for b in bad))
-    def test_confidence_head_is_needed_only_when_declared(self):
+    def test_confidence_head_missing_is_a_warning_the_loader_accepts_it(self):
         make(self.p, conf=False); self.assertEqual(C.check(str(self.p))[0], [])
-        make(self.p, conf=True, drop=("conf_proj.weight",)); self.assertEqual(C.check(str(self.p))[0], ["no conf_proj.weight"])
+        make(self.p, conf=True, drop=("conf_proj.weight",)); bad, warn, _ = C.check(str(self.p)); self.assertEqual(bad, []); self.assertTrue(any("has_confidence_head" in w for w in warn))
     def test_optional_head_parts_do_not_fail(self):
         make(self.p); self.assertEqual(C.check(str(self.p))[0], [])           # no markov_w2.scale, no joint_proj, no mask_embd: all optional
     def test_the_unsloth_file_on_disk_is_refused_with_markov_w2(self):

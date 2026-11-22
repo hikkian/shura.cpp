@@ -6115,6 +6115,7 @@ struct test_mul_mat_scaled : public test_mul_mat {
     std::string vars() override { return test_mul_mat::vars() + ",scaled=1"; }
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * out = test_mul_mat::build_graph(ctx);
+        if (type_a == GGML_TYPE_NVFP4) { ggml_prec_set_acc(out, GGML_PREC_BF16); }          // as build_lora_mm / build_lora_mm_id do for an NVFP4 weight
         ggml_tensor * s = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
         ggml_set_name(s, "w_scale");
         out = ggml_mul(ctx, out, s);
@@ -6128,6 +6129,7 @@ struct test_mul_mat_id_scaled : public test_mul_mat_id {
     std::string vars() override { return test_mul_mat_id::vars() + ",scaled=1"; }
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * out = test_mul_mat_id::build_graph(ctx);                      // [m, n_used, n]
+        if (type_a == GGML_TYPE_NVFP4) { ggml_prec_set_acc(out, GGML_PREC_BF16); }  // as build_lora_mm_id does for an NVFP4 weight
         ggml_tensor * ids = nullptr;
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
             if (t->op == GGML_OP_NONE && t->type == GGML_TYPE_I32) { ids = t; }

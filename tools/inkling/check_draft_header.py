@@ -6,7 +6,8 @@ Needs numpy and gguf-py (the tree's own: PYTHONPATH=<tree>/gguf-py). Exit 0 = th
 
 Checks (all from the loader code, line references of the ink1 tree at 0657ed12b):
   keys    dflash.block_count, embedding_length, feed_forward_length, attention.head_count / head_count_kv / key_length, block_size, target_layers,
-          vocab_size (padded rows of markov_w1 and of the lm head), vocab_size_unpadded, dspark.markov_rank, has_confidence_head
+          vocab_size (padded rows of markov_w1 and of the lm head), vocab_size_unpadded; block_size, target_layers, dspark.markov_rank and has_confidence_head are cross-checks/warnings
+          (the loader reads the rank from the shape of markov_w1)
   tensors required: markov_w1.weight [rank, n_vocab_rows]; markov_w2.weight [rank, n_vocab_draft]; fc.weight; output_norm.weight; enc.output_norm.weight;
           per layer attn_norm, attn_q, attn_k, attn_output, attn_q_norm, attn_k_norm, ffn_norm, ffn_gate, ffn_down, ffn_up (dflash.cpp load_tensors_layers_base);
           optional: markov_w2.scale, conf_proj.weight/.bias (needed when has_confidence_head), joint_proj.weight/.bias, mask_embd.weight, d2t, token_embd, output
@@ -31,13 +32,18 @@ def check(path, main=None):
     n_layer, n_embd, n_ff = K("block_count"), K("embedding_length"), K("feed_forward_length")
     n_head, n_head_kv, hk = K("attention.head_count"), K("attention.head_count_kv"), K("attention.key_length")
     for name, v in (("block_count", n_layer), ("embedding_length", n_embd), ("feed_forward_length", n_ff), ("attention.head_count", n_head),
-                    ("attention.head_count_kv", n_head_kv), ("attention.key_length", hk), ("block_size", K("block_size")), ("target_layers", K("target_layers")),
-                    ("vocab_size", K("vocab_size")), ("dspark.markov_rank", K("dspark.markov_rank"))):
+                    ("attention.head_count_kv", n_head_kv), ("attention.key_length", hk), ("vocab_size", K("vocab_size"))):
         if v is None: bad.append(f"key dflash.{name} is missing")
     if bad: return bad, warn, {}
-    rank, vocab_rows, vocab_un = K("dspark.markov_rank"), K("vocab_size"), K("vocab_size_unpadded")
-    conf = bool(K("has_confidence_head", False))
+    for name in ("block_size", "target_layers"):                  # read by the loader as optional, but a DSpark drafter needs them to run: only a warning
+        if K(name) is None: warn.append(f"key dflash.{name} is missing (the loader treats it as optional)")
     T = {t.name: [int(x) for x in t.shape] for t in r.tensors}
+    rank_key = K("dspark.markov_rank")                          # the loader takes the rank from the shape of markov_w1; the key is a cross-check when present
+    rank = T["markov_w1.weight"][0] if "markov_w1.weight" in T else rank_key
+    if rank is None: bad.append("no markov_w1.weight and no dflash.dspark.markov_rank"); return bad, warn, {}
+    if rank_key is not None and rank != rank_key: bad.append(f"markov_w1.weight rank {rank} differs from dflash.dspark.markov_rank {rank_key}")
+    vocab_rows, vocab_un = K("vocab_size"), K("vocab_size_unpadded")
+    conf = bool(K("has_confidence_head", False))
     def need(name, shape, required=True):
         if name not in T:
             if required: bad.append(f"no {name}")
@@ -45,18 +51,20 @@ def check(path, main=None):
         if shape is not None and T[name] != list(shape): bad.append(f"{name} has shape {T[name]}, the loader needs {list(shape)}")
     # the DSpark head (dspark.cpp load_tensors_dspark)
     need("markov_w1.weight", (rank, vocab_rows))
-    if "markov_w1.weight" in T and T["markov_w1.weight"][0] != rank: bad.append(f"markov_w1.weight rank {T['markov_w1.weight'][0]} differs from dflash.dspark.markov_rank {rank}")
     d2t = T.get("d2t"); n_draft = d2t[0] if d2t else vocab_rows
     need("markov_w2.weight", (rank, n_draft))
     need("markov_w2.scale", (1,), False)
-    need("conf_proj.weight", (n_embd + rank, 1), conf); need("conf_proj.bias", (1,), conf)
+    need("conf_proj.weight", (n_embd + rank, 1), False); need("conf_proj.bias", (1,), False)       # optional for the loader
+    if conf and "conf_proj.weight" not in T: warn.append("dflash.has_confidence_head is true but there is no conf_proj.weight (the loader accepts it)")
     if "joint_proj.weight" in T:
         need("joint_proj.weight", (n_embd + 2 * rank, 3 * rank)); need("joint_proj.bias", (3 * rank,))
     # the DFlash body (dflash.cpp load_arch_tensors, load_tensors_layers_base)
-    n_inp = n_embd * len(K("target_layers", []))
+    tl = K("target_layers", []); tl = tl if isinstance(tl, list) else [tl]
+    n_inp = n_embd * len(tl)
     need("fc.weight", (n_inp, n_embd) if n_inp else None); need("enc.output_norm.weight", (n_embd,)); need("output_norm.weight", (n_embd,))
     for i in range(n_layer):
         p = f"blk.{i}."
+        if p + "attn_v.weight" in T: need(p + "attn_v.weight", (n_embd, hk * n_head_kv))      # optional, but checked when present
         for nm, sh in (("attn_norm", (n_embd,)), ("attn_q", (n_embd, hk * n_head)), ("attn_k", (n_embd, hk * n_head_kv)), ("attn_output", (hk * n_head, n_embd)),
                        ("attn_q_norm", (hk,)), ("attn_k_norm", (hk,)), ("ffn_norm", (n_embd,)), ("ffn_gate", (n_embd, n_ff)), ("ffn_down", (n_ff, n_embd)), ("ffn_up", (n_embd, n_ff))):
             need(p + nm + ".weight", sh)
