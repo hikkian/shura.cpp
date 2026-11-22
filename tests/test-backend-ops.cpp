@@ -13819,6 +13819,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+    // batch of 3 (the MTP verify batch) goes to the tile kernel; a larger batch with the grouped f16 copy of a quantized cache
+    for (ggml_type tkv : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q5_0}) {
+        test_cases.emplace_back(new test_flash_attn_ext_rel(1280, 3, tkv, true));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_rel(98304, 64, GGML_TYPE_Q5_0, true));
     // the K/V heads are converted to f16 in groups when the copy would be large (INK5): 98304 cells, 8 heads, tile kernel
     test_cases.emplace_back(new test_flash_attn_ext_rel(98304, 8, GGML_TYPE_Q8_0, false));
     test_cases.emplace_back(new test_flash_attn_ext_rel(98304, 8, GGML_TYPE_Q4_0, true));
