@@ -399,7 +399,7 @@ note = "--patch-dir and the request field patch_set: the set switches only while
 
 [[hook]]
 feature = "patch"
-file = "tools/server/server-task.cpp"
+file = "tools/server/server-slot-sched.cpp"
 probe = "it->prompt.patch_hash != active_patch_hash"
 note = "the prompt cache keeps states per card set and restores only those of the active set"
 
