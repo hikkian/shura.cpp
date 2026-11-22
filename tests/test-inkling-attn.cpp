@@ -193,8 +193,9 @@ int main(int argc, char ** argv) {
     // which the f16 mask holds, rounded to f16. The graph computes that term in f32 with another summation order than the reference, so a few entries fall on the other side of an
     // f16 rounding boundary and move their logit by one f16 step (0.004 at 4-8, up to 0.03 at 16-32 for global layers whose tau scales the bias). The verdict is on the RMS error of
     // the whole output; the max error is printed with a loose cap, and `rows` counts the (token, head) rows whose own error is above 1e-3 of their largest value (isolated rows
-    // point to such flips). The card asked for 1e-5: only the fallback on f16 reaches it (~1e-6); with a quantized K the fallback is at ~1e-5 RMS (up to 4.7e-4 max on a batch of
-    // 512 on a global layer, cause not traced); the flash path is at 5e-5..3e-4 RMS (2.8e-3 max). The limits below are the largest values seen with a margin, not a derivation.
+    // point to such flips). The card asked for 1e-5. Full grid (352 cases, 0 failed), against the emulated reference: fallback RMS <= 1.8e-5 (f16 K: ~5e-7; with a quantized K up to
+    // 1.8e-5 at a batch of 512 on a global layer, max 5.9e-4, cause not traced: the CPU mul_mat of large batches does not follow the q8_0-of-q emulation exactly); flash RMS <= 9e-5,
+    // max <= 3.9e-3, at most 9 of 12288 rows above 1e-3 (isolated rows: f16 rounding flips of the mask, not a systematic offset). The limits below are those values with a margin.
     const double RMS_FALLBACK = 2e-5, RMS_FLASH = 5e-4, MAX_FALLBACK = 2e-3, MAX_FLASH = 1e-2, TOL_EXACT = 3e-2;
     int fails = 0, total = 0, skipped_nb = 0, skipped_filter = 0; double worst_fb = 0, worst_fl = 0, worst_fl_exact = 0, worst_rms_fb = 0, worst_rms_fl = 0; bool note = false;
     printf("%-9s %-6s %5s %5s %-5s %-8s %-10s %-10s %-10s %-9s %s\n", "layer", "path", "n_kv", "batch", "type", "base", "max_exact", "max_emul", "rms_emul", "rows>1e-3", "verdict");
