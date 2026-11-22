@@ -5511,6 +5511,34 @@ struct ggml_tensor * ggml_flash_attn_ext_rows(
 }
 
 
+struct ggml_tensor * ggml_flash_attn_ext_rel(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * mask,
+        struct ggml_tensor  * table,
+        struct ggml_tensor  * pos_k,
+        struct ggml_tensor  * pos_q,
+        float                 scale,
+        float                 max_bias,
+        float                 logit_softcap) {
+    GGML_ASSERT(table && pos_k && pos_q);
+    GGML_ASSERT(table->type == GGML_TYPE_F32 && ggml_is_contiguous(table));
+    GGML_ASSERT(table->ne[1] == q->ne[2] && table->ne[2] == q->ne[1] && table->ne[3] == q->ne[3]);
+    GGML_ASSERT(pos_k->type == GGML_TYPE_I32 && ggml_is_contiguous(pos_k));
+    GGML_ASSERT(pos_k->ne[0] == k->ne[1] && (pos_k->ne[1] == 1 || pos_k->ne[1] == q->ne[3]));
+    GGML_ASSERT(pos_q->type == GGML_TYPE_I32 && ggml_is_contiguous(pos_q));
+    GGML_ASSERT(pos_q->ne[0] == q->ne[1] && pos_q->ne[1] == q->ne[3]);
+    GGML_ASSERT(!mask || mask->ne[2] == 1);
+
+    struct ggml_tensor * result = ggml_flash_attn_ext_impl(ctx, q, k, v, mask, NULL, scale, max_bias, logit_softcap);
+    result->src[6] = table;
+    result->src[7] = pos_k;
+    result->src[8] = pos_q;
+    return result;
+}
+
 enum ggml_prec ggml_flash_attn_ext_get_prec(
         const struct ggml_tensor * a) {
     GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);

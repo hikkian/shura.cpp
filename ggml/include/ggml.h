@@ -2279,6 +2279,26 @@ extern "C" {
             float                 max_bias,
             float                 logit_softcap);
 
+    // SHURA (INK5): same as ggml_flash_attn_ext, plus a relative bias of the Inkling kind that is read inside the kernel:
+    // score(h, t, j) = scale*(q . k) + mask + table[row(t, j), h, t], with
+    //   row(t, j) = (pos_k[j] < 0 || pos_q[t] - pos_k[j] < 0 || pos_q[t] - pos_k[j] >= extent) ? extent : pos_q[t] - pos_k[j]
+    // table: [extent + 1, n_head, n_batch, ne3] F32, contiguous (row `extent` is the bias of every distance beyond the table and of empty cells)
+    // pos_k: [n_kv, ne3] I32, position of every K/V cell, negative for an empty cell
+    // pos_q: [n_batch, ne3] I32
+    // mask:  [n_kv, n_batch, 1, ne3] as usual; the head dimension of the mask is not needed any more
+    GGML_API struct ggml_tensor * ggml_flash_attn_ext_rel(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * mask,
+            struct ggml_tensor  * table,
+            struct ggml_tensor  * pos_k,
+            struct ggml_tensor  * pos_q,
+            float                 scale,
+            float                 max_bias,
+            float                 logit_softcap);
+
     GGML_API enum ggml_prec ggml_flash_attn_ext_get_prec(
             const struct ggml_tensor * a);
 
