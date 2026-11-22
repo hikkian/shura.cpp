@@ -24,7 +24,8 @@ struct fattn_rel_t {
     const int   * pos_k;   // [n_kv, pos_k_streams]
     const int   * pos_q;   // [n_q, n_seq]
     int32_t extent;
-    int32_t n_head;
+    int64_t nb_s;          // floats between the tables of two streams
+    int64_t nb_q;          // floats between the tables of two queries
     int32_t n_q;
     int32_t n_kv;
     int32_t pos_k_streams;
@@ -35,7 +36,7 @@ static __device__ __forceinline__ float fattn_rel_bias(const fattn_rel_t & rel, 
     const int pk = rel.pos_k[(int64_t) (seq % rel.pos_k_streams)*rel.n_kv + k];
     const int d  = pq - pk;
     const int row = (pk < 0 || d < 0 || d >= rel.extent) ? rel.extent : d;
-    return rel.table[(((int64_t) seq*rel.n_q + q)*rel.n_head + head)*(rel.extent + 1) + row];
+    return rel.table[(int64_t) seq*rel.nb_s + (int64_t) q*rel.nb_q + (int64_t) head*(rel.extent + 1) + row];
 }
 
 static inline bool ggml_cuda_fattn_has_rel(const ggml_tensor * dst) {
@@ -1341,7 +1342,8 @@ void launch_fattn(
         rel.pos_k = (const int *) dst->src[7]->data;
         rel.pos_q = (const int *) dst->src[8]->data;
         rel.extent = (int32_t) (t->ne[0] - 1);
-        rel.n_head = (int32_t) t->ne[1];
+        rel.nb_q   = (int64_t) (t->nb[2] / sizeof(float));
+        rel.nb_s   = (int64_t) (t->nb[3] / sizeof(float));
         rel.n_q    = (int32_t) t->ne[2];
         rel.n_kv   = (int32_t) dst->src[7]->ne[0];
         rel.pos_k_streams = (int32_t) dst->src[7]->ne[1];
