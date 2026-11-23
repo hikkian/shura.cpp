@@ -12584,6 +12584,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+    for (int64_t nq : { 1, 3, 4 }) {
+        test_cases.emplace_back(new test_depth_mix(2304, 20, nq, 1));
+    }
+    test_cases.emplace_back(new test_depth_mix(2304, 30, 3, 1));
+    test_cases.emplace_back(new test_depth_mix(257, 64, 3, 1));
     test_cases.emplace_back(new test_depth_mix(257, 64, 3, 8));
 
     for (int64_t channels : { 2048, 3072 }) {
@@ -14613,6 +14618,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+
+    for (int64_t nb : { 20, 30 }) {
+        for (int64_t nq : { 1, 4 }) {
+            test_cases.emplace_back(new test_depth_mix(2304, nb, nq, 1));
+        }
+    }
+    test_cases.emplace_back(new test_depth_mix(2304, 30, 1, 2048));
 
     test_cases.emplace_back(new test_timestep_embedding());
     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {32769, 1, 1, 1}, 4096, 10000));
