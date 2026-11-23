@@ -431,7 +431,7 @@ class Inkling2DSparkModel(Inkling2Model):
             self.fname_out = self.fname_out.parent / f"dspark-{self.fname_out.name}"
 
     def set_vocab(self):
-        super().set_vocab()
+        # the draft borrows the vocabulary of the target: no tokenizer is read or written
         # block uses mask_embd, mask token id is not used
         self.gguf_writer.add_mask_token_id(0)
 
