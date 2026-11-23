@@ -5761,6 +5761,55 @@ struct ggml_tensor * ggml_ssm_conv(
 
 // ggml_ssm_conv_fused
 
+static struct ggml_tensor * ggml_ssm_conv_fused_impl(
+        struct ggml_context * ctx,
+        struct ggml_tensor * x,
+        struct ggml_tensor * weight,
+        struct ggml_tensor * dynamic,
+        struct ggml_tensor * cur,
+        float scale,
+        int64_t n_snapshots) {
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && weight->type == GGML_TYPE_F32 && cur->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_3d(x) && ggml_is_matrix(weight) && ggml_is_matrix(cur));
+    const int64_t nc = weight->ne[0];
+    const int64_t channels = weight->ne[1];
+    GGML_ASSERT(nc > 0 && x->ne[2] > 0 && channels > 0);
+    GGML_ASSERT(x->ne[1] == channels && cur->ne[0] == channels);
+    GGML_ASSERT(cur->ne[1] % x->ne[2] == 0);
+    const int64_t nt = cur->ne[1] / x->ne[2];
+    GGML_ASSERT(nt > 0);
+    if (n_snapshots > 0) {
+        GGML_ASSERT(nc > 1 && x->ne[0] == nc - 1 && n_snapshots <= nt);
+    } else {
+        GGML_ASSERT(x->ne[0] - nc + 1 == nt);
+    }
+    if (dynamic) {
+        GGML_ASSERT(dynamic->type == GGML_TYPE_F32 && ggml_is_3d(dynamic));
+        GGML_ASSERT(dynamic->ne[0] == nc && dynamic->ne[1] > 0 && channels % dynamic->ne[1] == 0);
+        GGML_ASSERT(dynamic->ne[2] == cur->ne[1]);
+    }
+    struct ggml_tensor * result;
+    if (n_snapshots > 0) {
+        GGML_ASSERT(n_snapshots <= INT32_MAX);
+        // The snapshot tail can be larger than the convolution output.
+        const int64_t n_rows_max = (MIN((uint64_t) INT64_MAX, (uint64_t) SIZE_MAX) / sizeof(float)) / channels;
+        GGML_ASSERT(cur->ne[1] <= n_rows_max);
+        GGML_ASSERT((n_rows_max - cur->ne[1]) / x->ne[2] / (nc - 1) >= n_snapshots);
+        const int64_t n_rows = cur->ne[1] + n_snapshots*x->ne[2]*(nc - 1);
+        result = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, channels*n_rows);
+    } else {
+        result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, channels, cur->ne[1]);
+    }
+    ggml_set_op_params_f32(result, 0, scale);
+    ggml_set_op_params_i32(result, 1, (int32_t) n_snapshots);
+    result->op = GGML_OP_SSM_CONV_FUSED;
+    result->src[0] = x;
+    result->src[1] = weight;
+    result->src[2] = dynamic;
+    result->src[3] = cur;
+    return result;
+}
+
 struct ggml_tensor * ggml_ssm_conv_fused(
         struct ggml_context * ctx,
         struct ggml_tensor * x,
@@ -5768,27 +5817,19 @@ struct ggml_tensor * ggml_ssm_conv_fused(
         struct ggml_tensor * dynamic,
         struct ggml_tensor * cur,
         float scale) {
-    GGML_ASSERT(x->type == GGML_TYPE_F32 && weight->type == GGML_TYPE_F32 && cur->type == GGML_TYPE_F32);
-    GGML_ASSERT(ggml_is_3d(x) && ggml_is_matrix(weight) && ggml_is_matrix(cur));
-    const int64_t nc = weight->ne[0];
-    const int64_t channels = weight->ne[1];
-    const int64_t nt = x->ne[0] - nc + 1;
-    GGML_ASSERT(nc > 0 && nt > 0 && x->ne[2] > 0 && channels > 0);
-    GGML_ASSERT(x->ne[1] == channels && cur->ne[0] == channels);
-    GGML_ASSERT(cur->ne[1] % x->ne[2] == 0 && cur->ne[1] / x->ne[2] == nt);
-    if (dynamic) {
-        GGML_ASSERT(dynamic->type == GGML_TYPE_F32 && ggml_is_3d(dynamic));
-        GGML_ASSERT(dynamic->ne[0] == nc && dynamic->ne[1] > 0 && channels % dynamic->ne[1] == 0);
-        GGML_ASSERT(dynamic->ne[2] == cur->ne[1]);
-    }
-    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, channels, cur->ne[1]);
-    ggml_set_op_params(result, &scale, sizeof(scale));
-    result->op = GGML_OP_SSM_CONV_FUSED;
-    result->src[0] = x;
-    result->src[1] = weight;
-    result->src[2] = dynamic;
-    result->src[3] = cur;
-    return result;
+    return ggml_ssm_conv_fused_impl(ctx, x, weight, dynamic, cur, scale, 0);
+}
+
+struct ggml_tensor * ggml_ssm_conv_fused_state(
+        struct ggml_context * ctx,
+        struct ggml_tensor * past,
+        struct ggml_tensor * weight,
+        struct ggml_tensor * dynamic,
+        struct ggml_tensor * cur,
+        float scale,
+        int64_t n_snapshots) {
+    GGML_ASSERT(n_snapshots > 0);
+    return ggml_ssm_conv_fused_impl(ctx, past, weight, dynamic, cur, scale, n_snapshots);
 }
 
 // ggml_depth_mix

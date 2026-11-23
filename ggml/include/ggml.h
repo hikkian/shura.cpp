@@ -2375,6 +2375,17 @@ extern "C" {
             struct ggml_tensor  * cur,
             float                 scale);
 
+    // past: [n_conv - 1, channels, sequences]. The flat result holds [channels, tokens]
+    // followed by [ (n_conv - 1)*channels, sequences, n_snapshots ], newest slot first.
+    GGML_API struct ggml_tensor * ggml_ssm_conv_fused_state(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * past,
+            struct ggml_tensor  * weight,
+            struct ggml_tensor  * dynamic,
+            struct ggml_tensor  * cur,
+            float                 scale,
+            int64_t               n_snapshots);
+
     // F32 with contiguous rows: stacked [n_embd, nb, T] (optional), cur [n_embd, T], query [n_embd, nq].
     // Apply attention over stacked and RMS-normalized cur with scale 1/sqrt(n_embd). Result: [n_embd, nq, T].
     GGML_API struct ggml_tensor * ggml_depth_mix(

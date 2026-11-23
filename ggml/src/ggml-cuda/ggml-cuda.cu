@@ -4086,6 +4086,61 @@ static int ggml_cuda_try_ssm_scan_cache_fusion(
     return skip;
 }
 
+// Keep the explicit CPY in the graph, but write its destination in the convolution kernel.
+static int ggml_cuda_try_ssm_conv_cache_fusion(
+        const ggml_cgraph * cgraph, int node_idx, const ggml_tensor * & state) {
+    const ggml_tensor * conv = cgraph->nodes[node_idx];
+    const int64_t slots = ggml_get_op_params_i32(conv, 1);
+    if (slots <= 0) {
+        return 0;
+    }
+
+    int copy_idx = node_idx + 1;
+    while (copy_idx < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[copy_idx])) {
+        ++copy_idx;
+    }
+    if (copy_idx == cgraph->n_nodes) {
+        return 0;
+    }
+    const ggml_tensor * cpy = cgraph->nodes[copy_idx];
+    if (cpy->op != GGML_OP_CPY || !(cpy->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+        return 0;
+    }
+
+    const ggml_tensor * past = conv->src[0];
+    const ggml_tensor * src = cpy->src[0];
+    const ggml_tensor * dst = cpy->src[1];
+    const size_t offset = ggml_row_size(GGML_TYPE_F32, ggml_nelements(conv->src[3]));
+    const std::array<int64_t, GGML_MAX_DIMS> shape = { past->ne[0]*past->ne[1], past->ne[2], slots, 1 };
+    if (src->op != GGML_OP_VIEW || src->view_src != conv || src->view_offs != offset ||
+        !ggml_is_contiguous(src) || !std::equal(shape.begin(), shape.end(), src->ne) ||
+        !ggml_are_same_shape(src, dst) || dst->type != GGML_TYPE_F32 ||
+        !dst->data || dst->data != cpy->data || dst->nb[0] != sizeof(float) ||
+        dst->nb[1] % sizeof(float) != 0 || dst->nb[2] % sizeof(float) != 0 ||
+        dst->nb[1] < ggml_row_size(dst->type, shape[0]) ||
+        (slots > 1 && dst->nb[2]/dst->nb[1] < (size_t) shape[1])) {
+        return 0;
+    }
+
+    // The graph can copy back to an input after convolution. The kernel cannot do this concurrently.
+    const auto overlaps_state = [dst](const ggml_tensor * tensor) {
+        const uintptr_t a = (uintptr_t) dst->data;
+        const uintptr_t b = (uintptr_t) tensor->data;
+        return a <= b ? b - a < ggml_nbytes(dst) : a - b < ggml_nbytes(tensor);
+    };
+    if (overlaps_state(conv)) {
+        return 0;
+    }
+    for (const ggml_tensor * input : conv->src) {
+        if (input && overlaps_state(input)) {
+            return 0;
+        }
+    }
+
+    state = dst;
+    return copy_idx - node_idx;
+}
+
 // expert group selection from build_moe_ffn (n_expert_groups > 1)
 // src0/src1 index into this table, -1 is the (biased) probs, -2 is not checked
 static const struct {
@@ -4904,6 +4959,15 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                           __func__, node->name, nodes_to_skip);
 #endif
             ggml_cuda_op_ssm_scan_fused_cache(*cuda_ctx, node, fused_state_cpy);
+            return nodes_to_skip;
+        }
+    }
+
+    if (node->op == GGML_OP_SSM_CONV_FUSED && cuda_ctx->stream_context().concurrent_events.empty()) {
+        const ggml_tensor * state = nullptr;
+        const int nodes_to_skip = ggml_cuda_try_ssm_conv_cache_fusion(cgraph, i, state);
+        if (nodes_to_skip > 0) {
+            ggml_cuda_op_ssm_conv_fused(*cuda_ctx, node, state);
             return nodes_to_skip;
         }
     }
@@ -7187,7 +7251,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 &&
                    op->src[1]->type == GGML_TYPE_F32 && op->src[3]->type == GGML_TYPE_F32 &&
                    (!op->src[2] || op->src[2]->type == GGML_TYPE_F32) &&
-                   ggml_nelements(op) > 0 && (ggml_nelements(op) - 1)/256 < INT32_MAX;
+                   ggml_nelements(op->src[3]) > 0 && (ggml_nelements(op->src[3]) - 1)/256 < INT32_MAX;
         case GGML_OP_DEPTH_MIX: {
             const ggml_tensor * cur     = op->src[0];
             const ggml_tensor * query   = op->src[1];

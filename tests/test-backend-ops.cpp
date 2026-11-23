@@ -5297,6 +5297,120 @@ struct test_ssm_conv_fused : public test_case {
     }
 };
 
+struct test_ssm_conv_fused_state : public test_case {
+    static constexpr int64_t nc = 4, channels = 130;
+    const int64_t nt, seqs, rollback;
+    const bool dynamic;
+    struct inputs {
+        ggml_tensor * history;
+        ggml_tensor * cur;
+        ggml_tensor * weight;
+        ggml_tensor * taps;
+        ggml_tensor * state;
+    } data;
+    std::vector<float> expected, expected_state;
+
+    test_ssm_conv_fused_state(int64_t nt, int64_t seqs, int64_t rollback, bool dynamic)
+        : nt(nt), seqs(seqs), rollback(rollback), dynamic(dynamic) {}
+
+    std::string op_desc(ggml_tensor *) override { return ggml_op_name(GGML_OP_SSM_CONV_FUSED); }
+    std::string vars() override { return VARS_TO_STR4(nt, seqs, rollback, dynamic); }
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build(ggml_context * ctx, inputs & in, bool legacy) {
+        const int64_t tokens = nt*seqs;
+        const int64_t width = (nc - 1)*channels;
+        const int64_t slots = std::min(nt, rollback + 1);
+        const int64_t cells = seqs + 2;
+        in.history = ::ggml_new_tensor_3d(ctx, GGML_TYPE_F32, nc - 1, channels + 2, seqs);
+        in.cur     = ::ggml_new_tensor_2d(ctx, GGML_TYPE_F32, channels, tokens);
+        in.weight  = ::ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nc, channels);
+        in.taps    = dynamic ? ::ggml_new_tensor_3d(ctx, GGML_TYPE_F32, nc, 2, tokens) : nullptr;
+        in.state   = ::ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width + 2*(nc - 1), cells*(rollback + 1));
+
+        ggml_tensor * past = ggml_view_3d(ctx, in.history, nc - 1, channels, seqs,
+                in.history->nb[1], in.history->nb[2], in.history->nb[1]);
+        const size_t row = in.state->nb[1];
+        const size_t plane = cells*row;
+        const size_t offset = row + (nc - 1)*sizeof(float);
+        const float scale = 1.0f/sqrtf((dynamic ? 2 : 1)*nc + 1);
+        ggml_tensor * out;
+        ggml_tensor * store;
+        if (legacy) {
+            ggml_tensor * x = ggml_transpose(ctx, ggml_reshape_3d(ctx, in.cur, channels, nt, seqs));
+            x = ggml_concat(ctx, past, x, 0);
+            out = ggml_ssm_conv_fused(ctx, x, in.weight, in.taps, in.cur, scale);
+            if (rollback == 0) {
+                ggml_tensor * tail = ggml_view_3d(ctx, x, nc - 1, channels, seqs,
+                        x->nb[1], x->nb[2], nt*x->nb[0]);
+                store = ggml_cpy(ctx, tail, ggml_view_2d(ctx, in.state, width, seqs, row, offset));
+            } else {
+                ggml_tensor * order = ggml_arange(ctx, 0.0f, (float) (rollback + 1), 1.0f);
+                order = ggml_cast(ctx, ggml_scale_bias(ctx, order, -1.0f, (float) rollback), GGML_TYPE_I32);
+                order = ggml_view_1d(ctx, order, slots, (rollback + 1 - slots)*order->nb[0]);
+                ggml_tensor * windows = ggml_view_4d(ctx, x, nc - 1, slots, channels, seqs,
+                        x->nb[0], x->nb[1], x->nb[2], (nt - slots + 1)*x->nb[0]);
+                ggml_tensor * dst = ggml_view_4d(ctx, in.state, nc - 1, rollback + 1, channels, seqs,
+                        plane, (nc - 1)*sizeof(float), row, offset);
+                store = ggml_set_rows(ctx, dst, windows, order);
+            }
+        } else {
+            ggml_tensor * packed = ggml_ssm_conv_fused_state(ctx, past, in.weight, in.taps, in.cur, scale, slots);
+            const size_t snapshot_row = width*sizeof(float);
+            ggml_tensor * tail = ggml_view_3d(ctx, packed, width, seqs, slots,
+                    snapshot_row, seqs*snapshot_row, ggml_nbytes(in.cur));
+            store = ggml_cpy(ctx, tail, ggml_view_3d(ctx, in.state, width, seqs, slots, row, plane, offset));
+            out = ggml_view_2d(ctx, packed, channels, tokens, in.cur->nb[1], 0);
+        }
+        ggml_tensor * written = ggml_view_3d(ctx, store, width, seqs, slots, row, plane, 0);
+        written = ggml_cont(ctx, written);
+        // Visiting the store first keeps the copy adjacent to the packed convolution.
+        return ggml_concat(ctx, ggml_reshape_1d(ctx, written, ggml_nelements(written)),
+                ggml_reshape_1d(ctx, out, ggml_nelements(out)), 0);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override { return build(ctx, data, false); }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_case::initialize_tensors(ctx);
+        if (mode != MODE_TEST) {
+            return;
+        }
+        ggml_backend_ptr cpu(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
+        ggml_context_ptr ref(ggml_init({ggml_tensor_overhead()*128 + ggml_graph_overhead(), nullptr, true}));
+        GGML_ASSERT(cpu && ref);
+        inputs reference;
+        ggml_tensor * out = build(ref.get(), reference, true);
+        ggml_cgraph * graph = ggml_new_graph(ref.get());
+        ggml_build_forward_expand(graph, out);
+        ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ref.get(), cpu.get()));
+        GGML_ASSERT(buf);
+        ggml_backend_tensor_copy(data.history, reference.history);
+        ggml_backend_tensor_copy(data.cur, reference.cur);
+        ggml_backend_tensor_copy(data.weight, reference.weight);
+        ggml_backend_tensor_copy(data.state, reference.state);
+        if (dynamic) {
+            ggml_backend_tensor_copy(data.taps, reference.taps);
+        }
+        GGML_ASSERT(ggml_backend_graph_compute(cpu.get(), graph) == GGML_STATUS_SUCCESS);
+        expected = tensor_to_float(out);
+        expected_state = tensor_to_float(reference.state);
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        const size_t conv_size = channels*nt*seqs;
+        const size_t state_size = n - conv_size;
+        const auto actual_state = tensor_to_float(data.state);
+        if (memcmp(a, expected.data(), state_size*sizeof(float)) != 0 ||
+            memcmp(b, expected.data(), state_size*sizeof(float)) != 0 ||
+            memcmp(actual_state.data(), expected_state.data(), actual_state.size()*sizeof(float)) != 0) {
+            return INFINITY;
+        }
+        const float * conv = expected.data() + state_size;
+        return std::max(nmse(conv, a + state_size, conv_size), nmse(conv, b + state_size, conv_size));
+    }
+};
+
 // GGML_OP_DEPTH_MIX
 struct test_depth_mix : public test_case {
     const int64_t n_embd, nb, nq, tokens;
@@ -12602,6 +12716,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                     if (channels % heads == 0) {
                         test_cases.emplace_back(new test_ssm_conv_fused(channels, heads, tokens, seqs, true));
                     }
+                }
+            }
+        }
+    }
+
+    for (int64_t nt : {1, 2, 7}) {
+        for (int64_t seqs : {1, 3}) {
+            for (int64_t rollback : {0, 2}) {
+                for (bool dynamic : {false, true}) {
+                    test_cases.emplace_back(new test_ssm_conv_fused_state(nt, seqs, rollback, dynamic));
                 }
             }
         }

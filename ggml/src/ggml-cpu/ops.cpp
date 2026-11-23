@@ -10253,9 +10253,11 @@ void ggml_compute_forward_ssm_conv_fused(const ggml_compute_params * params, ggm
     const ggml_tensor * cur = dst->src[3];
     const int64_t nc = w->ne[0];
     const int64_t channels = w->ne[1];
-    const int64_t nt = x->ne[0] - nc + 1;
+    const int64_t n_snapshots = ggml_get_op_params_i32(dst, 1);
+    const int64_t nt = cur->ne[1] / x->ne[2];
     const float scale = ggml_get_op_params_f32(dst, 0);
-    const int64_t total = ggml_nelements(dst);
+    const int64_t total = channels*cur->ne[1];
+    float * out = (float *) dst->data;
     const int64_t chunk = total/params->nth + (total % params->nth != 0);
     const int64_t begin = MIN(chunk*params->ith, total);
     const int64_t end = begin + MIN(chunk, total - begin);
@@ -10264,10 +10266,17 @@ void ggml_compute_forward_ssm_conv_fused(const ggml_compute_params * params, ggm
         const int64_t t = i / channels;
         const int64_t seq = t / nt;
         const int64_t pos = t % nt;
+        const int64_t slot = nt - 1 - pos;
         const int64_t head = d ? c / (channels / d->ne[1]) : 0;
         float sum = 0.0f;
         for (int64_t k = 0; k < nc; ++k) {
-            const float xv = *(const float *) ((const char *) x->data + (pos + k)*x->nb[0] + c*x->nb[1] + seq*x->nb[2]);
+            const int64_t time = pos + k - (nc - 1);
+            const float xv = n_snapshots > 0 && time >= 0 ?
+                *(const float *) ((const char *) cur->data + c*cur->nb[0] + (seq*nt + time)*cur->nb[1]) :
+                *(const float *) ((const char *) x->data + (pos + k)*x->nb[0] + c*x->nb[1] + seq*x->nb[2]);
+            if (slot < n_snapshots && k > 0) {
+                out[total + ((slot*x->ne[2] + seq)*channels + c)*(nc - 1) + k - 1] = xv;
+            }
             float tap = *(const float *) ((const char *) w->data + k*w->nb[0] + c*w->nb[1]);
             if (d) {
                 tap += *(const float *) ((const char *) d->data + (nc - 1 - k)*d->nb[0] + head*d->nb[1] + t*d->nb[2]);
@@ -10275,7 +10284,7 @@ void ggml_compute_forward_ssm_conv_fused(const ggml_compute_params * params, ggm
             sum += xv*tap;
         }
         const float residual = *(const float *) ((const char *) cur->data + c*cur->nb[0] + t*cur->nb[1]);
-        ((float *) dst->data)[i] = (residual + sum)*scale;
+        out[i] = (residual + sum)*scale;
     }
 }
 

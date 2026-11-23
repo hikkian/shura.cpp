@@ -381,15 +381,38 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
 
     ggml_tensor * past = ggml_view_3d(ctx0, history, n_conv - 1, n_channels, n_seqs, history->nb[1], history->nb[2], offset*history->nb[1]);
 
+    static const bool fused = []() { const char * e = getenv("SHURA_INK_CONV_FUSED"); return !(e && e[0] == '0'); }();
+    static const bool fused_state = []() { const char * e = getenv("SHURA_INK_CONV_STATE"); return !(e && e[0] == '0'); }();
+    ggml_tensor * taps = fused && dynamic ? ggml_reshape_3d(ctx0, dynamic, n_conv, dynamic->ne[0]/n_conv, n_tokens) : nullptr;
+    const float scale = 1.0f/sqrtf((dynamic ? 2 : 1)*n_conv + 1);
+    const size_t state_offset = offset*(n_conv - 1)*ggml_element_size(state);
+
+    if (fused && fused_state && n_conv > 1 && state->type == GGML_TYPE_F32) {
+        const int64_t n_snapshots = std::min(n_seq_tokens, (int64_t) cparams.n_rs_seq + 1);
+        ggml_tensor * packed = ggml_ssm_conv_fused_state(ctx0, past, weight, taps, cur, scale, n_snapshots);
+
+        const int64_t state_width = (n_conv - 1)*n_channels;
+        const size_t snapshot_row = ggml_row_size(packed->type, state_width);
+        ggml_tensor * snapshots = ggml_view_3d(ctx0, packed, state_width, n_seqs, n_snapshots,
+                snapshot_row, n_seqs*snapshot_row, ggml_row_size(packed->type, n_channels*n_tokens));
+
+        // Slot zero is the latest history; older snapshots are one cache plane apart.
+        const size_t row_size = state->nb[1];
+        const size_t slot_size = (size_t) inp->mctx->get_size()*row_size;
+        ggml_tensor * slots = ggml_view_3d(ctx0, state, state_width, n_seqs, n_snapshots,
+                row_size, slot_size, inp->mctx->get_head()*row_size + state_offset);
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, snapshots, slots));
+
+        return ggml_view_2d(ctx0, packed, n_channels, n_tokens, ggml_row_size(packed->type, n_channels), 0);
+    }
+
     ggml_tensor * x = ggml_transpose(ctx0, ggml_reshape_3d(ctx0, cur, n_channels, n_seq_tokens, n_seqs));
     x = ggml_concat(ctx0, past, x, 0);
 
-    build_conv_state_store(inp, state, x, n_conv - 1, offset*(n_conv - 1)*ggml_element_size(state));
+    build_conv_state_store(inp, state, x, n_conv - 1, state_offset);
 
-    static const bool fused = []() { const char * e = getenv("SHURA_INK_CONV_FUSED"); return !(e && e[0] == '0'); }();
     if (fused) {
-        ggml_tensor * taps = dynamic ? ggml_reshape_3d(ctx0, dynamic, n_conv, dynamic->ne[0]/n_conv, n_tokens) : nullptr;
-        return ggml_ssm_conv_fused(ctx0, x, weight, taps, cur, 1.0f/sqrtf((dynamic ? 2 : 1)*n_conv + 1));
+        return ggml_ssm_conv_fused(ctx0, x, weight, taps, cur, scale);
     }
 
     ggml_tensor * out = ggml_ssm_conv(ctx0, x, weight);
@@ -413,7 +436,7 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
         }
     }
 
-    return ggml_scale(ctx0, ggml_add(ctx0, cur, out), 1.0f/sqrtf((dynamic ? 2 : 1)*n_conv + 1));
+    return ggml_scale(ctx0, ggml_add(ctx0, cur, out), scale);
 }
 
 static bool ink_ctrl_fused() {

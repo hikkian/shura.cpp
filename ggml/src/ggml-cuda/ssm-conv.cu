@@ -2,6 +2,8 @@
 #include "ssm-conv.cuh"
 #include "unary.cuh"
 
+#include <type_traits>
+
 template <bool apply_silu, size_t split_d_inner, size_t d_conv>
 static __global__ void ssm_conv_f32(const float * src0_ptr, const float * src1_ptr,
                                     const float * bias_ptr,
@@ -207,11 +209,13 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, g
     }
 }
 
+template<bool split_input>
 static __global__ void ssm_conv_fused_f32(
         const char * x, const char * w, const char * d, const char * cur, float * out,
-        const int64_t nc, const int64_t channels, const int64_t nt, const int64_t heads, const int64_t total,
+        const int64_t nc, const int64_t channels, const int64_t nt, const int64_t ns, const int64_t heads, const int64_t total,
         const size_t x0, const size_t x1, const size_t x2, const size_t w0, const size_t w1,
-        const size_t d0, const size_t d1, const size_t d2, const size_t c0, const size_t c1, const float scale) {
+        const size_t d0, const size_t d1, const size_t d2, const size_t c0, const size_t c1, const float scale,
+        const int64_t n_snapshots, char * state, const size_t s1, const size_t s2) {
     ggml_cuda_pdl_sync();
     const int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
     if (i >= total) {
@@ -221,10 +225,23 @@ static __global__ void ssm_conv_fused_f32(
     const int64_t t = i / channels;
     const int64_t seq = t / nt;
     const int64_t pos = t % nt;
+    const int64_t slot = nt - 1 - pos;
+    const bool save = split_input && slot < n_snapshots;
+    float * snapshot = save ? out + total + ((slot*ns + seq)*channels + c)*(nc - 1) : nullptr;
+    float * cache = save && state ? (float *) (state + slot*s2 + seq*s1) + c*(nc - 1) : nullptr;
     const int64_t head = d ? c / (channels / heads) : 0;
     float sum = 0.0f;
     for (int64_t k = 0; k < nc; ++k) {
-        const float xv = *(const float *) (x + (pos + k)*x0 + c*x1 + seq*x2);
+        const int64_t time = pos + k - (nc - 1);
+        const float xv = split_input && time >= 0 ?
+            *(const float *) (cur + c*c0 + (seq*nt + time)*c1) :
+            *(const float *) (x + (pos + k)*x0 + c*x1 + seq*x2);
+        if (save && k > 0) {
+            snapshot[k - 1] = xv;
+            if (cache) {
+                cache[k - 1] = xv;
+            }
+        }
         float tap = *(const float *) (w + k*w0 + c*w1);
         if (d) {
             tap += *(const float *) (d + (nc - 1 - k)*d0 + head*d1 + t*d2);
@@ -234,18 +251,26 @@ static __global__ void ssm_conv_fused_f32(
     out[i] = (*(const float *) (cur + c*c0 + t*c1) + sum)*scale;
 }
 
-void ggml_cuda_op_ssm_conv_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+void ggml_cuda_op_ssm_conv_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * state) {
     const ggml_tensor * x = dst->src[0];
     const ggml_tensor * w = dst->src[1];
     const ggml_tensor * d = dst->src[2];
     const ggml_tensor * cur = dst->src[3];
-    const int64_t total = ggml_nelements(dst);
-    float scale;
-    memcpy(&scale, dst->op_params, sizeof(scale));
-    ssm_conv_fused_f32<<<(unsigned) ((total + 255)/256), 256, 0, ctx.stream()>>>(
-            (const char *) x->data, (const char *) w->data, d ? (const char *) d->data : nullptr,
-            (const char *) cur->data, (float *) dst->data, w->ne[0], w->ne[1], x->ne[0] - w->ne[0] + 1,
-            d ? d->ne[1] : 1, total, x->nb[0], x->nb[1], x->nb[2], w->nb[0], w->nb[1],
-            d ? d->nb[0] : 0, d ? d->nb[1] : 0, d ? d->nb[2] : 0, cur->nb[0], cur->nb[1], scale);
+    const int64_t total = w->ne[1]*cur->ne[1];
+    const int64_t n_snapshots = ggml_get_op_params_i32(dst, 1);
+    const float scale = ggml_get_op_params_f32(dst, 0);
+    const auto launch = [&](auto split_input) {
+        ssm_conv_fused_f32<decltype(split_input)::value><<<(unsigned) ((total + 255)/256), 256, 0, ctx.stream()>>>(
+                (const char *) x->data, (const char *) w->data, d ? (const char *) d->data : nullptr,
+                (const char *) cur->data, (float *) dst->data, w->ne[0], w->ne[1], cur->ne[1]/x->ne[2],
+                x->ne[2], d ? d->ne[1] : 1, total, x->nb[0], x->nb[1], x->nb[2], w->nb[0], w->nb[1],
+                d ? d->nb[0] : 0, d ? d->nb[1] : 0, d ? d->nb[2] : 0, cur->nb[0], cur->nb[1], scale,
+                n_snapshots, state ? (char *) state->data : nullptr, state ? state->nb[1] : 0, state ? state->nb[2] : 0);
+    };
+    if (n_snapshots > 0) {
+        launch(std::true_type{});
+    } else {
+        launch(std::false_type{});
+    }
     CUDA_CHECK(cudaGetLastError());
 }
