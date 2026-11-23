@@ -1360,6 +1360,13 @@ struct ggml_cuda_pool_alloc {
         GGML_ASSERT(pool != nullptr);
         GGML_ASSERT(ptr == nullptr);
         ptr = (T *) pool->alloc(size * sizeof(T), &this->actual_size);
+        {   // SHURA (INK6, debug): GGML_CUDA_POOL_POISON=1 fills every pool allocation with 0xFF (NaN as f16/f32) to find reads of unwritten memory
+            static const bool poison = []() { const char * e = getenv("GGML_CUDA_POOL_POISON"); return e && e[0] == '1'; }();
+            if (poison && ptr) {
+                CUDA_CHECK(cudaDeviceSynchronize());
+                CUDA_CHECK(cudaMemset(ptr, 0xFF, this->actual_size));
+            }
+        }
         return ptr;
     }
 
