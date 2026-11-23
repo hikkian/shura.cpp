@@ -9568,8 +9568,9 @@ struct test_flash_attn_ext_rel : public test_case {
     const int64_t nb;
     const ggml_type type_KV;
     const bool shuffled; // cells in a shuffled order of positions (with gaps in the positions) instead of consecutive ones
+    const bool dense;    // INK5d: false = only the rel op (the dense-mask half needs [kv, nb, n_head] f16 + f32 tables: GiBs at a long cache), for perf
 
-    std::string vars() override { return VARS_TO_STR4(kv, nb, type_KV, shuffled); }
+    std::string vars() override { return dense ? VARS_TO_STR4(kv, nb, type_KV, shuffled) : VARS_TO_STR5(kv, nb, type_KV, shuffled, dense); }
 
     double max_nmse_err() override {
         const char * e = getenv("REL_NMSE");  // set REL_NMSE=1e-12 to print every case's error
@@ -9583,7 +9584,7 @@ struct test_flash_attn_ext_rel : public test_case {
 
     bool run_whole_graph() override { return true; }   // only `out` is compared: err() needs the stacked output
 
-    test_flash_attn_ext_rel(int64_t kv, int64_t nb, ggml_type type_KV, bool shuffled) : kv(kv), nb(nb), type_KV(type_KV), shuffled(shuffled) {}
+    test_flash_attn_ext_rel(int64_t kv, int64_t nb, ggml_type type_KV, bool shuffled, bool dense = true) : kv(kv), nb(nb), type_KV(type_KV), shuffled(shuffled), dense(dense) {}
 
     // positions: pos_k[kv], pos_q[nb]
     void positions(std::vector<int32_t> & pk, std::vector<int32_t> & pq) const {
@@ -9613,6 +9614,10 @@ struct test_flash_attn_ext_rel : public test_case {
         ggml_tensor * out_rel = ggml_flash_attn_ext_rel(ctx, q, k, v, m, t, pk, pq, scale, 0.0f, 0.0f);
         ggml_flash_attn_ext_add_sinks(out_rel, s);
         ggml_prec_set_acc(out_rel, GGML_PREC_F32);
+        if (!dense) {
+            ggml_set_name(out_rel, "out");
+            return out_rel;
+        }
 
         // the dense variant: the way the graph of Inkling builds kq_b today
         ggml_tensor * tp = ggml_cont(ctx, ggml_permute(ctx, t, 1, 0, 2, 3));          // [n_head, extent + 1, nb]
@@ -14604,6 +14609,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     for (int64_t m : {4096, 6144, 6272, 14336}) {
         for (int bs : {1, 2, 3, 4, 8}) {
             test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, m, bs, 4096, {1, 1}, {1, 1}));
+        }
+    }
+
+    // INK5d: FLASH_ATTN_EXT with the relative bias, a batch of 2048 queries after a cache of kv cells (the prefill of a long prompt)
+    for (int64_t kv : {28672, 100352, 303104}) {
+        for (ggml_type tkv : {GGML_TYPE_Q8_0, GGML_TYPE_Q5_0, GGML_TYPE_F16}) {
+            test_cases.emplace_back(new test_flash_attn_ext_rel(kv, 2048, tkv, false, false));
         }
     }
 

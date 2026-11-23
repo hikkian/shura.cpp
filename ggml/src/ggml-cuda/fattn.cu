@@ -1,5 +1,6 @@
 #include "common.cuh"
 #include "fattn-common.cuh"
+#include "fattn-ink.cuh"
 #include "fattn-mma-f16.cuh"
 #include "fattn-tile.cuh"
 #include "fattn-vec.cuh"
@@ -556,6 +557,7 @@ enum best_fattn_kernel {
     BEST_FATTN_KERNEL_TILE    = 200,
     BEST_FATTN_KERNEL_VEC     = 100,
     BEST_FATTN_KERNEL_MMA_F16 = 400,
+    BEST_FATTN_KERNEL_INK     = 500,
 };
 
 // K/V types for which there is a vector kernel template instance, other kernels convert these to f16:
@@ -690,6 +692,9 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         // Keep vec for the same shapes when SHURA_INK_FA_GQA=0 so it can run one head at a time.
         if (ggml_cuda_fattn_rel_gqa_vec_applies(dst) && ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type)) {
             return BEST_FATTN_KERNEL_VEC;
+        }
+        if (ggml_cuda_flash_attn_ext_ink_supported(cc, dst)) {
+            return BEST_FATTN_KERNEL_INK;
         }
         const bool vec_ok = Q->ne[0] <= 256 && Q->ne[0] % 64 == 0 && Q->ne[0] != 192 && K->ne[1] % FATTN_KQ_STRIDE == 0;
         if (vec_ok && Q->ne[1] <= 2 && (Q->ne[3] == 1 || !ggml_is_quantized(K->type))) {
@@ -833,21 +838,22 @@ static void fattn_need_f16(best_fattn_kernel kernel, const ggml_tensor * Q, cons
             need_f16_K = K->type == GGML_TYPE_F32 || f16_fallback;
             need_f16_V = V->type == GGML_TYPE_F32 || f16_fallback;
         } break;
+        case BEST_FATTN_KERNEL_INK:
         case BEST_FATTN_KERNEL_NONE:
             break;
     }
 }
 
 // number of K/V heads per group, 0: no grouping
-static int fattn_rel_group_heads(int device, const ggml_tensor * dst) {
-    if (!ggml_cuda_fattn_has_rel(dst) || dst->src[0]->ne[3] != 1) {
+static int fattn_rel_group_heads(best_fattn_kernel kernel, const ggml_tensor * dst) {
+    if (kernel == BEST_FATTN_KERNEL_INK || !ggml_cuda_fattn_has_rel(dst) || dst->src[0]->ne[3] != 1) {
         return 0;
     }
     const ggml_tensor * Q = dst->src[0];
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
     bool nK, nV;
-    fattn_need_f16(ggml_cuda_get_best_fattn_kernel(device, dst), Q, K, V, nK, nV);
+    fattn_need_f16(kernel, Q, K, V, nK, nV);
     const size_t bytes = (nK && K->type != GGML_TYPE_F16 ? ggml_nelements(K)*sizeof(half) : 0) +
                          (nV && V->type != GGML_TYPE_F16 ? ggml_nelements(V)*sizeof(half) : 0);
     const size_t limit = size_t(256) << 20;
@@ -903,12 +909,15 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     GGML_ASSERT(V != nullptr);
 
     const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel(device, dst);
+    if (kernel == BEST_FATTN_KERNEL_INK) {
+        return ggml_nbytes(dst);
+    }
 
     bool need_f16_K = false;
     bool need_f16_V = false;
     fattn_need_f16(kernel, Q, K, V, need_f16_K, need_f16_V);
 
-    if (const int G = fattn_rel_group_heads(device, dst)) {
+    if (const int G = fattn_rel_group_heads(kernel, dst)) {
         fattn_group_view o;
         fattn_make_group(dst, G, 0, o, GGML_PAD((uintptr_t) dst->data + ggml_nbytes(dst), 128));
         const ggml_cuda_flash_attn_ext_f16_extra_data f16_extra = ggml_cuda_flash_attn_ext_get_f16_extra_data(&o.dst, need_f16_K, need_f16_V);
@@ -934,6 +943,9 @@ static void ggml_cuda_flash_attn_ext_run(ggml_backend_cuda_context & ctx, ggml_t
         case BEST_FATTN_KERNEL_MMA_F16:
             ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);
             break;
+        case BEST_FATTN_KERNEL_INK:
+            ggml_cuda_flash_attn_ext_ink(ctx, dst);
+            break;
     }
 }
 
@@ -941,7 +953,7 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     ggml_cuda_set_device(ctx.device);
     const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst);
 
-    if (const int G = fattn_rel_group_heads(ctx.device, dst)) {
+    if (const int G = fattn_rel_group_heads(kernel, dst)) {
         const ggml_tensor * K = dst->src[1];
         const int64_t n_groups = K->ne[2] / G;
         const int64_t gqa = dst->src[0]->ne[2] / K->ne[2];

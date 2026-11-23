@@ -369,6 +369,10 @@ void llm_graph_input_pos_bucket_kv::set_input(const llama_ubatch * ubatch) {
 void llm_graph_input_out_ids::set_input(const llama_ubatch * ubatch) {
     GGML_ASSERT(out_ids);
 
+    if (n_outputs == 0) {
+        return;
+    }
+
     const int64_t n_tokens = ubatch->n_tokens;
 
     GGML_ASSERT(ggml_backend_buffer_is_host(out_ids->buffer));
@@ -4421,6 +4425,21 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
 
     // SHURA (INK5): the bias inside flash attention; SHURA_INK_FA=0 brings the dense per-head mask back
     static const bool rel_fa_env = []() { const char * e = getenv("SHURA_INK_FA"); return !(e && e[0] == '0'); }();
+    {   // SHURA (INK5d review): one line with the attention path of Inkling, so every measurement can name it
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            auto env = [](const char * name) { const char * e = getenv(name); return e ? e : "unset"; };
+            LLAMA_LOG_INFO("%s: Inkling attention: bias inside flash attention %s (SHURA_INK_FA=%s), batches >= 64: %s "
+                    "(SHURA_INK_FA_STRATA=%s, SHURA_INK_FA_MMA=%s), batches <= 8: %s (SHURA_INK_FA_GQA=%s)\n", __func__,
+                    rel_fa_env && cparams.flash_attn ? "on" : "off", env("SHURA_INK_FA"),
+                    (getenv("SHURA_INK_FA_STRATA") && strcmp(getenv("SHURA_INK_FA_STRATA"), "1") == 0) ? "Strata kernel" :
+                    ((getenv("SHURA_INK_FA_MMA") && strcmp(getenv("SHURA_INK_FA_MMA"), "0") == 0) ? "tile kernel" : "WMMA kernel"),
+                    env("SHURA_INK_FA_STRATA"), env("SHURA_INK_FA_MMA"),
+                    (getenv("SHURA_INK_FA_GQA") && strcmp(getenv("SHURA_INK_FA_GQA"), "0") == 0) ? "vec per head" : "vec, 3 heads per K/V head",
+                    env("SHURA_INK_FA_GQA"));
+        }
+    }
     inp->rel_fa = rel_fa_env && cparams.flash_attn && inp->inp_attn->self_attn_mask.raw->ne[3] == 1 && inp->inp_attn->self_attn_mask_swa.raw->ne[3] == 1;
 
     if (inp->rel_fa) {
@@ -4456,7 +4475,8 @@ ggml_tensor * llm_graph_context::build_attn_rel(
         ggml_tensor * table,
         ggml_tensor * sinks,
             float     kq_scale,
-            int       il) const {
+            int       il,
+        ggml_tensor * query_rows) const {
     GGML_ASSERT(inp->rel_fa && cparams.flash_attn);
     const bool is_swa = hparams.is_swa(il);
 
@@ -4465,13 +4485,19 @@ ggml_tensor * llm_graph_context::build_attn_rel(
     GGML_ASSERT(attn_mask.rows == nullptr);
 
     ggml_tensor * kq_mask = attn_mask.raw;
+    ggml_tensor * pos_q   = inp->inp_pos_q;
+    if (query_rows) {
+        kq_mask = ggml_get_rows(ctx0, kq_mask, query_rows);
+        pos_q = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, pos_q, 1, pos_q->ne[0]), query_rows);
+        pos_q = ggml_reshape_1d(ctx0, pos_q, query_rows->ne[0]);
+    }
     if (kq_mask->type != GGML_TYPE_F16) {
         kq_mask = ggml_cast(ctx0, kq_mask, GGML_TYPE_F16);
     }
 
     rel_table = table;
     rel_pos_k = is_swa ? inp->self_pos_k_swa : inp->self_pos_k;
-    rel_pos_q = inp->inp_pos_q;
+    rel_pos_q = pos_q;
 
     return build_attn_iswa_impl(*this, inp_attn, nullptr, nullptr, nullptr, q_cur, k_cur, v_cur, nullptr, kq_mask, nullptr, sinks, nullptr, kq_scale, il);
 }
