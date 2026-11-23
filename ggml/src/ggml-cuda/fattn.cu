@@ -692,8 +692,8 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
             return BEST_FATTN_KERNEL_VEC;
         }
         static const bool rel_mma_enabled = []() {
-            const char * e = getenv("SHURA_INK_FA_MMA");
-            return e && strcmp(e, "1") == 0;
+            const char * e = getenv("SHURA_INK_FA_MMA");   // INK5b: on by default, =0 switches back to the tile kernel
+            return !e || strcmp(e, "0") != 0;
         }();
         if (rel_mma_enabled && (amd_wmma_available(cc) || turing_mma_available(cc)) &&
                 Q->ne[0] == 128 && Q->ne[1] >= 64 && K->ne[1] % FATTN_KQ_STRIDE == 0) {
