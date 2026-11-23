@@ -1365,6 +1365,7 @@ struct ggml_cuda_pool_alloc {
             if (poison && ptr) {
                 CUDA_CHECK(cudaDeviceSynchronize());
                 CUDA_CHECK(cudaMemset(ptr, 0xFF, this->actual_size));
+                CUDA_CHECK(cudaDeviceSynchronize()); // the memset runs on the legacy stream, ggml's streams do not wait for it
             }
         }
         return ptr;
