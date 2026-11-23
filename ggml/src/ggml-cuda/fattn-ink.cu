@@ -320,7 +320,7 @@ bool ggml_cuda_flash_attn_ext_ink_supported(int cc, const ggml_tensor * dst) {
 #if defined(GGML_USE_HIP) && defined(FLASH_ATTN_AVAILABLE)
     static const bool enabled = []() {
         const char * e = getenv("SHURA_INK_FA_STRATA");
-        return e && strcmp(e, "0") != 0;
+        return !e || strcmp(e, "0") != 0;   // on by default (INK5d); SHURA_INK_FA_STRATA=0 switches back to the INK5b WMMA kernel
     }();
     if (!enabled || !GGML_CUDA_CC_IS_RDNA3_0(cc)) {
         return false;
