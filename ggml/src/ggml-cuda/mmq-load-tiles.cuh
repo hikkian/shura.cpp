@@ -1739,16 +1739,9 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fu
     float * x_df = (float *) (x_qs + txs.qs);
 #endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
 
-#if defined(RDNA3) && defined(AMD_WMMA_AVAILABLE)
-    constexpr int subblocks_per_thread = 1;
-#else
-    constexpr int subblocks_per_thread = QK_NVFP4 / QK_NVFP4_SUB;
-#endif
-    constexpr int threads_per_block = (QK_NVFP4 / QK_NVFP4_SUB) / subblocks_per_thread;
-    constexpr int threads_per_row = MMQ_ITER_K / QK_NVFP4 * threads_per_block;
+    constexpr int threads_per_row = MMQ_ITER_K / QK_NVFP4;
     constexpr int rows_per_warp = warp_size / threads_per_row;
-    const int kbx = (threadIdx.x % threads_per_row) / threads_per_block;
-    const int sub0 = (threadIdx.x % threads_per_block) * subblocks_per_thread;
+    const int kbx = threadIdx.x % threads_per_row;
     const int row_in_warp = threadIdx.x / threads_per_row;
 
 #pragma unroll
@@ -1765,7 +1758,7 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fu
         const int ksc = 4 * kbx;
 
 #pragma unroll
-        for (int sub = sub0; sub < sub0 + subblocks_per_thread; ++sub) {
+        for (int sub = 0; sub < QK_NVFP4 / QK_NVFP4_SUB; ++sub) {
             const int2 q0 = get_int_from_table_16(src_qs[2 * sub + 0], kvalues_mxfp4);
             const int2 q1 = get_int_from_table_16(src_qs[2 * sub + 1], kvalues_mxfp4);
 
