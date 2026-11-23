@@ -369,6 +369,10 @@ void llm_graph_input_pos_bucket_kv::set_input(const llama_ubatch * ubatch) {
 void llm_graph_input_out_ids::set_input(const llama_ubatch * ubatch) {
     GGML_ASSERT(out_ids);
 
+    if (n_outputs == 0) {
+        return;
+    }
+
     const int64_t n_tokens = ubatch->n_tokens;
 
     GGML_ASSERT(ggml_backend_buffer_is_host(out_ids->buffer));
@@ -4456,7 +4460,8 @@ ggml_tensor * llm_graph_context::build_attn_rel(
         ggml_tensor * table,
         ggml_tensor * sinks,
             float     kq_scale,
-            int       il) const {
+            int       il,
+        ggml_tensor * query_rows) const {
     GGML_ASSERT(inp->rel_fa && cparams.flash_attn);
     const bool is_swa = hparams.is_swa(il);
 
@@ -4465,13 +4470,19 @@ ggml_tensor * llm_graph_context::build_attn_rel(
     GGML_ASSERT(attn_mask.rows == nullptr);
 
     ggml_tensor * kq_mask = attn_mask.raw;
+    ggml_tensor * pos_q   = inp->inp_pos_q;
+    if (query_rows) {
+        kq_mask = ggml_get_rows(ctx0, kq_mask, query_rows);
+        pos_q = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, pos_q, 1, pos_q->ne[0]), query_rows);
+        pos_q = ggml_reshape_1d(ctx0, pos_q, query_rows->ne[0]);
+    }
     if (kq_mask->type != GGML_TYPE_F16) {
         kq_mask = ggml_cast(ctx0, kq_mask, GGML_TYPE_F16);
     }
 
     rel_table = table;
     rel_pos_k = is_swa ? inp->self_pos_k_swa : inp->self_pos_k;
-    rel_pos_q = inp->inp_pos_q;
+    rel_pos_q = pos_q;
 
     return build_attn_iswa_impl(*this, inp_attn, nullptr, nullptr, nullptr, q_cur, k_cur, v_cur, nullptr, kq_mask, nullptr, sinks, nullptr, kq_scale, il);
 }

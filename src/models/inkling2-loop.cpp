@@ -79,6 +79,9 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
     const int end   = m.core_end;
 
     auto * cur = build_inputs();
+    if (end < m.n_phys) {
+        build_last_layer_inputs(m.n_phys - 1);
+    }
     std::vector<ggml_tensor *> blocks;
     for (int il = 0; il < start; ++il) {
         cur = build_layer(il, il, cur, blocks);
