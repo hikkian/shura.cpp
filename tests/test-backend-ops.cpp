@@ -13943,7 +13943,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // FLASH_ATTN_EXT with the relative bias inside the kernel (INK5), shapes of Inkling 2 Mini
     for (ggml_type tkv : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q5_0, GGML_TYPE_Q4_0}) {
         for (int64_t kv : {256, 1280, 4096}) {
-            for (int64_t nb : {1, 2, 8, 512}) {
+            for (int64_t nb : {1, 2, 4, 5, 8, 512}) {
                 if (nb > kv) { continue; }
                 for (bool shuffled : {false, true}) {
                     test_cases.emplace_back(new test_flash_attn_ext_rel(kv, nb, tkv, shuffled));
@@ -13953,16 +13953,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_flash_attn_ext_rel(256, 64, GGML_TYPE_F16, false));
     test_cases.emplace_back(new test_flash_attn_ext_rel(1280, 65, GGML_TYPE_F16, true));
-    // batch of 3 (the MTP verify batch) goes to the tile kernel; a larger batch with the grouped f16 copy of a quantized cache
-    for (ggml_type tkv : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q5_0}) {
+    // MTP verify batch and a larger batch with a grouped f16 copy of the quantized cache.
+    for (ggml_type tkv : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q5_0, GGML_TYPE_Q4_0}) {
         test_cases.emplace_back(new test_flash_attn_ext_rel(1280, 3, tkv, true));
     }
     test_cases.emplace_back(new test_flash_attn_ext_rel(98304, 64, GGML_TYPE_Q5_0, true));
-    // the K/V heads are converted to f16 in groups when the copy would be large (INK5): 98304 cells, 8 heads, tile kernel
+    // Long-context verify batches with quantized K/V.
     test_cases.emplace_back(new test_flash_attn_ext_rel(98304, 8, GGML_TYPE_Q8_0, false));
     test_cases.emplace_back(new test_flash_attn_ext_rel(98304, 8, GGML_TYPE_Q4_0, true));
-    // the whole cache of 303104 cells: only a single token (the dense-mask variant of a batch would have more than 2^31 elements)
-    for (ggml_type tkv : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+    // Use one query to limit the size of the dense reference mask at 303104 cells.
+    for (ggml_type tkv : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q5_0, GGML_TYPE_Q4_0}) {
         test_cases.emplace_back(new test_flash_attn_ext_rel(303104, 1, tkv, true));
     }
 

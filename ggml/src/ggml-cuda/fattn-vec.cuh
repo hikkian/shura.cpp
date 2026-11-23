@@ -22,6 +22,14 @@ static constexpr __device__ int ggml_cuda_fattn_vec_get_nthreads_device() {
     return 128;
 }
 
+static constexpr __host__ __device__ bool fattn_vec_gqa_quant_type(ggml_type type) {
+    return type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q4_0;
+}
+
+static constexpr bool fattn_vec_rel_gqa_type(ggml_type type) {
+    return type == GGML_TYPE_F16 || fattn_vec_gqa_quant_type(type);
+}
+
 // Currently llvm with the amdgcn target does not support unrolling loops
 // that contain a break that can not be resolved at compile time.
 #ifdef __clang__
@@ -105,7 +113,9 @@ static __global__ void flash_attn_ext_vec(
 #endif // GGML_USE_HIP
 
     constexpr int nthreads    = ggml_cuda_fattn_vec_get_nthreads_device();
-    constexpr int nthreads_KQ = (type_K == GGML_TYPE_F16 || type_K == GGML_TYPE_BF16) ? 128 / cpy_nb : nthreads_KQ_q;
+    constexpr bool K_blk_regs = ncols2 == 3 && fattn_vec_gqa_quant_type(type_K);
+    constexpr int nthreads_KQ = K_blk_regs ? D/QK8_1 :
+        (type_K == GGML_TYPE_F16 || type_K == GGML_TYPE_BF16) ? 128/cpy_nb : nthreads_KQ_q;
     constexpr int nthreads_V  = (type_V == GGML_TYPE_F16 || type_V == GGML_TYPE_BF16) ? 128 / cpy_nb : nthreads_V_q;
 
     static_assert(WARP_SIZE % nthreads_KQ == 0, "bad nthreads_K");
@@ -120,7 +130,10 @@ static __global__ void flash_attn_ext_vec(
     // it with the Q of all packed heads. (The turbo4 V shuffle of the shura branch is gone with the TurboQuant types.)
     constexpr bool V_shfl = false;
     // REBASE1: also K q4_0 (the long 262k profile, K/V q4_0): the thread unpacks its q4_0 block into the same 8 ints
-    constexpr bool K_blk = ncols2 > 1 && (type_K == GGML_TYPE_Q8_0 || type_K == GGML_TYPE_Q4_0 || type_K == GGML_TYPE_Q5_0) && D == 256 && nthreads_KQ == 8;
+    constexpr bool K_blk = ncols2 > 1 && fattn_vec_gqa_quant_type(type_K) && nthreads_KQ == D/QK8_1;
+    constexpr bool K_blk_shared = K_blk && !K_blk_regs;
+    static_assert(ncols2 != 3 || (D == 128 && ncols == 3 && !use_logit_softcap));
+    static_assert(FATTN_KQ_STRIDE % nthreads == 0);
 #ifdef V_DOT2_F32_F16_AVAILABLE
     constexpr dequantize_V_t dequantize_V = get_dequantize_V<type_V, half,  V_rows_per_thread>();
 #else
@@ -135,9 +148,9 @@ static __global__ void flash_attn_ext_vec(
     const int sequence = blockIdx.z / (ncols2 > 1 ? ne12 : ne02);
     const int kvhead   = ncols2 > 1 ? blockIdx.z - sequence*ne12 : (blockIdx.z - sequence*ne02) / gqa_ratio;
     const int head     = ncols2 > 1 ? kvhead*gqa_ratio : blockIdx.z - sequence*ne02; // first Q head of this block
-    Q += nb03*sequence + nb02* head              + nb01*ic0;
-    K += nb13*sequence + nb12*kvhead;
-    V += nb23*sequence + nb22*kvhead;
+    Q += int64_t(nb03)*sequence + int64_t(nb02)*head + int64_t(nb01)*ic0;
+    K += nb13*sequence + int64_t(nb12)*kvhead;
+    V += nb23*sequence + int64_t(nb22)*kvhead;
 
     const half * maskh  = mask ? (const half  *) (mask + nb33*(sequence % ne33) + nb32*(head % ne32) + nb31*ic0) : nullptr;
 
@@ -152,10 +165,10 @@ static __global__ void flash_attn_ext_vec(
     constexpr int ne_combine = nwarps*V_cols_per_iter*D;
 #ifdef V_DOT2_F32_F16_AVAILABLE
     half2            VKQ[ncols][(D/2)/nthreads_V] = {{{0.0f, 0.0f}}};
-    __shared__ half   KQ[ne_KQ > ne_combine ? ne_KQ : ne_combine];
+    __shared__ __align__(16) half  KQ[ne_KQ > ne_combine ? ne_KQ : ne_combine];
 #else
     float2           VKQ[ncols][(D/2)/nthreads_V] = {{{0.0f, 0.0f}}};
-    __shared__ float  KQ[ne_KQ > ne_combine ? ne_KQ : ne_combine];
+    __shared__ __align__(16) float KQ[ne_KQ > ne_combine ? ne_KQ : ne_combine];
 #endif // V_DOT2_F32_F16_AVAILABLE
 
     float KQ_max[ncols];
@@ -172,11 +185,11 @@ static __global__ void flash_attn_ext_vec(
 #else
     __align__(16) float2 Q_reg[ncols][K_blk ? 1 : (D/2)/nthreads_KQ] = {{{0.0f, 0.0f}}}; // May be only partially initialized.
 #endif // V_DOT2_F32_F16_AVAILABLE
-    int    Q_i32[ncols][K_blk ? 1 : (1 > D/(sizeof(int)*nthreads_KQ) ? 1 : D/(sizeof(int)*nthreads_KQ))];
-    // GQA-packed q8_0 K: the quantized Q of all packed heads lives in LDS (not registers)
-    __shared__ __align__(16) int   Q_sh_i32[K_blk ? ncols : 1][K_blk ? D/sizeof(int) : 1];
-    __shared__ float2 Q_sh_ds[K_blk ? ncols : 1][K_blk ? D/QK8_1 : 1]; // (d, sum) of the q8_1 Q blocks
-    float2  Q_ds[ncols][K_blk ? 1 : (1 > D/(sizeof(int)*nthreads_KQ) ? 1 : D/(sizeof(int)*nthreads_KQ))];
+    constexpr int Q_i32_per_lane = D/(sizeof(int)*nthreads_KQ);
+    int    Q_i32[ncols][K_blk_shared || Q_i32_per_lane == 0 ? 1 : Q_i32_per_lane];
+    float2 Q_ds[ncols][K_blk_regs || K_blk_shared || Q_i32_per_lane == 0 ? 1 : Q_i32_per_lane];
+    __shared__ __align__(16) int Q_sh_i32[K_blk_shared ? ncols : 1][K_blk_shared ? D/sizeof(int) : 1];
+    __shared__ float2 Q_sh_ds[K_blk_shared ? ncols : 1][K_blk_shared ? D/QK8_1 : 1];
 
     ggml_cuda_pdl_sync();
     if constexpr (Q_q8_1) {
@@ -223,7 +236,7 @@ static __global__ void flash_attn_ext_vec(
             int    * tmp_q_i32 = (int    *) &KQ[j*D];
             float2 * tmp_q_ds  = (float2 *) (tmp_q_i32 + D/sizeof(int));
 
-            if constexpr (K_blk) {
+            if constexpr (K_blk_shared) {
                 // copy the quantized Q of column j to its dedicated LDS slot (read per K block in the key loop)
                 for (int i = tid; i < int(D/sizeof(int)); i += nthreads) {
                     Q_sh_i32[j][i] = tmp_q_i32[i];
@@ -231,14 +244,21 @@ static __global__ void flash_attn_ext_vec(
                 if (tid < D/QK8_1) {
                     Q_sh_ds[j][tid] = tmp_q_ds[tid];
                 }
+            } else if constexpr (K_blk_regs) {
+                const int lane_KQ = threadIdx.x % nthreads_KQ;
+#pragma unroll
+                for (int m = 0; m < QI8_1; ++m) {
+                    Q_i32[j][m] = tmp_q_i32[lane_KQ*QI8_1 + m];
+                }
+                Q_ds[j][0] = tmp_q_ds[lane_KQ];
             } else {
 #pragma unroll
-            for (int i0 = 0; i0 < int(D/sizeof(int)); i0 += nthreads_KQ) {
-                const int i = i0 + (nthreads_KQ == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_KQ);
+                for (int i0 = 0; i0 < int(D/sizeof(int)); i0 += nthreads_KQ) {
+                    const int i = i0 + (nthreads_KQ == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_KQ);
 
-                Q_i32[j][i0/nthreads_KQ] = tmp_q_i32[i];
-                Q_ds[j][i0/nthreads_KQ]  = tmp_q_ds[i/QI8_1];
-            }
+                    Q_i32[j][i0/nthreads_KQ] = tmp_q_i32[i];
+                    Q_ds[j][i0/nthreads_KQ]  = tmp_q_ds[i/QI8_1];
+                }
             }
         }
 
@@ -311,12 +331,9 @@ static __global__ void flash_attn_ext_vec(
     }
 
     const int k_VKQ_max = KV_max ? KV_max[sequence*gridDim.x + blockIdx.x] : ne11;
-    K     += blockIdx.y*nthreads * nb11;
-    V     += blockIdx.y*nthreads * nb21;
-    maskh += blockIdx.y*nthreads;
-    for (int k_VKQ_0 = blockIdx.y*nthreads; k_VKQ_0 < k_VKQ_max; k_VKQ_0 += gridDim.y*nthreads,
-             // Increment pointers after each loop:
-             K += gridDim.y*nthreads*nb11, V += gridDim.y*nthreads*nb21, maskh += gridDim.y*nthreads) {
+    for (int k_VKQ_0 = blockIdx.y*nthreads; k_VKQ_0 < k_VKQ_max; k_VKQ_0 += gridDim.y*nthreads) {
+        const char * K_tile = K + int64_t(k_VKQ_0)*nb11;
+        const char * V_tile = V + int64_t(k_VKQ_0)*nb21;
 
         // Calculate KQ tile and keep track of new maximum KQ values:
         float KQ_reg[ncols]; // KQ in registers.
@@ -333,10 +350,16 @@ static __global__ void flash_attn_ext_vec(
         for (int i_KQ_0 = 0; i_KQ_0 < nthreads_KQ; ++i_KQ_0) {
             const int i_KQ = threadIdx.y*WARP_SIZE + (nthreads_KQ == WARP_SIZE ? 0 : (threadIdx.x & ~(nthreads_KQ-1))) + i_KQ_0;
 
+            constexpr bool K_f16_packed = ncols2 == 3 && type_K == GGML_TYPE_F16;
+            float KQ_f16[ncols] = {};
+            if constexpr (K_f16_packed) {
+                vec_dot_fattn_vec_KQ_f16_packed<D, nthreads_KQ>(K_tile + i_KQ*nb11, Q_reg, KQ_f16);
+            }
+
             int   K_blk_i32[K_blk ? QI8_1 : 1];
             float K_blk_d = 0.0f;
             if constexpr (K_blk && type_K == GGML_TYPE_Q8_0) {
-                const block_q8_0 * K_b = ((const block_q8_0 *) (K + i_KQ*nb11)) + (threadIdx.x % nthreads_KQ);
+                const block_q8_0 * K_b = ((const block_q8_0 *) (K_tile + i_KQ*nb11)) + (threadIdx.x % nthreads_KQ);
 #pragma unroll
                 for (int m = 0; m < int(QI8_1); ++m) {
                     if (GQA_ABL & 1) { K_blk_i32[m] = m ^ int(threadIdx.x); } else
@@ -346,7 +369,7 @@ static __global__ void flash_attn_ext_vec(
             } else if constexpr (K_blk && type_K == GGML_TYPE_Q4_0) {
                 // q4_0: qs[i] holds element i (low nibble) and element i+16 (high nibble), so int m gives the elements of
                 // Q ints m (low) and m+4 (high); the -8 offset is applied once per block with the Q sum
-                const block_q4_0 * K_b = ((const block_q4_0 *) (K + i_KQ*nb11)) + (threadIdx.x % nthreads_KQ);
+                const block_q4_0 * K_b = ((const block_q4_0 *) (K_tile + i_KQ*nb11)) + (threadIdx.x % nthreads_KQ);
 #pragma unroll
                 for (int m = 0; m < int(QI4_0); ++m) {
                     int v;
@@ -357,8 +380,8 @@ static __global__ void flash_attn_ext_vec(
                 K_blk_d = __half2float(K_b->d);
             } else if constexpr (K_blk && type_K == GGML_TYPE_Q5_0) {
                 // q5_0: as q4_0, plus the fifth bit of element i from qh bit i; offset -16
-                const block_q5_0 * K_b = ((const block_q5_0 *) (K + i_KQ*nb11)) + (threadIdx.x % nthreads_KQ);
-                int qh;
+                const block_q5_0 * K_b = ((const block_q5_0 *) (K_tile + i_KQ*nb11)) + (threadIdx.x % nthreads_KQ);
+                uint32_t qh;
                 ggml_cuda_memcpy_1<sizeof(int), 2>(&qh, K_b->qh);
 #pragma unroll
                 for (int m = 0; m < int(QI5_0); ++m) {
@@ -366,8 +389,8 @@ static __global__ void flash_attn_ext_vec(
                     ggml_cuda_memcpy_1<sizeof(int), 2>(&v, K_b->qs + 4*m);
                     int lo = v & 0x0F0F0F0F;
                     int hi = (v >> 4) & 0x0F0F0F0F;
-                    const int bl = qh >> (4*m);
-                    const int bh = qh >> (4*m + 16);
+                    const uint32_t bl = qh >> (4*m);
+                    const uint32_t bh = qh >> (4*m + 16);
                     lo |= ((bl << 4) & 0x00000010) | ((bl << 11) & 0x00001000) | ((bl << 18) & 0x00100000) | ((bl << 25) & 0x10000000);
                     hi |= ((bh << 4) & 0x00000010) | ((bh << 11) & 0x00001000) | ((bh << 18) & 0x00100000) | ((bh << 25) & 0x10000000);
                     K_blk_i32[m]         = lo;
@@ -379,10 +402,22 @@ static __global__ void flash_attn_ext_vec(
 #pragma unroll
             for (int j = 0; j < ncols; ++j) {
                 float sum;
-                if constexpr (K_blk) {
-                    const int4 * q4 = (const int4 *) &Q_sh_i32[j][(threadIdx.x % nthreads_KQ)*QI8_1];
-                    const int4 qa = q4[0];
-                    const int4 qb = q4[1];
+                if constexpr (K_f16_packed) {
+                    sum = KQ_f16[j];
+                } else if constexpr (K_blk) {
+                    int4 qa, qb;
+                    float2 qds;
+                    if constexpr (K_blk_regs) {
+                        qa = make_int4(Q_i32[j][0], Q_i32[j][1], Q_i32[j][2], Q_i32[j][3]);
+                        qb = make_int4(Q_i32[j][4], Q_i32[j][5], Q_i32[j][6], Q_i32[j][7]);
+                        qds = Q_ds[j][0];
+                    } else {
+                        const int lane_KQ = threadIdx.x % nthreads_KQ;
+                        const int4 * q4 = (const int4 *) &Q_sh_i32[j][lane_KQ*QI8_1];
+                        qa = q4[0];
+                        qb = q4[1];
+                        qds = Q_sh_ds[j][lane_KQ];
+                    }
                     int sumi = ggml_cuda_dp4a(K_blk_i32[0], qa.x, 0);
                     sumi = ggml_cuda_dp4a(K_blk_i32[1], qa.y, sumi);
                     sumi = ggml_cuda_dp4a(K_blk_i32[2], qa.z, sumi);
@@ -391,7 +426,6 @@ static __global__ void flash_attn_ext_vec(
                     sumi = ggml_cuda_dp4a(K_blk_i32[5], qb.y, sumi);
                     sumi = ggml_cuda_dp4a(K_blk_i32[6], qb.z, sumi);
                     sumi = ggml_cuda_dp4a(K_blk_i32[7], qb.w, sumi);
-                    const float2 qds = Q_sh_ds[j][threadIdx.x % nthreads_KQ];
                     if constexpr (type_K == GGML_TYPE_Q4_0) {
                         sum = K_blk_d * (qds.x * float(sumi) - 8.0f * qds.y);
                     } else if constexpr (type_K == GGML_TYPE_Q5_0) {
@@ -400,7 +434,7 @@ static __global__ void flash_attn_ext_vec(
                         sum = K_blk_d * qds.x * float(sumi);
                     }
                 } else {
-                    sum = vec_dot_KQ(K + i_KQ*nb11, Q_reg[j], Q_i32[j], Q_ds[j]);
+                    sum = vec_dot_KQ(K_tile + i_KQ*nb11, Q_reg[j], Q_i32[j], Q_ds[j]);
                 }
                 if (!(GQA_ABL & 8)) sum = warp_reduce_sum<nthreads_KQ>(sum);
 
@@ -409,11 +443,10 @@ static __global__ void flash_attn_ext_vec(
                 }
 
                 if (mask && (ncols1 == 1 || ic0 + j/ncols2 < int(ne01.z))) {
-                    sum += slope*__half2float(maskh[(j/ncols2)*ne11 + i_KQ]);
+                    sum += slope*__half2float(maskh[(j/ncols2)*(nb31/sizeof(half)) + k_VKQ_0 + i_KQ]);
                 }
-                if (ncols2 == 1 && rel.table && (ncols1 == 1 || ic0 + j < int(ne01.z))) {
-                    // SHURA (INK5): relative bias of the query ic0 + j on the cell k_VKQ_0 + i_KQ
-                    sum += fattn_rel_bias(rel, sequence, head, ic0 + j, k_VKQ_0 + i_KQ);
+                if ((ncols2 == 1 || ncols2 == 3) && rel.table && (ncols1 == 1 || ic0 + j/ncols2 < int(ne01.z))) {
+                    sum += fattn_rel_bias(rel, sequence, head + j%ncols2, ic0 + j/ncols2, k_VKQ_0 + i_KQ);
                 }
 
                 KQ_max_new[j] = fmaxf(KQ_max_new[j], sum + FATTN_KQ_MAX_OFFSET);
@@ -470,14 +503,14 @@ static __global__ void flash_attn_ext_vec(
                 half2 tmp[V_rows_per_thread/2];
                 if constexpr (type_V == GGML_TYPE_BF16) {
                     float2 tmp_f[V_rows_per_thread/2];
-                    dequantize_V(V + k*nb21, tmp_f,
+                    dequantize_V(V_tile + k*nb21, tmp_f,
                         2*i_VKQ_0 + (nthreads_V == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_V)*V_rows_per_thread);
 #pragma unroll
                     for (int i_VKQ_1 = 0; i_VKQ_1 < V_rows_per_thread/2; ++i_VKQ_1) {
                         tmp[i_VKQ_1] = __float22half2_rn(tmp_f[i_VKQ_1]);
                     }
                 } else {
-                    dequantize_V(V + k*nb21, tmp,
+                    dequantize_V(V_tile + k*nb21, tmp,
                         2*i_VKQ_0 + (nthreads_V == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_V)*V_rows_per_thread);
                 }
 #pragma unroll
@@ -497,7 +530,7 @@ static __global__ void flash_attn_ext_vec(
 #pragma unroll
             for (int i_VKQ_0 = 0; i_VKQ_0 < D/2; i_VKQ_0 += nthreads_V*V_rows_per_thread/2) {
                 float2 tmp[V_rows_per_thread/2];
-                dequantize_V(V + k*nb21, tmp,
+                dequantize_V(V_tile + k*nb21, tmp,
                     2*i_VKQ_0 + (nthreads_V == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_V)*V_rows_per_thread);
 #pragma unroll
                 for (int i_VKQ_1 = 0; i_VKQ_1 < V_rows_per_thread/2; ++i_VKQ_1) {
@@ -677,7 +710,13 @@ void ggml_cuda_flash_attn_ext_vec_case_impl(ggml_backend_cuda_context & ctx, ggm
     const bool need_f16_K = type_K == GGML_TYPE_F16;
     const bool need_f16_V = type_V == GGML_TYPE_F16;
     constexpr size_t nbytes_shared = 0;
-    launch_fattn<D, cols_per_block, ncols2>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false, false);
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * mask = dst->src[3];
+    // The mask scan reads whole query tiles and expects one mask per sequence.
+    const bool allow_mask_scan = mask && mask->ne[1] >= GGML_PAD(Q->ne[1], cols_per_block) &&
+        mask->ne[3] == Q->ne[3] && mask->nb[1] % sizeof(half2) == 0;
+    launch_fattn<D, cols_per_block, ncols2>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, D, need_f16_K, need_f16_V,
+        false, false, WARP_SIZE, false, allow_mask_scan);
 }
 
 
@@ -709,6 +748,24 @@ static inline bool ggml_cuda_fattn_gqa_vec_applies(const ggml_tensor * dst) {
 #endif // GGML_USE_HIP
 }
 
+static inline bool ggml_cuda_fattn_rel_gqa_vec_applies(const ggml_tensor * dst) {
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+    if (!ggml_cuda_fattn_has_rel(dst) || dst->src[5] || !mask || mask->ne[2] != 1 ||
+            Q->ne[0] != 128 || K->ne[0] != 128 || V->ne[0] != 128 || Q->ne[1] > 8 ||
+            Q->ne[2] != 3*K->ne[2] || V->ne[2] != K->ne[2] || V->ne[1] != K->ne[1] ||
+            K->ne[1] % FATTN_KQ_STRIDE != 0 || mask->ne[0] < K->ne[1] || mask->ne[1] < Q->ne[1] ||
+            !fattn_vec_rel_gqa_type(K->type) || !fattn_vec_rel_gqa_type(V->type)) {
+        return false;
+    }
+    float max_bias, logit_softcap;
+    memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
+    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+    return max_bias == 0.0f && logit_softcap == 0.0f;
+}
+
 template <int D, ggml_type type_K, ggml_type type_V>
 void ggml_cuda_flash_attn_ext_vec_case(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * KQV = dst;
@@ -716,6 +773,17 @@ void ggml_cuda_flash_attn_ext_vec_case(ggml_backend_cuda_context & ctx, ggml_ten
 
     float logit_softcap;
     memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
+
+    if constexpr (D == 128 && fattn_vec_rel_gqa_type(type_K) && fattn_vec_rel_gqa_type(type_V)) {
+        static const bool rel_gqa_enabled = []() {
+            const char * e = getenv("SHURA_INK_FA_GQA");
+            return !e || strcmp(e, "0") != 0;
+        }();
+        if (rel_gqa_enabled && ggml_cuda_fattn_rel_gqa_vec_applies(dst)) {
+            ggml_cuda_flash_attn_ext_vec_case_impl<D, 1, 3, type_K, type_V, false>(ctx, dst);
+            return;
+        }
+    }
 
 #if defined(GGML_USE_HIP)
     // GQA-packed decode path (opt-in): one block handles all Q heads of one KV head, K/V rows are read and unpacked once.

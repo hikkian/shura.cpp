@@ -142,6 +142,31 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_f16(
     return sum;
 }
 
+template <int D, int nthreads, int ncols, typename T>
+static __device__ __forceinline__ void vec_dot_fattn_vec_KQ_f16_packed(
+        const char * K, const T (&Q)[ncols][D/(2*nthreads)], float (&sum)[ncols]) {
+    constexpr int cpy_ne = ggml_cuda_get_max_cpy_bytes() / sizeof(half2);
+    const half2 * K_h2 = (const half2 *) K;
+
+#pragma unroll
+    for (int i0 = 0; i0 < D/2; i0 += nthreads*cpy_ne) {
+        __align__(16) half2 tmp[cpy_ne];
+        ggml_cuda_memcpy_1<sizeof(tmp)>(tmp, K_h2 + i0 + (threadIdx.x % nthreads)*cpy_ne);
+#pragma unroll
+        for (int i = 0; i < cpy_ne; ++i) {
+#ifdef V_DOT2_F32_F16_AVAILABLE
+            const half2 k = tmp[i];
+#else
+            const float2 k = __half22float2(tmp[i]);
+#endif
+#pragma unroll
+            for (int j = 0; j < ncols; ++j) {
+                ggml_cuda_mad(sum[j], k, Q[j][i0/nthreads + i]);
+            }
+        }
+    }
+}
+
 template <int D, int nthreads>
 static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_bf16(
     const char * __restrict__ K_c, const void * __restrict__ Q_v, const int * __restrict__ Q_q8 , const void * __restrict__ Q_ds_v) {
@@ -1059,7 +1084,7 @@ template <int DV, int ncols1, int ncols2>
 void launch_fattn(
     ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_kernel_t fattn_kernel, const int nwarps, const size_t nbytes_shared,
     const int nbatch_fa, const bool need_f16_K, const bool need_f16_V, const bool stream_k, const bool use_sparse,
-    const int warp_size = WARP_SIZE, const bool async_kv_preload = false
+    const int warp_size = WARP_SIZE, const bool async_kv_preload = false, const bool allow_mask_scan = true
 ) {
     constexpr int ncols = ncols1 * ncols2;
 
@@ -1197,7 +1222,8 @@ void launch_fattn(
     // Optional optimization where the mask is scanned to determine whether part of the calculation can be skipped.
     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
     //     multiple sequences of possibly different lengths, or kv_rows lists that end with padding.
-    const bool scan_mask = !use_sparse && mask && mask->ne[2] == 1 && n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows);
+    const bool scan_mask = allow_mask_scan && !use_sparse && mask && mask->ne[2] == 1 &&
+        n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows);
     if (scan_mask) {
         const int64_t s31 = mask->nb[1] / sizeof(half2);
         const int64_t s33 = mask->nb[3] / sizeof(half2);

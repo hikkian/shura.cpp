@@ -687,6 +687,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         if (kv_rows || !mask) {
             return BEST_FATTN_KERNEL_NONE;
         }
+        // Keep vec for the same shapes when SHURA_INK_FA_GQA=0 so it can run one head at a time.
+        if (ggml_cuda_fattn_rel_gqa_vec_applies(dst) && ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type)) {
+            return BEST_FATTN_KERNEL_VEC;
+        }
         const bool vec_ok = Q->ne[0] <= 256 && Q->ne[0] % 64 == 0 && Q->ne[0] != 192 && K->ne[1] % FATTN_KQ_STRIDE == 0;
         if (vec_ok && Q->ne[1] <= 2 && (Q->ne[3] == 1 || !ggml_is_quantized(K->type))) {
             return BEST_FATTN_KERNEL_VEC;
