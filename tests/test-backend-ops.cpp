@@ -5026,6 +5026,56 @@ struct test_ssm_conv : public test_case {
     }
 };
 
+// GGML_OP_SSM_CONV_FUSED
+struct test_ssm_conv_fused : public test_case {
+    const int64_t channels, heads, tokens, seqs;
+    const bool dynamic;
+    ggml_tensor * x = nullptr;
+    ggml_tensor * w = nullptr;
+    ggml_tensor * d = nullptr;
+    ggml_tensor * cur = nullptr;
+
+    std::string vars() override {
+        return VARS_TO_STR5(channels, heads, tokens, seqs, dynamic);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double err(const float * a, const float * b, size_t n) override {
+        const std::vector<float> xv = tensor_to_float(x);
+        const std::vector<float> wv = tensor_to_float(w);
+        const std::vector<float> dv = d ? tensor_to_float(d) : std::vector<float>();
+        const std::vector<float> cv = tensor_to_float(cur);
+        std::vector<float> expected(n);
+        const int64_t nt = tokens/seqs;
+        const float scale = 1.0f/sqrtf((dynamic ? 2 : 1)*4 + 1);
+        for (int64_t t = 0; t < tokens; ++t) {
+            for (int64_t c = 0; c < channels; ++c) {
+                float sum = 0.0f;
+                for (int64_t k = 0; k < 4; ++k) {
+                    const int64_t ix = ((t/nt)*channels + c)*(nt + 3) + t%nt + k;
+                    const float tap = wv[c*4 + k] + (d ? dv[(t*heads + c/(channels/heads))*4 + 3 - k] : 0.0f);
+                    sum += xv[ix]*tap;
+                }
+                expected[t*channels + c] = (cv[t*channels + c] + sum)*scale;
+            }
+        }
+        return std::max(nmse(expected.data(), a, n), nmse(expected.data(), b, n));
+    }
+
+    test_ssm_conv_fused(int64_t channels, int64_t heads, int64_t tokens, int64_t seqs, bool dynamic)
+        : channels(channels), heads(heads), tokens(tokens), seqs(seqs), dynamic(dynamic) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t nc = 4;
+        x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, nc - 1 + tokens/seqs, channels, seqs);
+        w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nc, channels);
+        d = dynamic ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, nc, heads, tokens) : nullptr;
+        cur = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, channels, tokens);
+        return ggml_ssm_conv_fused(ctx, x, w, d, cur, 1.0f/sqrtf((dynamic ? 2 : 1)*nc + 1));
+    }
+};
+
 // GGML_OP_SSM_CONV + GGML_OP_ADD (channel-wise bias, optional) + GGML_OP_UNARY(SILU) (fused operation)
 struct test_ssm_conv_bias_silu : public test_case {
     const ggml_type type;
@@ -12222,6 +12272,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 test_cases.emplace_back(new test_rms_norm_mul_rope({n, 2, 3, 1}, 1e-6f, false, false, true, mode, true, true, GGML_TYPE_F16, true, truncate));
                 for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16}) {
                     test_cases.emplace_back(new test_rms_norm_mul_rope({n, 2, 3, 1}, 1e-6f, false, true, true, mode, true, true, type, true, truncate));
+                }
+            }
+        }
+    }
+
+    for (int64_t channels : { 2048, 3072 }) {
+        for (int64_t heads : { 8, 24 }) {
+            for (int64_t tokens : { 1, 8, 512 }) {
+                for (int64_t seqs : { 1, 2 }) {
+                    if (tokens % seqs != 0) {
+                        continue;
+                    }
+                    test_cases.emplace_back(new test_ssm_conv_fused(channels, heads, tokens, seqs, false));
+                    if (channels % heads == 0) {
+                        test_cases.emplace_back(new test_ssm_conv_fused(channels, heads, tokens, seqs, true));
+                    }
                 }
             }
         }

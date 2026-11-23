@@ -206,3 +206,46 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, g
                           out->nb[2], nc, nr, n_t, n_s, stream);
     }
 }
+
+static __global__ void ssm_conv_fused_f32(
+        const char * x, const char * w, const char * d, const char * cur, float * out,
+        const int64_t nc, const int64_t channels, const int64_t nt, const int64_t heads, const int64_t total,
+        const size_t x0, const size_t x1, const size_t x2, const size_t w0, const size_t w1,
+        const size_t d0, const size_t d1, const size_t d2, const size_t c0, const size_t c1, const float scale) {
+    ggml_cuda_pdl_sync();
+    const int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= total) {
+        return;
+    }
+    const int64_t c = i % channels;
+    const int64_t t = i / channels;
+    const int64_t seq = t / nt;
+    const int64_t pos = t % nt;
+    const int64_t head = d ? c / (channels / heads) : 0;
+    float sum = 0.0f;
+    for (int64_t k = 0; k < nc; ++k) {
+        const float xv = *(const float *) (x + (pos + k)*x0 + c*x1 + seq*x2);
+        float tap = *(const float *) (w + k*w0 + c*w1);
+        if (d) {
+            tap += *(const float *) (d + (nc - 1 - k)*d0 + head*d1 + t*d2);
+        }
+        sum += xv*tap;
+    }
+    out[i] = (*(const float *) (cur + c*c0 + t*c1) + sum)*scale;
+}
+
+void ggml_cuda_op_ssm_conv_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * x = dst->src[0];
+    const ggml_tensor * w = dst->src[1];
+    const ggml_tensor * d = dst->src[2];
+    const ggml_tensor * cur = dst->src[3];
+    const int64_t total = ggml_nelements(dst);
+    float scale;
+    memcpy(&scale, dst->op_params, sizeof(scale));
+    ssm_conv_fused_f32<<<(unsigned) ((total + 255)/256), 256, 0, ctx.stream()>>>(
+            (const char *) x->data, (const char *) w->data, d ? (const char *) d->data : nullptr,
+            (const char *) cur->data, (float *) dst->data, w->ne[0], w->ne[1], x->ne[0] - w->ne[0] + 1,
+            d ? d->ne[1] : 1, total, x->nb[0], x->nb[1], x->nb[2], w->nb[0], w->nb[1],
+            d ? d->nb[0] : 0, d ? d->nb[1] : 0, d ? d->nb[2] : 0, cur->nb[0], cur->nb[1], scale);
+    CUDA_CHECK(cudaGetLastError());
+}

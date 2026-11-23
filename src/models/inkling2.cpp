@@ -249,6 +249,12 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
 
     build_conv_state_store(inp, state, x, n_conv - 1, offset*(n_conv - 1)*ggml_element_size(state));
 
+    static const bool fused = []() { const char * e = getenv("SHURA_INK_CONV_FUSED"); return !(e && e[0] == '0'); }();
+    if (fused) {
+        ggml_tensor * taps = dynamic ? ggml_reshape_3d(ctx0, dynamic, n_conv, dynamic->ne[0]/n_conv, n_tokens) : nullptr;
+        return ggml_ssm_conv_fused(ctx0, x, weight, taps, cur, 1.0f/sqrtf((dynamic ? 2 : 1)*n_conv + 1));
+    }
+
     ggml_tensor * out = ggml_ssm_conv(ctx0, x, weight);
     out = ggml_reshape_2d(ctx0, out, n_channels, n_tokens);
 

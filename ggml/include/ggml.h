@@ -435,6 +435,7 @@ extern "C" {
 
         GGML_OP_SIGMOID_BACK,
         GGML_OP_CLIP_NORM,
+        GGML_OP_SSM_CONV_FUSED,
 
         GGML_OP_COUNT,
     };
@@ -2333,6 +2334,16 @@ extern "C" {
             struct ggml_context * ctx,
             struct ggml_tensor  * sx,
             struct ggml_tensor  * c);
+
+    // x: [n_conv - 1 + tokens_per_seq, channels, sequences], weight: [n_conv, channels]
+    // dynamic: optional [n_conv, heads, tokens], cur and result: [channels, tokens]
+    GGML_API struct ggml_tensor * ggml_ssm_conv_fused(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * weight,
+            struct ggml_tensor  * dynamic,
+            struct ggml_tensor  * cur,
+            float                 scale);
 
     GGML_API struct ggml_tensor * ggml_ssm_scan(
             struct ggml_context * ctx,
