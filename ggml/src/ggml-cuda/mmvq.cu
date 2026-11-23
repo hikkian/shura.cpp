@@ -1621,12 +1621,57 @@ void ggml_cuda_mul_mat_vec_q(
     }
 
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
-    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
-    {
+    const size_t q8_size = ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1;
+    ggml_cuda_pool_alloc<char> temporary;
+    ggml_cuda_q8_cache * cache = ctx.q8_cache;
+    const bool eligible = cache && !fusion && cache->node == dst && cache->node->src[1] == src1;
+    ggml_cuda_q8_cache_entry * entry = nullptr;
+    if (eligible) {
+        for (auto & candidate : cache->entries) {
+            bool match = candidate.src == src1 && candidate.data == src1->data && candidate.padded == ne10_padded;
+            for (int i = 0; match && i < GGML_MAX_DIMS; ++i) {
+                match = candidate.ne[i] == src1->ne[i] && candidate.nb[i] == src1->nb[i];
+            }
+            if (match) {
+                entry = &candidate;
+                break;
+            }
+        }
+    }
+    const bool hit = entry != nullptr;
+    const bool cacheable = eligible && (hit || q8_size <= cache->capacity - cache->used);
+    char * src1_q8_1;
+    if (cacheable) {
+        if (!cache->buffer.get()) {
+            cache->buffer.alloc(ctx.pool(), cache->capacity);
+        }
+        if (!hit) {
+            cache->entries.emplace_back();
+            entry = &cache->entries.back();
+            entry->offset = cache->used;
+            cache->used += q8_size;
+        }
+        src1_q8_1 = cache->buffer.get() + entry->offset;
+    } else {
+        src1_q8_1 = temporary.alloc(ctx.pool(), q8_size);
+    }
+    if (!hit) {
         const int64_t s11 = src1->nb[1] / ts_src1;
         const int64_t s12 = src1->nb[2] / ts_src1;
         const int64_t s13 = src1->nb[3] / ts_src1;
-        quantize_row_q8_1_cuda(src1_d, src1_q8_1.get(), ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+        quantize_row_q8_1_cuda(src1_d, src1_q8_1, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+        if (cacheable) {
+            entry->src = src1;
+            entry->data = src1->data;
+            entry->padded = ne10_padded;
+            for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+                entry->ne[i] = src1->ne[i];
+                entry->nb[i] = src1->nb[i];
+            }
+        }
+    }
+    if (cacheable) {
+        entry->consumer = dst;
     }
 
     const int64_t s01 = src0->nb[1] / ts_src0;
@@ -1652,7 +1697,7 @@ void ggml_cuda_mul_mat_vec_q(
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
 
     mul_mat_vec_q_switch_type(
-        src0->data, src0->type, src1_q8_1.get(), ids_d, fusion_local, dst_d, ne00,
+        src0->data, src0->type, src1_q8_1, ids_d, fusion_local, dst_d, ne00,
         ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,
         ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
         ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);

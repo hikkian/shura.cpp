@@ -4217,6 +4217,41 @@ void ggml_compute_forward_norm(
     }
 }
 
+// ggml_compute_forward_clip_norm
+
+void ggml_compute_forward_clip_norm(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * src = dst->src[0];
+    const ggml_tensor * scale = dst->src[1];
+    float threshold;
+    memcpy(&threshold, dst->op_params, sizeof(threshold));
+
+    const int64_t nrows = ggml_nrows(src);
+    for (int64_t row = params->ith; row < nrows; row += params->nth) {
+        const int64_t i1 = row % src->ne[1];
+        const int64_t i2 = row / src->ne[1] % src->ne[2];
+        const int64_t i3 = row / (src->ne[1] * src->ne[2]);
+        const char * x = (const char *) src->data + i1*src->nb[1] + i2*src->nb[2] + i3*src->nb[3];
+        float * y = (float *) ((char *) dst->data + i1*dst->nb[1] + i2*dst->nb[2] + i3*dst->nb[3]);
+        const char * w = scale ? (const char *) scale->data + (i1 % scale->ne[1])*scale->nb[1] + (i2 % scale->ne[2])*scale->nb[2] + (i3 % scale->ne[3])*scale->nb[3] : nullptr;
+        ggml_float sum = 0.0;
+        for (int64_t i = 0; i < src->ne[0]; ++i) {
+            float v = *(const float *) (x + i*src->nb[0]);
+            if (scale) {
+                v *= *(const float *) (w + i*scale->nb[0]);
+            }
+            sum += (ggml_float) (v*v);
+        }
+        const float factor = fminf(1.0f, fmaxf(0.0f, threshold / (sqrtf((float) sum) + 1e-6f)));
+        for (int64_t i = 0; i < src->ne[0]; ++i) {
+            float v = *(const float *) (x + i*src->nb[0]);
+            if (scale) {
+                v *= *(const float *) (w + i*scale->nb[0]);
+            }
+            y[i] = v*factor;
+        }
+    }
+}
+
 // ggml_compute_forward_group_rms_norm
 
 // fusion kinds that can be combined with the rms_norm computation in a single pass.

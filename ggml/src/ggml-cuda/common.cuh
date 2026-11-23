@@ -1402,6 +1402,24 @@ struct ggml_tensor_extra_gpu {
 struct ggml_cuda_graph;
 struct ggml_cuda_stream_context;
 
+struct ggml_cuda_q8_cache_entry {
+    const ggml_tensor * src = nullptr;
+    const ggml_tensor * consumer = nullptr;
+    const void * data = nullptr;
+    int64_t ne[GGML_MAX_DIMS] = {};
+    size_t nb[GGML_MAX_DIMS] = {};
+    int64_t padded = 0;
+    size_t offset = 0;
+};
+
+struct ggml_cuda_q8_cache {
+    ggml_cuda_pool_alloc<char> buffer;
+    size_t capacity = 0;
+    size_t used = 0;
+    const ggml_tensor * node = nullptr;
+    std::vector<ggml_cuda_q8_cache_entry> entries;
+};
+
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
@@ -1425,6 +1443,7 @@ struct ggml_backend_cuda_context {
 #endif
 
     int curr_stream_no = 0;
+    ggml_cuda_q8_cache * q8_cache = nullptr;
 
 #ifdef USE_CUDA_GRAPH
     // Map from first_node_ptr to cuda_graph - allows multiple graphs per context

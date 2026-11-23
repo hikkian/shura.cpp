@@ -4080,6 +4080,47 @@ struct test_norm_scale : public test_case {
     }
 };
 
+// GGML_OP_CLIP_NORM
+struct test_clip_norm : public test_case {
+    const std::array<int64_t, 4> ne;
+    const int scale_rows;
+    const float threshold;
+
+    std::string vars() override {
+        return VARS_TO_STR3(ne, scale_rows, threshold);
+    }
+
+    test_clip_norm(std::array<int64_t, 4> ne, int scale_rows, float threshold)
+        : ne(ne), scale_rows(scale_rows), threshold(threshold) {}
+
+    bool deterministic(ggml_backend_t backend) override {
+        GGML_UNUSED(backend);
+        return true;
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        double diff = 0.0;
+        double ref = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            diff += double(a[i] - b[i]) * (a[i] - b[i]);
+            ref += double(a[i]) * a[i];
+        }
+        return ref == 0.0 ? diff : diff/ref;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_set_name(a, "a");
+        ggml_tensor * scale = scale_rows ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne[0], scale_rows == 1 ? 1 : ne[1]) : nullptr;
+        if (scale) {
+            ggml_set_name(scale, "scale");
+        }
+        ggml_tensor * out = ggml_clip_norm(ctx, a, scale, threshold);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // GGML_OP_RMS_NORM
 struct test_rms_norm : public test_case {
     const ggml_type type;
@@ -5818,6 +5859,32 @@ struct test_mul_mat : public test_case {
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
         return ggml_op_name(GGML_OP_MUL_MAT);
+    }
+};
+
+struct test_mul_mat_shared_src1 : public test_mul_mat {
+    std::vector<ggml_tensor *> outputs;
+
+    test_mul_mat_shared_src1(ggml_type type, int64_t n)
+        : test_mul_mat(type, GGML_TYPE_F32, 64, n, 256, {1, 1}, {1, 1}) {}
+
+    std::string op_desc(ggml_tensor *) override { return "MUL_MAT_SHARED_SRC1"; }
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return outputs; }
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context *) override { return build_graph(ctx); }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        outputs.clear();
+        ggml_tensor * input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        for (int i = 0; i < 3; ++i) {
+            ggml_tensor * weight = ggml_new_tensor_2d(ctx, type_a, k, m);
+            ggml_tensor * out = ggml_mul_mat(ctx, weight, input);
+            outputs.push_back(out);
+            if (mode == MODE_TEST) {
+                ggml_build_forward_expand(gf, out);
+            }
+        }
+        return ggml_add(ctx, ggml_add(ctx, outputs[0], outputs[1]), outputs[2]);
     }
 };
 
@@ -12015,6 +12082,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_silu_back());
     test_cases.emplace_back(new test_sigmoid_back());
 
+    for (int64_t n : { 1, 8, 512 }) {
+        for (int scale_rows : { 0, 1, 2 }) {
+            for (float threshold : { -1.0f, 1.0f, 100.0f }) {
+                test_cases.emplace_back(new test_clip_norm({ 128, 24, n, 1 }, scale_rows, threshold));
+                test_cases.emplace_back(new test_clip_norm({ 128, 8, n, 1 }, scale_rows, threshold));
+                test_cases.emplace_back(new test_clip_norm({ 1024, n, 1, 1 }, scale_rows, threshold));
+            }
+        }
+    }
+
+    test_cases.emplace_back(new test_clip_norm({ 4096, 3, 2, 1 }, 2, 1.0f));
+    test_cases.emplace_back(new test_clip_norm({ 129, 3, 2, 1 }, 1, 1.0f));
+
     for (float eps : { 0.0f, 1e-6f, 1e-4f, 1e-1f, 10.f }) {
         for (uint32_t n : { 64, 1025 }) {
             for (bool v : { false, true }) {
@@ -12600,6 +12680,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_BF16, 16, 1, 256, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_BF16, 16, 1, 256, {3, 2}, {2, 2}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_BF16, 16, 8, 256, {1, 1}, {1, 1}));
+
+    for (ggml_type type : { GGML_TYPE_Q8_0, GGML_TYPE_NVFP4, GGML_TYPE_IQ3_XXS }) {
+        for (int n : { 1, 8 }) {
+            test_cases.emplace_back(new test_mul_mat_shared_src1(type, n));
+        }
+    }
 
     // token-tile boundary coverage. With n_used == n_mats every token routes to every expert, so
     // each expert receives exactly n rows, with no dependence on the random draw. mul_mm_id is used

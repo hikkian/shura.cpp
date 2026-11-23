@@ -13,6 +13,7 @@
 #include "ggml-cuda/batch-copy.cuh"
 #include "ggml-cuda/binbcast.cuh"
 #include "ggml-cuda/clamp.cuh"
+#include "ggml-cuda/clip-norm.cuh"
 #include "ggml-cuda/col2im-1d.cuh"
 #include "ggml-cuda/concat.cuh"
 #include "ggml-cuda/conv-transpose-1d.cuh"
@@ -3326,6 +3327,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_SILU_BACK:
             ggml_cuda_op_silu_back(ctx, dst);
             break;
+        case GGML_OP_CLIP_NORM:
+            ggml_cuda_op_clip_norm(ctx, dst);
+            break;
         case GGML_OP_RMS_NORM:
             ggml_cuda_op_rms_norm(ctx, dst);
             break;
@@ -3644,6 +3648,24 @@ static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
 static bool ggml_cuda_is_view_or_noop(const ggml_tensor * t) {
     return ggml_is_empty(t) || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_TRANSPOSE ||
            t->op == GGML_OP_VIEW || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_NONE;
+}
+
+static void ggml_cuda_q8_cache_invalidate(ggml_cuda_q8_cache * cache, const ggml_tensor * node) {
+    if (!cache || ggml_cuda_is_view_or_noop(node) || !node->data) {
+        return;
+    }
+    const uintptr_t b = (uintptr_t) node->data;
+    const size_t nb = ggml_nbytes(node);
+    for (auto & entry : cache->entries) {
+        if (!entry.src || !entry.data) {
+            continue;
+        }
+        const uintptr_t a = (uintptr_t) entry.data;
+        const size_t na = ggml_nbytes(entry.src);
+        if ((a <= b && b - a < na) || (b < a && a - b < nb)) {
+            entry.src = nullptr;
+        }
+    }
 }
 
 #ifdef USE_CUDA_GRAPH
@@ -5863,9 +5885,16 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     continue;
                 }
 
+                if (cuda_ctx->q8_cache) {
+                    cuda_ctx->q8_cache->node = node;
+                    ggml_cuda_q8_cache_invalidate(cuda_ctx->q8_cache, node);
+                }
                 int nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
 
                 if (nodes_to_skip != 0) {
+                    for (int j = i; j <= i + nodes_to_skip; ++j) {
+                        ggml_cuda_q8_cache_invalidate(cuda_ctx->q8_cache, cgraph->nodes[j]);
+                    }
 #ifdef GGML_CUDA_DEBUG
                     const int last_fused = i + nodes_to_skip;
                     GGML_LOG_INFO("nodes_fused: %d, first: %s (%s), last: %s (%s)\n",
@@ -5893,6 +5922,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 #endif  // NDEBUG
 
                 bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
+                ggml_cuda_q8_cache_invalidate(cuda_ctx->q8_cache, node);
                 if (!ok) {
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
@@ -6003,6 +6033,43 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     }
 #endif // USE_CUDA_GRAPH
 
+    ggml_cuda_q8_cache q8_cache;
+    static const bool no_q8_cache = ggml_cuda_env_flag("GGML_CUDA_NO_Q8_CACHE");
+    GGML_ASSERT(cuda_ctx->q8_cache == nullptr);
+    if (!no_q8_cache && !use_cuda_graph && cuda_ctx->stream_context().concurrent_events.empty()) {
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            const ggml_tensor * node = cgraph->nodes[i];
+            if ((node->op != GGML_OP_MUL_MAT && node->op != GGML_OP_MUL_MAT_ID) ||
+                    !node->src[0] || !node->src[1] || !ggml_is_quantized(node->src[0]->type) || node->src[1]->type != GGML_TYPE_F32) {
+                continue;
+            }
+            const ggml_tensor * src = node->src[1];
+            if ((node->op == GGML_OP_MUL_MAT ? src->ne[1] : src->ne[2]) > MMVQ_MAX_BATCH_SIZE) {
+                continue;
+            }
+            if (src->ne[0] > std::numeric_limits<int64_t>::max() - MATRIX_ROW_PADDING) {
+                q8_cache.capacity = 0;
+                break;
+            }
+            const int64_t padded = GGML_PAD(src->ne[0], MATRIX_ROW_PADDING);
+            size_t size = ggml_row_size(GGML_TYPE_Q8_1, padded);
+            bool overflow = false;
+            for (int j = 1; j < GGML_MAX_DIMS; ++j) {
+                if (src->ne[j] < 0 || (src->ne[j] > 0 && size > SIZE_MAX / (size_t) src->ne[j])) {
+                    overflow = true;
+                    break;
+                }
+                size *= (size_t) src->ne[j];
+            }
+            if (overflow || size > SIZE_MAX - q8_cache.capacity) {
+                q8_cache.capacity = 0;
+                break;
+            }
+            q8_cache.capacity += size;
+        }
+        cuda_ctx->q8_cache = &q8_cache;
+    }
+
     if (use_cuda_graph && cuda_graph_update_required) {
         // Start CUDA graph capture
         {
@@ -6015,6 +6082,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     cuda_ctx->aborted = false;
     ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
+    cuda_ctx->q8_cache = nullptr;
 
     return cuda_ctx->aborted ? GGML_STATUS_ABORTED : GGML_STATUS_SUCCESS;
 }
@@ -7072,6 +7140,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_NORM:
         case GGML_OP_L2_NORM:
             return ggml_is_contiguous_rows(op->src[0]);
+        case GGML_OP_CLIP_NORM:
+            return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 &&
+                   op->ne[0] > 0 && op->ne[0] <= 4096 && ggml_nrows(op) > 0 && ggml_nrows(op) <= INT32_MAX &&
+                   ggml_is_contiguous_rows(op->src[0]) && ggml_is_contiguous(op) &&
+                   (!op->src[1] || (op->src[1]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[1])));
         case GGML_OP_RMS_NORM:
             return (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_BF16) && op->type == op->src[0]->type &&
                    ggml_is_contiguous_rows(op->src[0]);
