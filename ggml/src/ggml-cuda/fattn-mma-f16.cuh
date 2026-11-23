@@ -2281,6 +2281,8 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
             return;
         }
     }
+    // the relative bias is only implemented for the 128/128 kernel without GQA packing (ncols2 == 1): never drop it silently
+    GGML_ASSERT(!ggml_cuda_fattn_has_rel(dst));
 
     fattn_kernel_t fattn_kernel;
     bool use_sparse = false;
