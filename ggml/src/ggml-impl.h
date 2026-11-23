@@ -87,6 +87,33 @@ static bool ggml_are_same_layout(const struct ggml_tensor * a, const struct ggml
     return true;
 }
 
+static inline bool ggml_f32_row_fusion_supported(const struct ggml_tensor * dst) {
+    if (dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+
+    const bool concat = dst->op == GGML_OP_RMS_NORM_CONCAT;
+    const int n_src = dst->op == GGML_OP_LOOP_GATE ? 4 : 2;
+    for (int i = 0; i < n_src; ++i) {
+        const struct ggml_tensor * src = dst->src[i];
+        if (!src || src->type != GGML_TYPE_F32 || !ggml_is_contiguous_1(src)) {
+            return false;
+        }
+        for (int d = concat ? 1 : 0; d < GGML_MAX_DIMS; ++d) {
+            if (src->ne[d] != dst->ne[d]) {
+                return false;
+            }
+        }
+    }
+
+    if (concat) {
+        const int64_t a_width = dst->src[0]->ne[0];
+        const int64_t b_width = dst->src[1]->ne[0];
+        return a_width > 0 && b_width > 0 && a_width < dst->ne[0] && dst->ne[0] - a_width == b_width;
+    }
+    return true;
+}
+
 static bool ggml_op_is_empty(enum ggml_op op) {
     switch (op) {
         case GGML_OP_NONE:

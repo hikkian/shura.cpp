@@ -1896,6 +1896,18 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_clip_norm(params, tensor);
             } break;
+        case GGML_OP_RMS_NORM_CONCAT:
+            {
+                ggml_compute_forward_rms_norm_concat(params, tensor);
+            } break;
+        case GGML_OP_LOOP_GATE:
+            {
+                ggml_compute_forward_loop_gate(params, tensor);
+            } break;
+        case GGML_OP_SITU:
+            {
+                ggml_compute_forward_situ(params, tensor);
+            } break;
         case GGML_OP_RMS_NORM:
             {
                 ggml_compute_forward_rms_norm(params, tensor);
@@ -2090,6 +2102,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
         case GGML_OP_SSM_CONV_FUSED:
             {
                 ggml_compute_forward_ssm_conv_fused(params, tensor);
+            } break;
+        case GGML_OP_DEPTH_MIX:
+            {
+                ggml_compute_forward_depth_mix(params, tensor);
             } break;
         case GGML_OP_SSM_SCAN:
             {
@@ -2409,6 +2425,9 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_DIV:
         case GGML_OP_NORM:
         case GGML_OP_CLIP_NORM:
+        case GGML_OP_RMS_NORM_CONCAT:
+        case GGML_OP_LOOP_GATE:
+        case GGML_OP_SITU:
         case GGML_OP_RMS_NORM:
         case GGML_OP_RMS_NORM_BACK:
         case GGML_OP_L2_NORM:
@@ -2493,6 +2512,10 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
             {
                 const int64_t n_heads = node->src[1]->ne[1];
                 n_tasks = MIN(n_threads, n_heads);
+            } break;
+        case GGML_OP_DEPTH_MIX:
+            {
+                n_tasks = MIN(n_threads, ggml_nrows(node));
             } break;
         case GGML_OP_WIN_PART:
         case GGML_OP_WIN_UNPART:
@@ -3082,6 +3105,13 @@ struct ggml_cplan ggml_graph_plan(
                         const int64_t K   = ggml_get_op_params_i32(node, 0);
                         const int64_t per_thread = S_v + (K > 1 ? S_v * S_v : 0);
                         cur = per_thread * sizeof(float) * n_tasks;
+                    } break;
+                case GGML_OP_DEPTH_MIX:
+                    {
+                        const struct ggml_tensor * stacked = node->src[2];
+                        if (stacked) {
+                            cur = (stacked->ne[1] + 1) * sizeof(float) * n_tasks;
+                        }
                     } break;
                 case GGML_OP_COUNT:
                     {

@@ -26,6 +26,7 @@
 #include "ggml-cuda/cpy.cuh"
 #include "ggml-cuda/cross-entropy-loss.cuh"
 #include "ggml-cuda/cumsum.cuh"
+#include "ggml-cuda/depth-mix.cuh"
 #include "ggml-cuda/diag.cuh"
 #include "ggml-cuda/fattn.cuh"
 #include "ggml-cuda/fp8.cuh"
@@ -3330,6 +3331,15 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_CLIP_NORM:
             ggml_cuda_op_clip_norm(ctx, dst);
             break;
+        case GGML_OP_RMS_NORM_CONCAT:
+            ggml_cuda_op_rms_norm_concat(ctx, dst);
+            break;
+        case GGML_OP_LOOP_GATE:
+            ggml_cuda_op_loop_gate(ctx, dst);
+            break;
+        case GGML_OP_SITU:
+            ggml_cuda_op_situ(ctx, dst);
+            break;
         case GGML_OP_RMS_NORM:
             ggml_cuda_op_rms_norm(ctx, dst);
             break;
@@ -3434,6 +3444,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             break;
         case GGML_OP_SSM_CONV_FUSED:
             ggml_cuda_op_ssm_conv_fused(ctx, dst);
+            break;
+        case GGML_OP_DEPTH_MIX:
+            ggml_cuda_op_depth_mix(ctx, dst);
             break;
         case GGML_OP_SSM_CONV:
             ggml_cuda_op_ssm_conv(ctx, dst);
@@ -7084,6 +7097,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                    op->ne[0] > 0 && op->ne[0] <= 4096 && ggml_nrows(op) > 0 && ggml_nrows(op) <= INT32_MAX &&
                    ggml_is_contiguous_rows(op->src[0]) && ggml_is_contiguous(op) &&
                    (!op->src[1] || (op->src[1]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[1])));
+        case GGML_OP_RMS_NORM_CONCAT:
+        case GGML_OP_LOOP_GATE:
+        case GGML_OP_SITU:
+            return ggml_f32_row_fusion_supported(op) && ggml_nelements(op) <= INT32_MAX;
         case GGML_OP_RMS_NORM:
             return (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_BF16) && op->type == op->src[0]->type &&
                    ggml_is_contiguous_rows(op->src[0]);
@@ -7140,6 +7157,17 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                    op->src[1]->type == GGML_TYPE_F32 && op->src[3]->type == GGML_TYPE_F32 &&
                    (!op->src[2] || op->src[2]->type == GGML_TYPE_F32) &&
                    ggml_nelements(op) > 0 && (ggml_nelements(op) - 1)/256 < INT32_MAX;
+        case GGML_OP_DEPTH_MIX: {
+            const ggml_tensor * cur     = op->src[0];
+            const ggml_tensor * query   = op->src[1];
+            const ggml_tensor * stacked = op->src[2];
+            return op->type == GGML_TYPE_F32 && ggml_is_contiguous(op) &&
+                   cur->type == GGML_TYPE_F32 && cur->nb[0] == sizeof(float) &&
+                   query->type == GGML_TYPE_F32 && query->nb[0] == sizeof(float) &&
+                   (!stacked || (stacked->type == GGML_TYPE_F32 && stacked->nb[0] == sizeof(float) &&
+                                 stacked->ne[1] <= GGML_CUDA_DEPTH_MIX_MAX_BLOCKS)) &&
+                   ggml_nrows(op) > 0 && ggml_nrows(op) <= INT32_MAX;
+        }
         case GGML_OP_SSM_CONV: {
             // assumes d_inner % threads == 0
             return op->src[0]->ne[1] % 128 == 0;

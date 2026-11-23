@@ -2,6 +2,42 @@
 #include "convert.cuh"
 #include <cstdint>
 
+static constexpr int rms_norm_concat_block_size = 256;
+
+static __global__ void rms_norm_concat_f32(
+        const char * a, const char * b, float * dst,
+        int64_t na, int64_t nb, size_t stride_a, size_t stride_b, float eps) {
+    ggml_cuda_pdl_lc();
+    const int64_t row = blockIdx.x;
+    const bool second = blockIdx.y == 1;
+    const int64_t n = second ? nb : na;
+    const float * x = (const float *) (second ? b + row*stride_b : a + row*stride_a);
+    float * y = dst + row*(na + nb) + (second ? na : 0);
+    __shared__ float partial[rms_norm_concat_block_size / WARP_SIZE];
+
+    ggml_cuda_pdl_sync();
+    float sum = 0.0f;
+    for (int64_t i = threadIdx.x; i < n; i += rms_norm_concat_block_size) {
+        sum += x[i]*x[i];
+    }
+    sum = block_reduce<block_reduce_method::SUM, rms_norm_concat_block_size>(sum, partial);
+    const float scale = rsqrtf(sum/n + eps);
+    for (int64_t i = threadIdx.x; i < n; i += rms_norm_concat_block_size) {
+        y[i] = x[i]*scale;
+    }
+}
+
+void ggml_cuda_op_rms_norm_concat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    GGML_ASSERT(ggml_f32_row_fusion_supported(dst) && ggml_nelements(dst) <= INT32_MAX);
+    const ggml_tensor * a = dst->src[0];
+    const ggml_tensor * b = dst->src[1];
+    const dim3 blocks((unsigned) ggml_nrows(dst), 2);
+    const ggml_cuda_kernel_launch_params launch_params(blocks, rms_norm_concat_block_size, 0, ctx.stream());
+    ggml_cuda_kernel_launch(rms_norm_concat_f32, launch_params,
+        (const char *) a->data, (const char *) b->data, (float *) dst->data,
+        a->ne[0], b->ne[0], a->nb[1], b->nb[1], ggml_get_op_params_f32(dst, 0));
+}
+
 template <int block_size, bool do_multiply = false, bool do_add = false>
 static __global__ void norm_f32(const float * x,
                                 float *       dst,

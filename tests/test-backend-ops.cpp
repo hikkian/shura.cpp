@@ -4121,6 +4121,122 @@ struct test_clip_norm : public test_case {
     }
 };
 
+static ggml_tensor * test_f32_padded_rows(ggml_context * ctx, std::array<int64_t, 4> ne, int64_t row_width) {
+    ggml_tensor * base = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, row_width, ne[1], ne[2], ne[3]);
+    return ggml_view_4d(ctx, base, ne[0], ne[1], ne[2], ne[3], base->nb[1], base->nb[2], base->nb[3],
+                        (row_width - ne[0])*sizeof(float));
+}
+
+// GGML_OP_RMS_NORM_CONCAT
+struct test_rms_norm_concat : public test_case {
+    const std::array<int64_t, 4> ne;
+    const int64_t b_width;
+    static constexpr float eps = 1e-6f;
+    ggml_tensor * inputs[2] = {};
+
+    test_rms_norm_concat(std::array<int64_t, 4> ne, int64_t b_width) : ne(ne), b_width(b_width) {}
+
+    std::string vars() override { return VARS_TO_STR2(ne, b_width); }
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        inputs[0] = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        auto b_shape = ne;
+        b_shape[0] = b_width;
+        inputs[1] = test_f32_padded_rows(ctx, b_shape, 4*b_width);
+        return ggml_rms_norm_concat(ctx, inputs[0], inputs[1], eps);
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        std::vector<float> ref(n);
+        size_t offset = 0;
+        for (ggml_tensor * input : inputs) {
+            const auto values = tensor_to_float(input);
+            const size_t width = input->ne[0];
+            for (size_t row = 0; row < values.size()/width; ++row) {
+                const float * x = values.data() + row*width;
+                double sum = 0.0;
+                for (size_t i = 0; i < width; ++i) {
+                    sum += double(x[i])*x[i];
+                }
+                const float scale = 1.0f/std::sqrt(float(sum/width) + eps);
+                float * y = ref.data() + row*(ne[0] + b_width) + offset;
+                for (size_t i = 0; i < width; ++i) {
+                    y[i] = x[i]*scale;
+                }
+            }
+            offset += width;
+        }
+        return std::max(nmse(ref.data(), a, n), nmse(ref.data(), b, n));
+    }
+};
+
+// GGML_OP_LOOP_GATE
+struct test_loop_gate : public test_case {
+    const std::array<int64_t, 4> ne;
+    ggml_tensor * cur = nullptr;
+    ggml_tensor * msg = nullptr;
+    ggml_tensor * gain = nullptr;
+    ggml_tensor * forget = nullptr;
+
+    explicit test_loop_gate(std::array<int64_t, 4> ne) : ne(ne) {}
+
+    std::string vars() override { return VARS_TO_STR1(ne); }
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        cur = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        msg = test_f32_padded_rows(ctx, ne, 4*ne[0]);
+        gain = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        forget = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        return ggml_loop_gate(ctx, cur, msg, gain, forget);
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        const auto x = tensor_to_float(cur);
+        const auto m = tensor_to_float(msg);
+        const auto g = tensor_to_float(gain);
+        const auto f = tensor_to_float(forget);
+        std::vector<float> ref(n);
+        for (size_t i = 0; i < n; ++i) {
+            ref[i] = (x[i] - std::tanh(f[i])*x[i]) + std::tanh(g[i])*m[i];
+        }
+        return std::max(nmse(ref.data(), a, n), nmse(ref.data(), b, n));
+    }
+};
+
+// GGML_OP_SITU
+struct test_situ : public test_case {
+    const std::array<int64_t, 4> ne;
+    const float linear_beta;
+    static constexpr float beta = 4.0f;
+    ggml_tensor * gate = nullptr;
+    ggml_tensor * up = nullptr;
+
+    test_situ(std::array<int64_t, 4> ne, float linear_beta) : ne(ne), linear_beta(linear_beta) {}
+
+    std::string vars() override { return VARS_TO_STR2(ne, linear_beta); }
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * both = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 2*ne[0], ne[1], ne[2], ne[3]);
+        gate = ggml_view_4d(ctx, both, ne[0], ne[1], ne[2], ne[3], both->nb[1], both->nb[2], both->nb[3], 0);
+        up = ggml_view_4d(ctx, both, ne[0], ne[1], ne[2], ne[3], both->nb[1], both->nb[2], both->nb[3], ne[0]*sizeof(float));
+        return ggml_situ(ctx, gate, up, beta, linear_beta);
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        const auto g = tensor_to_float(gate);
+        const auto u = tensor_to_float(up);
+        std::vector<float> ref(n);
+        for (size_t i = 0; i < n; ++i) {
+            const float act = beta*std::tanh(g[i]/beta)/(1.0f + std::exp(-g[i]));
+            ref[i] = act*(linear_beta > 0.0f ? linear_beta*std::tanh(u[i]/linear_beta) : u[i]);
+        }
+        return std::max(nmse(ref.data(), a, n), nmse(ref.data(), b, n));
+    }
+};
+
 // GGML_OP_RMS_NORM
 struct test_rms_norm : public test_case {
     const ggml_type type;
@@ -5073,6 +5189,25 @@ struct test_ssm_conv_fused : public test_case {
         d = dynamic ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, nc, heads, tokens) : nullptr;
         cur = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, channels, tokens);
         return ggml_ssm_conv_fused(ctx, x, w, d, cur, 1.0f/sqrtf((dynamic ? 2 : 1)*nc + 1));
+    }
+};
+
+// GGML_OP_DEPTH_MIX
+struct test_depth_mix : public test_case {
+    const int64_t n_embd, nb, nq, tokens;
+
+    std::string vars() override {
+        return VARS_TO_STR4(n_embd, nb, nq, tokens);
+    }
+
+    test_depth_mix(int64_t n_embd, int64_t nb, int64_t nq, int64_t tokens)
+        : n_embd(n_embd), nb(nb), nq(nq), tokens(tokens) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * stacked = nb > 0 ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, nb, tokens) : nullptr;
+        ggml_tensor * cur = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, tokens);
+        ggml_tensor * query = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, nq);
+        return ggml_depth_mix(ctx, stacked, cur, query, 1e-6f);
     }
 };
 
@@ -11115,6 +11250,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
     std::default_random_engine rng(0);
 
+    test_cases.emplace_back(new test_rms_norm_concat({ 2304, 1, 1, 1 }, 2304));
+    test_cases.emplace_back(new test_rms_norm_concat({ 257, 5, 2, 3 }, 513));
+    test_cases.emplace_back(new test_loop_gate({ 2304, 1, 1, 1 }));
+    test_cases.emplace_back(new test_loop_gate({ 129, 5, 2, 3 }));
+    test_cases.emplace_back(new test_situ({ 1152, 8, 1, 1 }, 25.0f));
+    test_cases.emplace_back(new test_situ({ 129, 5, 2, 3 }, 0.0f));
+
     // unary ops
     // TODO: add GGML_UNARY_OP_SOFTPLUS test that is sensitive to using `log1p(exp(x))` vs `log(exp(x) + 1)`
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {
@@ -12281,6 +12423,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+
+    for (int64_t n_embd : { 2304, 256 }) {
+        for (int64_t nb : { 0, 1, 7, 30 }) {
+            for (int64_t nq : { 1, 4 }) {
+                for (int64_t tokens : { 1, 8, 512 }) {
+                    test_cases.emplace_back(new test_depth_mix(n_embd, nb, nq, tokens));
+                }
+            }
+        }
+    }
+    test_cases.emplace_back(new test_depth_mix(257, 64, 3, 8));
 
     for (int64_t channels : { 2048, 3072 }) {
         for (int64_t heads : { 8, 24 }) {

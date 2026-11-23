@@ -436,6 +436,10 @@ extern "C" {
         GGML_OP_SIGMOID_BACK,
         GGML_OP_CLIP_NORM,
         GGML_OP_SSM_CONV_FUSED,
+        GGML_OP_DEPTH_MIX,
+        GGML_OP_RMS_NORM_CONCAT,
+        GGML_OP_LOOP_GATE,
+        GGML_OP_SITU,
 
         GGML_OP_COUNT,
     };
@@ -1242,6 +1246,32 @@ extern "C" {
             struct ggml_context * ctx,
             struct ggml_tensor  * a,
             float                 eps);
+
+    // The inputs to these ops are F32 with contiguous elements and a uniform row stride.
+    // Normalize a and b independently, then concatenate along dim 0.
+    GGML_API struct ggml_tensor * ggml_rms_norm_concat(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b,
+            float                 eps);
+
+    // All inputs have the same shape.
+    // cur - tanh(forget_pre)*cur + tanh(gain_pre)*message
+    GGML_API struct ggml_tensor * ggml_loop_gate(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * cur,
+            struct ggml_tensor  * message,
+            struct ggml_tensor  * gain_pre,
+            struct ggml_tensor  * forget_pre);
+
+    // beta*tanh(gate/beta)*sigmoid(gate) * linear_beta*tanh(up/linear_beta).
+    // gate and up have the same shape. A nonpositive linear_beta uses up directly.
+    GGML_API struct ggml_tensor * ggml_situ(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * gate,
+            struct ggml_tensor  * up,
+            float                 beta,
+            float                 linear_beta);
 
     // group normalize along ne0*ne1*n_groups
     // used in stable-diffusion
@@ -2344,6 +2374,15 @@ extern "C" {
             struct ggml_tensor  * dynamic,
             struct ggml_tensor  * cur,
             float                 scale);
+
+    // F32 with contiguous rows: stacked [n_embd, nb, T] (optional), cur [n_embd, T], query [n_embd, nq].
+    // Apply attention over stacked and RMS-normalized cur with scale 1/sqrt(n_embd). Result: [n_embd, nq, T].
+    GGML_API struct ggml_tensor * ggml_depth_mix(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * stacked,
+            struct ggml_tensor  * cur,
+            struct ggml_tensor  * query,
+            float                 eps);
 
     GGML_API struct ggml_tensor * ggml_ssm_scan(
             struct ggml_context * ctx,

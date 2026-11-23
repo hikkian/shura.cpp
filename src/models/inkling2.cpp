@@ -335,6 +335,11 @@ ggml_tensor * llama_model_inkling2::graph::stack_blocks(const std::vector<ggml_t
 
 // attention over the depth: mix the earlier block outputs and cur with learned queries
 ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query) {
+    static const bool fused = []() { const char * e = getenv("SHURA_INK_MIX_FUSED"); return !(e && e[0] == '0'); }();
+    if (fused) {
+        return ggml_depth_mix(ctx0, stack_blocks(blocks), cur, query, 1e-6f);
+    }
+
     static const bool stack = []() { const char * e = getenv("SHURA_INK_MIX_STACK"); return !(e && e[0] == '0'); }();
     ggml_tensor * states;
     if (stack) {
@@ -411,14 +416,25 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
     return ggml_scale(ctx0, ggml_add(ctx0, cur, out), 1.0f/sqrtf((dynamic ? 2 : 1)*n_conv + 1));
 }
 
+static bool ink_ctrl_fused() {
+    static const bool fused = []() { const char * e = getenv("SHURA_INK_CTRL_FUSED"); return !(e && e[0] == '0'); }();
+    return fused;
+}
+
 // mix a cross-pass message into a looped layer input: (1 - forget)*cur + gain*message, both gated on cur and message
 ggml_tensor * llama_model_inkling2::graph::control(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop, int ctrl) {
-    ggml_tensor * gate = ggml_concat(ctx0, ggml_rms_norm(ctx0, cur, 1e-6f), ggml_rms_norm(ctx0, message, 1e-6f), 0);
+    ggml_tensor * gate = ink_ctrl_fused() ? ggml_rms_norm_concat(ctx0, cur, message, 1e-6f) :
+        ggml_concat(ctx0, ggml_rms_norm(ctx0, cur, 1e-6f), ggml_rms_norm(ctx0, message, 1e-6f), 0);
     gate = build_lora_mm(loop.ctrl_down[ctrl], gate);
 
-    ggml_tensor * gain   = ggml_tanh(ctx0, build_lora_mm(loop.ctrl_gain[ctrl],   gate));
-    ggml_tensor * forget = ggml_tanh(ctx0, build_lora_mm(loop.ctrl_forget[ctrl], gate));
+    ggml_tensor * gain_pre   = build_lora_mm(loop.ctrl_gain[ctrl],   gate);
+    ggml_tensor * forget_pre = build_lora_mm(loop.ctrl_forget[ctrl], gate);
+    if (ink_ctrl_fused()) {
+        return ggml_loop_gate(ctx0, cur, message, gain_pre, forget_pre);
+    }
 
+    ggml_tensor * gain   = ggml_tanh(ctx0, gain_pre);
+    ggml_tensor * forget = ggml_tanh(ctx0, forget_pre);
     return ggml_add(ctx0, ggml_sub(ctx0, cur, ggml_mul(ctx0, forget, cur)), ggml_mul(ctx0, gain, message));
 }
 
@@ -494,7 +510,8 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
     // the message of controller ctrl, [n_embd, n_tokens]
     auto message = [&](int ctrl) {
-        return ggml_cont(ctx0, ggml_view_2d(ctx0, messages, n_embd, n_tokens, messages->nb[2], ctrl*messages->nb[1]));
+        ggml_tensor * view = ggml_view_2d(ctx0, messages, n_embd, n_tokens, messages->nb[2], ctrl*messages->nb[1]);
+        return ink_ctrl_fused() ? view : ggml_cont(ctx0, view);
     };
 
     ggml_tensor * state   = recr->mctx->get_r_l(il);
@@ -632,7 +649,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             layer.ffn_exp_probs_b,
             hparams.n_expert,
             hparams.n_expert_used(il),
-            LLM_FFN_SITU, true,
+            ink_ctrl_fused() ? LLM_FFN_SITU_FUSED : LLM_FFN_SITU, true,
             hparams.expert_weights_scale,
             LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID,
             il,

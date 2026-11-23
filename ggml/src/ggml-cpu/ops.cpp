@@ -4252,6 +4252,71 @@ void ggml_compute_forward_clip_norm(const ggml_compute_params * params, ggml_ten
     }
 }
 
+static const float * ggml_f32_row(const ggml_tensor * src, int64_t row) {
+    return (const float *) ((const char *) src->data + row*src->nb[1]);
+}
+
+void ggml_compute_forward_rms_norm_concat(const ggml_compute_params * params, ggml_tensor * dst) {
+    GGML_ASSERT(ggml_f32_row_fusion_supported(dst));
+    const int64_t nrows = ggml_nrows(dst);
+    const float eps = ggml_get_op_params_f32(dst, 0);
+    for (int64_t row = params->ith; row < nrows; row += params->nth) {
+        float * y = (float *) dst->data + row*dst->ne[0];
+        for (int src = 0; src < 2; ++src) {
+            const float * x = ggml_f32_row(dst->src[src], row);
+            const int64_t n = dst->src[src]->ne[0];
+            ggml_float sum = 0.0;
+            for (int64_t i = 0; i < n; ++i) {
+                sum += (ggml_float) (x[i]*x[i]);
+            }
+            const float mean = sum/n;
+            const float scale = 1.0f/sqrtf(mean + eps);
+            for (int64_t i = 0; i < n; ++i) {
+                y[i] = x[i]*scale;
+            }
+            y += n;
+        }
+    }
+}
+
+void ggml_compute_forward_loop_gate(const ggml_compute_params * params, ggml_tensor * dst) {
+    GGML_ASSERT(ggml_f32_row_fusion_supported(dst));
+    const int64_t nrows = ggml_nrows(dst);
+    const int64_t ncols = dst->ne[0];
+    for (int64_t row = params->ith; row < nrows; row += params->nth) {
+        const float * cur    = ggml_f32_row(dst->src[0], row);
+        const float * msg    = ggml_f32_row(dst->src[1], row);
+        const float * gain   = ggml_f32_row(dst->src[2], row);
+        const float * forget = ggml_f32_row(dst->src[3], row);
+        float * y = (float *) dst->data + row*ncols;
+        for (int64_t i = 0; i < ncols; ++i) {
+            y[i] = (cur[i] - tanhf(forget[i])*cur[i]) + tanhf(gain[i])*msg[i];
+        }
+    }
+}
+
+void ggml_compute_forward_situ(const ggml_compute_params * params, ggml_tensor * dst) {
+    GGML_ASSERT(ggml_f32_row_fusion_supported(dst));
+    const int64_t nrows = ggml_nrows(dst);
+    const int64_t ncols = dst->ne[0];
+    const float beta = ggml_get_op_params_f32(dst, 0);
+    const float linear_beta = ggml_get_op_params_f32(dst, 1);
+    const float inv_beta = 1.0f/beta;
+    const float inv_linear_beta = linear_beta > 0.0f ? 1.0f/linear_beta : 0.0f;
+
+    for (int64_t row = params->ith; row < nrows; row += params->nth) {
+        const float * gate = ggml_f32_row(dst->src[0], row);
+        const float * up   = ggml_f32_row(dst->src[1], row);
+        float * y = (float *) dst->data + row*ncols;
+        for (int64_t i = 0; i < ncols; ++i) {
+            const float g = gate[i];
+            const float act = (beta*tanhf(g*inv_beta))*(1.0f/(1.0f + expf(-g)));
+            const float u = linear_beta > 0.0f ? linear_beta*tanhf(up[i]*inv_linear_beta) : up[i];
+            y[i] = act*u;
+        }
+    }
+}
+
 // ggml_compute_forward_group_rms_norm
 
 // fusion kinds that can be combined with the rms_norm computation in a single pass.
@@ -10211,6 +10276,64 @@ void ggml_compute_forward_ssm_conv_fused(const ggml_compute_params * params, ggm
         }
         const float residual = *(const float *) ((const char *) cur->data + c*cur->nb[0] + t*cur->nb[1]);
         ((float *) dst->data)[i] = (residual + sum)*scale;
+    }
+}
+
+void ggml_compute_forward_depth_mix(const ggml_compute_params * params, ggml_tensor * dst) {
+    const int64_t rows = ggml_nrows(dst);
+    if (params->ith >= rows) {
+        return;
+    }
+
+    const ggml_tensor * cur     = dst->src[0];
+    const ggml_tensor * query   = dst->src[1];
+    const ggml_tensor * stacked = dst->src[2];
+    const int n_embd = dst->ne[0];
+    const int64_t nq = dst->ne[1];
+    const int nb = stacked ? stacked->ne[1] : 0;
+    const float eps = ggml_get_op_params_f32(dst, 0);
+    const float score_scale = 1.0f/sqrtf(n_embd);
+    const size_t score_stride = (size_t) nb + 1 + CACHE_LINE_SIZE_F32;
+    float * scores = stacked ? (float *) params->wdata + score_stride*params->ith : nullptr;
+
+    for (int64_t row = params->ith; row < rows; row += params->nth) {
+        const int64_t t = row / nq;
+        const int64_t i = row % nq;
+        const float * x = (const float *) ((const char *) cur->data + t*cur->nb[1]);
+        float * out = (float *) dst->data + row*n_embd;
+
+        ggml_float sum_sq = 0.0;
+        for (int k = 0; k < n_embd; ++k) {
+            sum_sq += (ggml_float) (x[k]*x[k]);
+        }
+        const float mean = sum_sq/n_embd;
+        const float rms_scale = 1.0f/sqrtf(mean + eps);
+        if (!stacked) {
+            memcpy(out, x, n_embd*sizeof(float));
+            ggml_vec_scale_f32(n_embd, out, rms_scale);
+            continue;
+        }
+
+        const float * q = (const float *) ((const char *) query->data + i*query->nb[1]);
+        const char * entries = (const char *) stacked->data + t*stacked->nb[2];
+        float max_score = -INFINITY;
+        for (int j = 0; j < nb; ++j) {
+            const float * entry = (const float *) (entries + j*stacked->nb[1]);
+            ggml_vec_dot_f32(n_embd, &scores[j], 0, entry, 0, q, 0, 1);
+            scores[j] *= score_scale;
+            max_score = MAX(max_score, scores[j]);
+        }
+        ggml_vec_dot_f32(n_embd, &scores[nb], 0, x, 0, q, 0, 1);
+        scores[nb] *= rms_scale*score_scale;
+        max_score = MAX(max_score, scores[nb]);
+
+        const float inv_sum = 1.0/ggml_vec_soft_max_f32(nb + 1, scores, scores, max_score);
+        memset(out, 0, n_embd*sizeof(float));
+        for (int j = 0; j < nb; ++j) {
+            const float * entry = (const float *) (entries + j*stacked->nb[1]);
+            ggml_vec_mad_f32(n_embd, out, entry, scores[j]*inv_sum);
+        }
+        ggml_vec_mad_f32(n_embd, out, x, scores[nb]*inv_sum*rms_scale);
     }
 }
 

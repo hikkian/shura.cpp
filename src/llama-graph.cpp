@@ -2290,6 +2290,7 @@ ggml_tensor * llm_graph_context::build_ffn(
                 cb(cur, "ffn_reglu", il);
             } break;
         case LLM_FFN_SITU:
+        case LLM_FFN_SITU_FUSED:
             GGML_ABORT("not yet supported");
         default:
             GGML_ABORT("fatal error");
@@ -2642,6 +2643,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                     cur = ggml_silu(ctx0, cur);
                     cb(cur, "ffn_moe_silu", il);
                 } break;
+            case LLM_FFN_SITU_FUSED:
+                GGML_ASSERT(has_gate);
+                cur = ggml_situ(ctx0, cur, up, hparams.situ_beta, hparams.situ_linear_beta);
+                cb(cur, "ffn_moe_situ", il);
+                break;
             case LLM_FFN_SITU:
                 {
                     // situ(gate, up) = beta*tanh(gate/beta)*sigmoid(gate) * lb*tanh(up/lb)

@@ -303,6 +303,73 @@ void ggml_cuda_op_softplus(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 }
 /* gated ops */
 
+struct f32_rows {
+    const char * data;
+    size_t stride;
+
+    __device__ float get(int64_t row, int64_t col) const {
+        return ((const float *) (data + row*stride))[col];
+    }
+};
+
+static f32_rows get_f32_rows(const ggml_tensor * src) {
+    return { (const char *) src->data, src->nb[1] };
+}
+
+static __global__ void loop_gate_f32(f32_rows cur, f32_rows msg, f32_rows gain, f32_rows forget,
+                                     float * dst, int n, int ncols) {
+    ggml_cuda_pdl_lc();
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) {
+        return;
+    }
+    const int row = i/ncols;
+    const int col = i%ncols;
+    ggml_cuda_pdl_sync();
+    const float x = cur.get(row, col);
+    const float decay = __fmul_rn(tanhf(forget.get(row, col)), x);
+    const float update = __fmul_rn(tanhf(gain.get(row, col)), msg.get(row, col));
+    dst[i] = (x - decay) + update;
+}
+
+void ggml_cuda_op_loop_gate(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const int64_t n = ggml_nelements(dst);
+    GGML_ASSERT(ggml_f32_row_fusion_supported(dst) && n <= INT32_MAX);
+    const dim3 blocks((unsigned) ((n + CUDA_GLU_BLOCK_SIZE - 1)/CUDA_GLU_BLOCK_SIZE));
+    const ggml_cuda_kernel_launch_params launch_params(blocks, CUDA_GLU_BLOCK_SIZE, 0, ctx.stream());
+    ggml_cuda_kernel_launch(loop_gate_f32, launch_params,
+        get_f32_rows(dst->src[0]), get_f32_rows(dst->src[1]), get_f32_rows(dst->src[2]), get_f32_rows(dst->src[3]),
+        (float *) dst->data, (int) n, (int) dst->ne[0]);
+}
+
+static __global__ void situ_f32(f32_rows gate, f32_rows up, float * dst, int n, int ncols,
+                                float beta, float inv_beta, float linear_beta, float inv_linear_beta) {
+    ggml_cuda_pdl_lc();
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) {
+        return;
+    }
+    const int row = i/ncols;
+    const int col = i%ncols;
+    ggml_cuda_pdl_sync();
+    const float g = gate.get(row, col);
+    const float u = up.get(row, col);
+    const float act = (beta*tanhf(g*inv_beta))*op_sigmoid(g);
+    const float value = linear_beta > 0.0f ? linear_beta*tanhf(u*inv_linear_beta) : u;
+    dst[i] = act*value;
+}
+
+void ggml_cuda_op_situ(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const int64_t n = ggml_nelements(dst);
+    GGML_ASSERT(ggml_f32_row_fusion_supported(dst) && n <= INT32_MAX);
+    const float beta = ggml_get_op_params_f32(dst, 0);
+    const float linear_beta = ggml_get_op_params_f32(dst, 1);
+    const dim3 blocks((unsigned) ((n + CUDA_GLU_BLOCK_SIZE - 1)/CUDA_GLU_BLOCK_SIZE));
+    const ggml_cuda_kernel_launch_params launch_params(blocks, CUDA_GLU_BLOCK_SIZE, 0, ctx.stream());
+    ggml_cuda_kernel_launch(situ_f32, launch_params, get_f32_rows(dst->src[0]), get_f32_rows(dst->src[1]),
+        (float *) dst->data, (int) n, (int) dst->ne[0], beta, 1.0f/beta, linear_beta, linear_beta > 0.0f ? 1.0f/linear_beta : 0.0f);
+}
+
 template <float (*op)(float), typename T>
 static __global__ void unary_gated_op_kernel(const T * x, const T * g, T * dst, const int64_t k, const int64_t n, const int64_t o0, const int64_t o1) {
     ggml_cuda_pdl_lc();

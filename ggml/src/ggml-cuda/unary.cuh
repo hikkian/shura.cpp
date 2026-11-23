@@ -1,6 +1,9 @@
 #pragma once
 #include "common.cuh"
 
+void ggml_cuda_op_loop_gate(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+void ggml_cuda_op_situ(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
 #define CUDA_NEG_BLOCK_SIZE 256
 #define CUDA_STEP_BLOCK_SIZE 256
 #define CUDA_GELU_BLOCK_SIZE 256

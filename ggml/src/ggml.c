@@ -1120,9 +1120,13 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SIGMOID_BACK",
     "CLIP_NORM",
     "SSM_CONV_FUSED",
+    "DEPTH_MIX",
+    "RMS_NORM_CONCAT",
+    "LOOP_GATE",
+    "SITU",
 };
 
-static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
+static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1239,9 +1243,13 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sigmoid_back(x)",
     "clip_norm(x)",
     "ssm_conv_fused(x)",
+    "depth_mix(x)",
+    "rms_norm_concat(x,y)",
+    "loop_gate(x,m,g,f)",
+    "situ(g,u)",
 };
 
-static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
+static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -3195,6 +3203,63 @@ struct ggml_tensor * ggml_clip_norm(
     result->op     = GGML_OP_CLIP_NORM;
     result->src[0] = a;
     result->src[1] = scale;
+    return result;
+}
+
+struct ggml_tensor * ggml_rms_norm_concat(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * b,
+        float                 eps) {
+    GGML_ASSERT(a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous_1(a) && ggml_is_contiguous_1(b));
+    GGML_ASSERT(a->ne[0] > 0 && b->ne[0] > 0 && a->ne[0] <= INT64_MAX - b->ne[0]);
+    GGML_ASSERT(a->ne[1] == b->ne[1] && a->ne[2] == b->ne[2] && a->ne[3] == b->ne[3]);
+    GGML_ASSERT(eps >= 0.0f);
+
+    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, a->ne[0] + b->ne[0], a->ne[1], a->ne[2], a->ne[3]);
+    ggml_set_op_params(result, &eps, sizeof(eps));
+    result->op     = GGML_OP_RMS_NORM_CONCAT;
+    result->src[0] = a;
+    result->src[1] = b;
+    return result;
+}
+
+struct ggml_tensor * ggml_loop_gate(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * cur,
+        struct ggml_tensor  * message,
+        struct ggml_tensor  * gain_pre,
+        struct ggml_tensor  * forget_pre) {
+    struct ggml_tensor * src[] = { cur, message, gain_pre, forget_pre };
+    struct ggml_tensor * result = ggml_dup_tensor(ctx, cur);
+
+    for (int i = 0; i < 4; ++i) {
+        GGML_ASSERT(src[i]->type == GGML_TYPE_F32 && ggml_is_contiguous_1(src[i]));
+        GGML_ASSERT(ggml_are_same_shape(cur, src[i]));
+        result->src[i] = src[i];
+    }
+    result->op = GGML_OP_LOOP_GATE;
+    return result;
+}
+
+struct ggml_tensor * ggml_situ(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * gate,
+        struct ggml_tensor  * up,
+        float                 beta,
+        float                 linear_beta) {
+    GGML_ASSERT(gate->type == GGML_TYPE_F32 && up->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous_1(gate) && ggml_is_contiguous_1(up));
+    GGML_ASSERT(ggml_are_same_shape(gate, up));
+    GGML_ASSERT(beta > 0.0f);
+
+    struct ggml_tensor * result = ggml_dup_tensor(ctx, gate);
+    const float params[] = { beta, linear_beta };
+    ggml_set_op_params(result, params, sizeof(params));
+    result->op     = GGML_OP_SITU;
+    result->src[0] = gate;
+    result->src[1] = up;
     return result;
 }
 
@@ -5723,6 +5788,35 @@ struct ggml_tensor * ggml_ssm_conv_fused(
     result->src[1] = weight;
     result->src[2] = dynamic;
     result->src[3] = cur;
+    return result;
+}
+
+// ggml_depth_mix
+
+struct ggml_tensor * ggml_depth_mix(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * stacked,
+        struct ggml_tensor  * cur,
+        struct ggml_tensor  * query,
+        float                 eps) {
+    GGML_ASSERT(cur->type == GGML_TYPE_F32 && query->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_matrix(cur) && ggml_is_matrix(query));
+    GGML_ASSERT(cur->nb[0] == sizeof(float) && query->nb[0] == sizeof(float));
+    GGML_ASSERT(cur->ne[0] > 0 && cur->ne[0] <= INT_MAX && cur->ne[0] == query->ne[0]);
+    GGML_ASSERT(cur->ne[1] > 0 && query->ne[1] > 0 && isfinite(eps) && eps >= 0.0f);
+    if (stacked) {
+        GGML_ASSERT(stacked->type == GGML_TYPE_F32 && ggml_is_3d(stacked));
+        GGML_ASSERT(stacked->nb[0] == sizeof(float));
+        GGML_ASSERT(stacked->ne[0] == cur->ne[0] && stacked->ne[2] == cur->ne[1]);
+        GGML_ASSERT(stacked->ne[1] > 0 && stacked->ne[1] < INT_MAX);
+    }
+
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, cur->ne[0], query->ne[1], cur->ne[1]);
+    ggml_set_op_params(result, &eps, sizeof(eps));
+    result->op = GGML_OP_DEPTH_MIX;
+    result->src[0] = cur;
+    result->src[1] = query;
+    result->src[2] = stacked;
     return result;
 }
 

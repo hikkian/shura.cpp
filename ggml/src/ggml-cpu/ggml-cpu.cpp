@@ -440,6 +440,10 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
     }
 
     switch (op->op) {
+        case GGML_OP_RMS_NORM_CONCAT:
+        case GGML_OP_LOOP_GATE:
+        case GGML_OP_SITU:
+            return ggml_f32_row_fusion_supported(op);
         case GGML_OP_CPY:
         case GGML_OP_SET_ROWS:
             return
