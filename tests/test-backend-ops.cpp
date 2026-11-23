@@ -12932,6 +12932,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // INK5c: prefill-sized batches for the NVFP4 WMMA MoE path (>= 256 tokens), Inkling shapes plus an m that is not a multiple of the tile.
+    for (int n : {256, 300, 1024, 2048}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 128, 8, true,  2304, n, 2304));
+        test_cases.emplace_back(new test_mul_mat_id_scaled(GGML_TYPE_NVFP4, GGML_TYPE_F32, 128, 8, true,  2304, n, 2304));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 128, 8, false, 2304, n, 1152));
+        test_cases.emplace_back(new test_mul_mat_id_scaled(GGML_TYPE_NVFP4, GGML_TYPE_F32, 128, 8, false, 2304, n, 1152));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 128, 8, false, 200, n, 1152));
+        test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_NVFP4, GGML_GLU_OP_SWIGLU, 1152, n, 2304, true, 128, 8, true, false, true, true));
+        test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_NVFP4, GGML_GLU_OP_SWIGLU, 1152, n, 2304, true, 128, 8, true, false, true, false));
+        test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_NVFP4, GGML_GLU_OP_SWIGLU, 200,  n, 2304, true, 128, 8, true, false, true, true));
+    }
+
     // add_id
     for (ggml_type type_a : {GGML_TYPE_F32}) {
         for (ggml_type type_b : {GGML_TYPE_F32}) {

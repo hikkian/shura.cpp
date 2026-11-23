@@ -2,6 +2,7 @@
 #include "mmq.cuh"
 #include "quantize.cuh"
 #include "mmid.cuh"
+#include "mmid-nvfp4-wmma.cuh"
 
 #include <cstdint>
 
@@ -190,6 +191,10 @@ void ggml_cuda_mul_mat_q(
             GGML_ASSERT(!fusion->gate_scale && fusion->x_scale);
         }
         fusion_device.x_scale = fusion->x_scale ? fusion->x_scale->data : nullptr;
+    }
+
+    if (ids && ggml_cuda_mul_mat_id_nvfp4_wmma(ctx, src0, src1, ids, dst, fusion)) {
+        return;
     }
 
     GGML_TENSOR_BINARY_OP_LOCALS;
