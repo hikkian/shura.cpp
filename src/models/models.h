@@ -2520,6 +2520,9 @@ struct llama_model_inkling2 : public llama_model_base {
     struct graph : public llm_graph_context {
         graph(const llm_graph_params & params);
         ggml_tensor * mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query);
+        // SHURA (INK6): the normalized blocks stacked along dim 1, built incrementally and shared by the mixes of all layers
+        ggml_tensor * stack_blocks(const std::vector<ggml_tensor *> & blocks);
+        std::map<std::vector<const ggml_tensor *>, ggml_tensor *> stack_memo;
         ggml_tensor * clip(ggml_tensor * cur, ggml_tensor * scale, float threshold);
         ggml_tensor * convolve(
                 ggml_tensor * cur,

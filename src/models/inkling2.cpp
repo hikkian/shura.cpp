@@ -175,13 +175,43 @@ ggml_tensor * llama_model_inkling2::graph::clip(ggml_tensor * cur, ggml_tensor *
     return ggml_mul(ctx0, cur, ggml_clamp(ctx0, factor, 0.0f, 1.0f));
 }
 
+// SHURA (INK6): rms_norm of every block once, stacked along dim 1 by one concat per new block (the concat chain of mix() used to be
+// rebuilt for every layer: one kernel launch per block per mix); memoized on the sequence of blocks
+ggml_tensor * llama_model_inkling2::graph::stack_blocks(const std::vector<ggml_tensor *> & blocks) {
+    if (blocks.empty()) {
+        return nullptr;
+    }
+    std::vector<const ggml_tensor *> key(blocks.begin(), blocks.end());
+    auto it = stack_memo.find(key);
+    if (it != stack_memo.end()) {
+        return it->second;
+    }
+    ggml_tensor * last = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, blocks.back(), n_embd, 1, n_tokens), 1e-6f);
+    ggml_tensor * res = last;
+    if (blocks.size() > 1) {
+        res = ggml_concat(ctx0, stack_blocks(std::vector<ggml_tensor *>(blocks.begin(), blocks.end() - 1)), last, 1);
+    }
+    stack_memo[key] = res;
+    return res;
+}
+
 // attention over the depth: mix the earlier block outputs and cur with learned queries
 ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query) {
-    ggml_tensor * states = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
-    for (ggml_tensor * block : blocks) {
-        states = ggml_concat(ctx0, ggml_reshape_3d(ctx0, block, n_embd, 1, n_tokens), states, 1);
+    static const bool stack = []() { const char * e = getenv("SHURA_INK_MIX_STACK"); return !(e && e[0] == '0'); }();
+    ggml_tensor * states;
+    if (stack) {
+        // the order of the entries does not matter (a softmax over them and a sum weighted by it): the blocks first, cur last
+        states = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens), 1e-6f);
+        if (ggml_tensor * stacked = stack_blocks(blocks)) {
+            states = ggml_concat(ctx0, stacked, states, 1);
+        }
+    } else {
+        states = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
+        for (ggml_tensor * block : blocks) {
+            states = ggml_concat(ctx0, ggml_reshape_3d(ctx0, block, n_embd, 1, n_tokens), states, 1);
+        }
+        states = ggml_rms_norm(ctx0, states, 1e-6f);
     }
-    states = ggml_rms_norm(ctx0, states, 1e-6f);
 
     ggml_tensor * queries = ggml_repeat(ctx0, query, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, query->ne[1], n_tokens));
 
