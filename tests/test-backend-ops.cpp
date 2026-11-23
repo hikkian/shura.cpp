@@ -13819,6 +13819,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+    test_cases.emplace_back(new test_flash_attn_ext_rel(256, 64, GGML_TYPE_F16, false));
+    test_cases.emplace_back(new test_flash_attn_ext_rel(1280, 65, GGML_TYPE_F16, true));
     // batch of 3 (the MTP verify batch) goes to the tile kernel; a larger batch with the grouped f16 copy of a quantized cache
     for (ggml_type tkv : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q5_0}) {
         test_cases.emplace_back(new test_flash_attn_ext_rel(1280, 3, tkv, true));
