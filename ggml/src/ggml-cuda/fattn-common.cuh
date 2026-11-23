@@ -744,11 +744,11 @@ constexpr __device__ dequantize_V_t get_dequantize_V() {
     }
 }
 
-template <int ncols1>
+template <int ncols1, bool check_bounds = false>
 __launch_bounds__(FATTN_KQ_STRIDE/2, 1)
 static __global__ void flash_attn_mask_to_KV_max(
-        const half2 * mask_ptr, int * KV_max_ptr, const int ne30, const int64_t s31, const int64_t s33) {
-    const half2 * GGML_CUDA_RESTRICT mask   = mask_ptr;
+        const half * mask_ptr, int * KV_max_ptr, const int n_kv, const int n_queries, const int64_t s31, const int64_t s33) {
+    const half  * GGML_CUDA_RESTRICT mask   = mask_ptr;
     int         * GGML_CUDA_RESTRICT KV_max = KV_max_ptr;
 
     const int ne31     = gridDim.x;
@@ -756,7 +756,10 @@ static __global__ void flash_attn_mask_to_KV_max(
     const int sequence = blockIdx.y;
     const int jt       = blockIdx.x;
 
-    mask += sequence*s33 + jt*ncols1*s31;
+    const int q0 = jt*ncols1;
+    const int n_q = check_bounds ? min(ncols1, n_queries - q0) : ncols1;
+    mask += sequence*s33 + q0*s31;
+    const bool aligned_rows = (s31 & 1) == 0 && reinterpret_cast<uintptr_t>(mask) % alignof(half2) == 0;
 
     __shared__ int buf_iw[WARP_SIZE];
     if (tid < WARP_SIZE) {
@@ -765,14 +768,24 @@ static __global__ void flash_attn_mask_to_KV_max(
     ggml_cuda_pdl_sync();
     __syncthreads();
 
-    int KV_max_sj = (ne30 - 1) * FATTN_KQ_STRIDE;
+    int KV_max_sj = n_kv > 0 ? ((n_kv - 1) / FATTN_KQ_STRIDE) * FATTN_KQ_STRIDE : -FATTN_KQ_STRIDE;
     for (; KV_max_sj >= 0; KV_max_sj -= FATTN_KQ_STRIDE) {
         int all_inf = 1;
+        const int k = KV_max_sj + 2*tid;
 
 #pragma unroll
         for (int j = 0; j < ncols1; ++j) {
-            const float2 tmp = __half22float2(mask[j*s31 + KV_max_sj/2 + tid]);
-            all_inf = all_inf && int(isinf(tmp.x)) && int(isinf(tmp.y));
+            if (check_bounds && j >= n_q) {
+                break;
+            }
+            const half * row = mask + j*s31;
+            if (check_bounds && (!aligned_rows || n_kv - KV_max_sj < FATTN_KQ_STRIDE)) {
+                all_inf = all_inf && (k >= n_kv || __half2float(row[k]) == -INFINITY) &&
+                                     (k + 1 >= n_kv || __half2float(row[k + 1]) == -INFINITY);
+            } else {
+                const float2 tmp = __half22float2(reinterpret_cast<const half2 *>(row)[k/2]);
+                all_inf = all_inf && (check_bounds ? tmp.x == -INFINITY && tmp.y == -INFINITY : isinf(tmp.x) && isinf(tmp.y));
+            }
         }
 
         all_inf = warp_reduce_all(all_inf);
@@ -792,13 +805,12 @@ static __global__ void flash_attn_mask_to_KV_max(
     // If the break in the loop was not triggered, KV_max_sj is now -FATTN_KQ_STRIDE.
     // If the break was triggered it's the lower edge of the tile with the first non-masked values.
     // In either case, walk back the decrementation by FATTN_KQ_STRIDE.
-    KV_max_sj += FATTN_KQ_STRIDE;
-
     if (threadIdx.x != 0) {
         return;
     }
 
-    KV_max[sequence*ne31 + jt] = KV_max_sj;
+    KV_max[sequence*ne31 + jt] = check_bounds && KV_max_sj >= 0 ?
+        KV_max_sj + min(FATTN_KQ_STRIDE, n_kv - KV_max_sj) : KV_max_sj + FATTN_KQ_STRIDE;
 }
 
 void ggml_cuda_flash_attn_ext_compact_mask(
@@ -1199,19 +1211,19 @@ void launch_fattn(
     //     multiple sequences of possibly different lengths, or kv_rows lists that end with padding.
     const bool scan_mask = !use_sparse && mask && mask->ne[2] == 1 && n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows);
     if (scan_mask) {
-        const int64_t s31 = mask->nb[1] / sizeof(half2);
-        const int64_t s33 = mask->nb[3] / sizeof(half2);
+        // Keep the half2 strides used by the unbounded scan.
+        const int64_t s31 = 2*(mask->nb[1] / sizeof(half2));
+        const int64_t s33 = 2*(mask->nb[3] / sizeof(half2));
 
         const dim3 blocks_num_KV_max(ntiles_x, Q->ne[3], 1);
         const dim3 block_dim_KV_max(FATTN_KQ_STRIDE/2, 1, 1);
 
         const int ne_KV_max = blocks_num_KV_max.x*blocks_num_KV_max.y;
-        const int iter_k = n_kv_cols / FATTN_KQ_STRIDE;
 
         KV_max.alloc(ne_KV_max);
         ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_KV_max, block_dim_KV_max, 0, main_stream);
         ggml_cuda_kernel_launch(flash_attn_mask_to_KV_max<ncols1>, launch_params,
-            (const half2 *) mask->data, KV_max.ptr, iter_k, s31, s33);
+            (const half *) mask->data, KV_max.ptr, int(n_kv_cols), 0, s31, s33);
         CUDA_CHECK(cudaGetLastError());
     }
 
