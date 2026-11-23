@@ -122,7 +122,7 @@ table, the cell positions and the query positions; no `[n_kv, n_batch, n_head]` 
 (batch 1-2) and tile (larger batches) on HIP/CUDA, plus the CPU reference. A quantized K/V is converted to f16 for the tile kernel one
 group of K/V heads at a time, so the temporary copy stays near 190 MiB at any context. `SHURA_INK_FA=0` brings the old dense-mask path
 back (it stops with a message when the mask would reach 2^31 elements). With several streams (`kv_unified` off and more than one
-sequence) the old path is used. The MMA/WMMA kernel does not read the bias (AMD WMMA has no `ncols2 == 1` instance).
+sequence) the old path is used. Batches of 64 or more tokens use the MMA/WMMA kernel with the bias (RDNA3 `ncols2 == 1` instance added in INK5b; `SHURA_INK_FA_MMA=0` switches back to the tile kernel, 5-9 % slower on prefill at 28k-100k).
 
 ## Known limits
 
