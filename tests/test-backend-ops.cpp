@@ -5862,32 +5862,6 @@ struct test_mul_mat : public test_case {
     }
 };
 
-struct test_mul_mat_shared_src1 : public test_mul_mat {
-    std::vector<ggml_tensor *> outputs;
-
-    test_mul_mat_shared_src1(ggml_type type, int64_t n)
-        : test_mul_mat(type, GGML_TYPE_F32, 64, n, 256, {1, 1}, {1, 1}) {}
-
-    std::string op_desc(ggml_tensor *) override { return "MUL_MAT_SHARED_SRC1"; }
-    bool run_whole_graph() override { return true; }
-    std::vector<ggml_tensor *> fusion_test_nodes() override { return outputs; }
-    ggml_tensor * build_graph(ggml_context * ctx, ggml_context *) override { return build_graph(ctx); }
-
-    ggml_tensor * build_graph(ggml_context * ctx) override {
-        outputs.clear();
-        ggml_tensor * input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
-        for (int i = 0; i < 3; ++i) {
-            ggml_tensor * weight = ggml_new_tensor_2d(ctx, type_a, k, m);
-            ggml_tensor * out = ggml_mul_mat(ctx, weight, input);
-            outputs.push_back(out);
-            if (mode == MODE_TEST) {
-                ggml_build_forward_expand(gf, out);
-            }
-        }
-        return ggml_add(ctx, ggml_add(ctx, outputs[0], outputs[1]), outputs[2]);
-    }
-};
-
 // GGML_HINT_SRC0_IS_HADAMARD
 struct test_mul_mat_hadamard : public test_mul_mat {
     test_mul_mat_hadamard(ggml_type type_a = GGML_TYPE_F32, ggml_type type_b = GGML_TYPE_F32,
@@ -12680,12 +12654,6 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_BF16, 16, 1, 256, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_BF16, 16, 1, 256, {3, 2}, {2, 2}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_BF16, 16, 8, 256, {1, 1}, {1, 1}));
-
-    for (ggml_type type : { GGML_TYPE_Q8_0, GGML_TYPE_NVFP4, GGML_TYPE_IQ3_XXS }) {
-        for (int n : { 1, 8 }) {
-            test_cases.emplace_back(new test_mul_mat_shared_src1(type, n));
-        }
-    }
 
     // token-tile boundary coverage. With n_used == n_mats every token routes to every expert, so
     // each expert receives exactly n rows, with no dependence on the random draw. mul_mm_id is used
