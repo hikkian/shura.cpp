@@ -14475,6 +14475,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         }
     }
 
+    // INK5d: FLASH_ATTN_EXT with the relative bias, a batch of 2048 queries after a cache of kv cells (the prefill of a long prompt)
+    for (int64_t kv : {28672, 100352, 303104}) {
+        for (ggml_type tkv : {GGML_TYPE_Q8_0, GGML_TYPE_Q5_0, GGML_TYPE_F16}) {
+            test_cases.emplace_back(new test_flash_attn_ext_rel(kv, 2048, tkv, false));
+        }
+    }
+
     // Inkling 2 Mini experts (INK5b): 128 experts, 8 used, n_embd 2304, expert width 1152; gate/up and down
     for (int bs : {128, 512, 1024, 2048, 4096}) {
         for (ggml_type type_a : {GGML_TYPE_NVFP4, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ2_S, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ4_NL, GGML_TYPE_Q3_K, GGML_TYPE_Q8_0, GGML_TYPE_F16}) {
