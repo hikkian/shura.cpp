@@ -518,6 +518,22 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
     static const bool conv_res = []() { const char * e = getenv("SHURA_INK_CONV_RES"); return !(e && e[0] == '0'); }();
 
+    static const int lanes_mode = [] {
+        const char * env = std::getenv("SHURA_INK_LANES");
+        if (!env || std::getenv("GGML_CUDA_DISABLE_GRAPHS")) {
+            return 0;
+        }
+        return std::strcmp(env, "2") == 0 ? 2 : (std::strcmp(env, "1") == 0 ? 1 : 0);
+    }();
+    int lanes = 0;
+    if (lanes_mode && n_tokens == 1 && inp->rel_fa && !cparams.training && !cparams.cb_eval) {
+        auto dev = model.dev_layer(il);
+        auto reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        if (reg && std::strcmp(ggml_backend_reg_name(reg), "ROCm") == 0) {
+            lanes = lanes_mode;
+        }
+    }
+
     const bool    is_swa       = hparams.is_swa(il);
     const int64_t n_head       = hparams.n_head(il);
     const int64_t n_head_kv    = hparams.n_head_kv(il);
@@ -590,11 +606,49 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
     // self-attention
     {
+        const auto mark_lane = [&](int first, int lane) {
+            for (int i = first; i < ggml_graph_n_nodes(gf); ++i) {
+                ggml_graph_node(gf, i)->graph_lane = lane;
+            }
+        };
+        const auto expand_lane = [&](ggml_tensor * t, int lane) {
+            const int first = ggml_graph_n_nodes(gf);
+            ggml_build_forward_expand(gf, t);
+            mark_lane(first, lane);
+        };
+        const auto fork = [&] {
+            // Q, the relative table and the output gate share this input.
+            ggml_build_forward_expand(gf, inputs[0]);
+            if (!is_swa) {
+                ggml_build_forward_expand(gf, tau);
+            }
+            ggml_graph_node(gf, -1)->graph_lane = GGML_GRAPH_LANE_FORK;
+        };
+
         ggml_tensor * Qcur = build_lora_mm(layer.wq, inputs[0]);
+        if (lanes == 2) {
+            // Queue Q while the other streams prepare their projection inputs.
+            fork();
+            expand_lane(Qcur, 1);
+            expand_lane(inputs[1], 2);
+            expand_lane(inputs[2], 3);
+        }
+        int first = ggml_graph_n_nodes(gf);
         ggml_tensor * Kcur = convolve(build_lora_mm(layer.wk, inputs[1]), layer.attn_k_conv,
                 is_swa ? nullptr : build_lora_mm(layer.attn_k_conv_proj, inputs[1]), state, history, recr, 0);
+        if (lanes == 2) {
+            mark_lane(first, 2);
+            first = ggml_graph_n_nodes(gf);
+        }
         ggml_tensor * Vcur = convolve(build_lora_mm(layer.wv, inputs[2]), layer.attn_v_conv,
                 is_swa ? nullptr : build_lora_mm(layer.attn_v_conv_proj, inputs[2]), state, history, recr, n_embd_k_gqa);
+        if (lanes == 2) {
+            mark_lane(first, 3);
+        } else if (lanes == 1) {
+            // Keep the already expanded K/V convolution state stores on stream 0.
+            fork();
+        }
+
         ggml_tensor * Rcur = build_lora_mm(layer.attn_rel, inputs[0]);
 
         Qcur = clip(ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head,    n_queries), layer.attn_q_clip, hparams.f_qk_clip);
@@ -636,12 +690,37 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             zero_sink = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_head), 0.0f);
         }
 
+        ggml_tensor * gate = nullptr;
         if (inp->rel_fa) {
             // table: [extent + 1, n_head, n_queries]; the kernel finds the row from the positions of the query and of the cell
             cb(table, "rel_table", il);
             // the sink is the zero logit: the sink projection is already subtracted in the table
             sinks = zero_sink;
-            cur = build_attn_rel(inp, Qcur, Kcur, Vcur, table, sinks, 1.0f/sqrtf(n_embd_head), il, rows_attn);
+            if (lanes) {
+                expand_lane(table, 2);
+                if (lanes == 2) {
+                    gate = build_lora_mm(layer.wqkv_gate, inputs[0]);
+                    expand_lane(gate, 3);
+                }
+            }
+            cur = build_attn_rel(inp, Qcur, Kcur, Vcur, table, sinks, 1.0f/sqrtf(n_embd_head), il, rows_attn, lanes);
+            if (lanes) {
+                const int first = ggml_graph_n_nodes(gf);
+                ggml_build_forward_expand(gf, cur);
+                int i = first;
+                const int end = ggml_graph_n_nodes(gf);
+                while (i < end && ggml_graph_node(gf, i)->op != GGML_OP_FLASH_ATTN_EXT) {
+                    ++i;
+                }
+                GGML_ASSERT(i < end);
+                auto * flash = ggml_graph_node(gf, i);
+                for (int j = first; j < i; ++j) {
+                    auto * node = ggml_graph_node(gf, j);
+                    // A cache cast, if present, must follow its SET_ROWS on the same stream.
+                    node->graph_lane = lanes == 1 ? 1 : (node == flash->src[1] ? 2 : (node == flash->src[2] ? 3 : 1));
+                }
+                flash->graph_lane = GGML_GRAPH_LANE_JOIN;
+            }
         } else {
             ggml_tensor * rel_pos = is_swa ? inp->self_rel_pos_swa : inp->self_rel_pos;
 
@@ -662,7 +741,10 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
                     Qcur, Kcur, Vcur, kq_b, sinks, 1.0f/sqrtf(n_embd_head), il);
         }
 
-        cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, build_lora_mm(layer.wqkv_gate, inputs[0])));
+        if (!gate) {
+            gate = build_lora_mm(layer.wqkv_gate, inputs[0]);
+        }
+        cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, gate));
         cur = restore_rows(build_lora_mm(layer.wo, cur), rows_attn);
         cur = convolve(cur, layer.attn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa,
                 conv_res && !starts_block ? inpSA : nullptr);

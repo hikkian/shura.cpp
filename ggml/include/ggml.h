@@ -553,7 +553,14 @@ extern "C" {
 
         void * extra; // extra things e.g. for ggml-cuda.cu
 
-        char padding[8];
+        // Optional stream assignment for a region bounded by a fork and a join.
+        int8_t graph_lane;
+        char padding[7];
+    };
+
+    enum ggml_graph_lane {
+        GGML_GRAPH_LANE_FORK = -1,
+        GGML_GRAPH_LANE_JOIN = -2,
     };
 
     static const size_t GGML_TENSOR_SIZE = sizeof(struct ggml_tensor);

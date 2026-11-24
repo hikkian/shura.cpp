@@ -3751,7 +3751,8 @@ static ggml_tensor * build_attn_iswa_impl(
         ggml_tensor * sinks,
         ggml_tensor * v_mla,
             float     kq_scale,
-            int       il) {
+            int       il,
+            int       graph_lanes = 0) {
     ggml_context * ctx0 = gctx.ctx0;
     ggml_cgraph  * gf   = gctx.gf;
 
@@ -3780,16 +3781,26 @@ static ggml_tensor * build_attn_iswa_impl(
 
     build_attn_scale_kv_inputs(ctx0, mctx_cur, q_cur, k_cur, v_cur, il);
 
+    auto expand = [&](ggml_tensor * t, int lane) {
+        const int first = ggml_graph_n_nodes(gf);
+        ggml_build_forward_expand(gf, t);
+        if (graph_lanes) {
+            for (int i = first; i < ggml_graph_n_nodes(gf); ++i) {
+                ggml_graph_node(gf, i)->graph_lane = graph_lanes == 2 ? lane : 1;
+            }
+        }
+    };
+
     // these nodes are added to the graph together so that they are not reordered
     // by doing so, the number of splits in the graph is reduced
-    ggml_build_forward_expand(gf, q_cur);
+    expand(q_cur, 1);
 
     if (k_cur) {
-        ggml_build_forward_expand(gf, k_cur);
+        expand(k_cur, 2);
     }
 
     if (v_cur) {
-        ggml_build_forward_expand(gf, v_cur);
+        expand(v_cur, 3);
     }
 
     // whole seq fits into batch in training mode
@@ -3804,13 +3815,13 @@ static ggml_tensor * build_attn_iswa_impl(
     if (store_kv && k_cur) {
         const auto & k_idxs = is_swa ? inp->get_k_idxs_swa() : inp->get_k_idxs();
 
-        ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
+        expand(mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il), 2);
     }
 
     if (store_kv && v_cur) {
         const auto & v_idxs = is_swa ? inp->get_v_idxs_swa() : inp->get_v_idxs();
 
-        ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
+        expand(mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il), 3);
     }
 
     ggml_tensor * q = q_cur;
@@ -4487,7 +4498,8 @@ ggml_tensor * llm_graph_context::build_attn_rel(
         ggml_tensor * sinks,
             float     kq_scale,
             int       il,
-        ggml_tensor * query_rows) const {
+        ggml_tensor * query_rows,
+                int   graph_lanes) const {
     GGML_ASSERT(inp->rel_fa && cparams.flash_attn);
     const bool is_swa = hparams.is_swa(il);
 
@@ -4510,7 +4522,7 @@ ggml_tensor * llm_graph_context::build_attn_rel(
     rel_pos_k = is_swa ? inp->self_pos_k_swa : inp->self_pos_k;
     rel_pos_q = pos_q;
 
-    return build_attn_iswa_impl(*this, inp_attn, nullptr, nullptr, nullptr, q_cur, k_cur, v_cur, nullptr, kq_mask, nullptr, sinks, nullptr, kq_scale, il);
+    return build_attn_iswa_impl(*this, inp_attn, nullptr, nullptr, nullptr, q_cur, k_cur, v_cur, nullptr, kq_mask, nullptr, sinks, nullptr, kq_scale, il, graph_lanes);
 }
 
 ggml_tensor * llm_graph_context::build_attn(

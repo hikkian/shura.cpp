@@ -39,6 +39,8 @@ struct ggml_cuda_graph_instance {
 };
 #endif // USE_CUDA_GRAPH
 
+struct ggml_cuda_lane_plan;
+
 struct ggml_cuda_graph {
 #ifdef USE_CUDA_GRAPH
     ~ggml_cuda_graph() {
@@ -53,6 +55,8 @@ struct ggml_cuda_graph {
     bool disable_due_to_gpu_arch = false;
     bool warmup_complete = false;
     uint64_t uid = 0;
+    uint64_t lane_plan_uid = 0;
+    std::shared_ptr<ggml_cuda_lane_plan> lane_plan;
     int64_t last_used_time = 0;
     struct node_properties {
         ggml_tensor node;
@@ -80,7 +84,7 @@ struct ggml_cuda_concurrent_event {
     // Used to restore grouping for fusion within streams
     std::vector<const ggml_tensor *> original_order;
 
-    const ggml_tensor * join_node;
+    const ggml_tensor * join_node = nullptr;
 
     ggml_cuda_concurrent_event() = default;
 
@@ -212,8 +216,22 @@ struct ggml_cuda_concurrent_event {
     }
 };
 
+struct ggml_cuda_lane_region {
+    int first;
+    int join;
+    ggml_cuda_concurrent_event event;
+
+    ggml_cuda_lane_region(int first, int join, int streams) : first(first), join(join), event(streams) {}
+};
+
+struct ggml_cuda_lane_plan {
+    std::vector<int8_t> layout;
+    std::vector<ggml_cuda_lane_region> regions;
+};
+
 struct ggml_cuda_stream_context {
     std::unordered_map<const ggml_tensor *, ggml_cuda_concurrent_event> concurrent_events;
+    bool logged_graph_lanes = false;
 
     void reset() {
         concurrent_events.clear();

@@ -4978,7 +4978,7 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
 }
 
 // try and fuse nodes and return the number of nodes to skip
-static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i, bool allow_serial_fusions) {
 
     if (ggml_cuda_fusion_disabled()) {
         return 0;
@@ -4996,7 +4996,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
 
-    if (node->op == GGML_OP_MUL_MAT_ID && cuda_ctx->stream_context().concurrent_events.empty() &&
+    if (node->op == GGML_OP_MUL_MAT_ID && allow_serial_fusions &&
             ggml_cuda_match_shared_expert(cgraph, i, i + 3) &&
             ggml_cuda_should_fuse_mul_mat_vec_q(cgraph->nodes[i + 2]->src[1])) {
         const int outputs[] = { i + 2, i + 5 };
@@ -5017,7 +5017,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     if (node->op == GGML_OP_MUL ||
-            (node->op == GGML_OP_REPEAT && cuda_ctx->stream_context().concurrent_events.empty())) {
+            (node->op == GGML_OP_REPEAT && allow_serial_fusions)) {
         ggml_cuda_moe_weighted_reduction_match match;
         if (ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
             const int output_idx = i + match.node_count - 1;
@@ -5057,7 +5057,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
 
-    if (node->op == GGML_OP_SSM_CONV_FUSED && cuda_ctx->stream_context().concurrent_events.empty()) {
+    if (node->op == GGML_OP_SSM_CONV_FUSED && allow_serial_fusions) {
         const ggml_tensor * state = nullptr;
         const int nodes_to_skip = ggml_cuda_try_ssm_conv_cache_fusion(cgraph, i, state);
         if (nodes_to_skip > 0) {
@@ -5106,7 +5106,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 out_nodes[0] = i + ops.size() - 2;
                 ids = cgraph->nodes[out_nodes[0]];
 
-                if (cuda_ctx->stream_context().concurrent_events.empty()) {
+                if (allow_serial_fusions) {
                     ggml_cuda_row_norm_div_match norm_div;
                     if (const int n = ggml_cuda_match_topk_norm_div(cgraph, i, ops, out_nodes[0], args, norm_div, true)) {
                         ggml_cuda_op_topk_moe(*cuda_ctx, logits, norm_div.dst, ids, nullptr, nullptr, bias, args, &norm_div);
@@ -5878,7 +5878,160 @@ static bool ggml_cuda_graph_wants_abort_checks(const ggml_backend_cuda_context *
     return false;
 }
 
-static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
+#if defined(GGML_USE_HIP) && defined(USE_CUDA_GRAPH)
+template<typename F>
+static void ggml_cuda_for_each_lane_region(const ggml_cgraph * cgraph, F visit) {
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        if (cgraph->nodes[i]->graph_lane != GGML_GRAPH_LANE_FORK) {
+            continue;
+        }
+        unsigned used = 0;
+        int n_streams = 0;
+        int j = i + 1;
+        for (; j < cgraph->n_nodes; ++j) {
+            const ggml_tensor * node = cgraph->nodes[j];
+            const int lane = node->graph_lane;
+            if (lane <= 0 || lane >= GGML_CUDA_MAX_STREAMS) {
+                break;
+            }
+            n_streams = std::max(n_streams, lane);
+            if (!ggml_cuda_is_view_or_noop(node) && (node->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+                used |= 1u << (lane - 1);
+            }
+        }
+        if (j < cgraph->n_nodes && cgraph->nodes[j]->graph_lane == GGML_GRAPH_LANE_JOIN &&
+                n_streams >= 2 && used == (1u << n_streams) - 1) {
+            visit(i + 1, j, n_streams);
+        }
+        i = j - 1;
+    }
+}
+
+static bool ggml_cuda_lane_memory_is_disjoint(const ggml_cgraph * cgraph, int first, int join, ggml_backend_buffer_type_t buft) {
+    using range = std::pair<uintptr_t, uintptr_t>;
+    std::array<std::vector<range>, GGML_CUDA_MAX_STREAMS> reads, writes;
+
+    for (int i = first; i < join; ++i) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        if (ggml_cuda_is_view_or_noop(node) || !(node->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+            continue;
+        }
+        const int lane = node->graph_lane;
+        if (!node->data || !node->buffer || ggml_backend_buffer_get_type(node->buffer) != buft) {
+            return false;
+        }
+
+        // CPY and SET_ROWS write through a view. Use the destination span, including any stride gaps.
+        const uintptr_t dst = (uintptr_t) node->data;
+        writes[lane].emplace_back(dst, dst + ggml_nbytes(node));
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            const ggml_tensor * src = node->src[j];
+            if (!src || ggml_is_empty(src)) {
+                continue;
+            }
+            if (!src->data || !src->buffer || ggml_backend_buffer_get_type(src->buffer) != buft) {
+                return false;
+            }
+            const uintptr_t start = (uintptr_t) src->data;
+            const size_t bytes = ggml_nbytes(src);
+            size_t span = bytes;
+            if (j == 0 && node->op == GGML_OP_MUL_MAT && ggml_is_quantized(src->type) && !src->view_src) {
+                span = ggml_backend_buffer_get_alloc_size(src->buffer, src);
+                // MMQ and MMVQ can clear padding on temporary weights.
+                if (span > bytes && ggml_backend_buffer_get_usage(src->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+                    writes[lane].emplace_back(start + bytes, start + span);
+                }
+            }
+            reads[lane].emplace_back(start, start + span);
+        }
+    }
+
+    const auto overlaps = [](const range & a, const range & b) {
+        return a.first < b.second && b.first < a.second;
+    };
+    for (size_t i = 1; i < writes.size(); ++i) {
+        for (const range & write : writes[i]) {
+            for (size_t j = 1; j < writes.size(); ++j) {
+                if (i == j) {
+                    continue;
+                }
+                if (std::any_of(reads[j].begin(), reads[j].end(), [&](const range & r) { return overlaps(write, r); }) ||
+                        std::any_of(writes[j].begin(), writes[j].end(), [&](const range & r) { return overlaps(write, r); })) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+static bool ggml_cuda_prepare_lane_plan(ggml_backend_cuda_context * ctx, const ggml_cgraph * cgraph, ggml_cuda_graph * graph) {
+    if (!cgraph->has_graph_lanes) {
+        const bool changed = graph->lane_plan != nullptr;
+        graph->lane_plan.reset();
+        graph->lane_plan_uid = 0;
+        return changed;
+    }
+    if (graph->lane_plan_uid == cgraph->uid && cgraph->uid != 0) {
+        return false;
+    }
+    graph->lane_plan_uid = cgraph->uid;
+
+    std::vector<int8_t> layout;
+    struct region { int first; int join; int streams; };
+    std::vector<region> regions;
+    int n_streams = 0;
+    int n_branches = 0;
+    const auto buft = ggml_backend_cuda_buffer_type(ctx->device);
+    ggml_cuda_for_each_lane_region(cgraph, [&](int first, int join, int streams) {
+        if (!ggml_cuda_lane_memory_is_disjoint(cgraph, first, join, buft)) {
+            GGML_LOG_DEBUG("%s: skipping graph lanes before %s: unsafe buffer ranges\n", __func__, cgraph->nodes[join]->name);
+            return;
+        }
+        layout.resize(cgraph->n_nodes);
+        layout[first - 1] = GGML_GRAPH_LANE_FORK;
+        layout[join] = GGML_GRAPH_LANE_JOIN;
+        for (int i = first; i < join; ++i) {
+            layout[i] = cgraph->nodes[i]->graph_lane;
+        }
+        regions.push_back({first, join, streams});
+        n_streams = std::max(n_streams, streams);
+        n_branches += streams;
+    });
+    if (graph->lane_plan ? layout == graph->lane_plan->layout : layout.empty()) {
+        return false;
+    }
+    if (regions.empty()) {
+        graph->lane_plan.reset();
+        return true;
+    }
+
+    auto plan = std::make_shared<ggml_cuda_lane_plan>();
+    plan->layout = std::move(layout);
+    plan->regions.reserve(regions.size());
+    for (const auto & r : regions) {
+        plan->regions.emplace_back(r.first, r.join, r.streams);
+    }
+    // The direct warmup also populates these pools before the first capture.
+    for (int lane = 0; lane <= n_streams; ++lane) {
+        ctx->curr_stream_no = lane;
+        ctx->stream();
+        ctx->cublas_handle();
+        ctx->pool();
+    }
+    ctx->curr_stream_no = 0;
+    graph->lane_plan = std::move(plan);
+    if (!ctx->stream_context().logged_graph_lanes) {
+        GGML_LOG_INFO("%s: Inkling graph lanes: %zu regions, %d branches (%d streams)\n",
+                __func__, regions.size(), n_branches, n_streams);
+        ctx->stream_context().logged_graph_lanes = true;
+    }
+    return true;
+}
+#endif
+
+static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph,
+        const bool cuda_graph_update_required, const void * graph_key, const ggml_cuda_lane_plan * lane_plan) {
     bool graph_evaluated_or_captured = false;
     const bool abort_checks = ggml_cuda_graph_wants_abort_checks(cuda_ctx, cgraph, use_cuda_graph);   // SHURA (VRAMLOGIC3)
     int n_abort_marks = 0;
@@ -5888,7 +6041,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
     ggml_cuda_stream_context & stream_ctx = cuda_ctx->stream_context();
     bool                         is_concurrent_event_active = false;
-    ggml_cuda_concurrent_event * concurrent_event           = nullptr;
+    const ggml_cuda_concurrent_event * concurrent_event     = nullptr;
     bool                         should_launch_concurrent_events = false;
 
 #ifdef USE_CUDA_GRAPH
@@ -5896,25 +6049,41 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
     const int         chunk_size = ggml_cuda_graph_chunk_size();
     int               chunk_end  = chunk_size;
     size_t            n_chunks   = 0;
+    const bool        log_lanes  = lane_plan && ggml_cuda_graph_debug_enabled();
+#else
+    const bool        log_lanes  = false;
 #endif // USE_CUDA_GRAPH
 
-    const auto try_launch_concurrent_event = [&](const ggml_tensor * node) {
-        if (stream_ctx.concurrent_events.find(node) != stream_ctx.concurrent_events.end()) {
-            concurrent_event = &stream_ctx.concurrent_events[node];
+    const auto launch_concurrent_event = [&](const ggml_cuda_concurrent_event & event) {
+        concurrent_event = &event;
+        is_concurrent_event_active = true;
 
-            is_concurrent_event_active = true;
+        GGML_ASSERT(cuda_ctx->curr_stream_no == 0);
+        CUDA_CHECK(cudaEventRecord(event.fork_event, cuda_ctx->stream()));
 
-            GGML_LOG_DEBUG("Launching %d streams at %s\n", concurrent_event->n_streams, node->name);
-
-            cudaStream_t main_stream = cuda_ctx->stream();  // this should be stream 0
-            GGML_ASSERT(cuda_ctx->curr_stream_no == 0);
-            CUDA_CHECK(cudaEventRecord(concurrent_event->fork_event, main_stream));
-
-            for (int i = 1; i <= concurrent_event->n_streams; ++i) {
-                cudaStream_t stream = cuda_ctx->stream(cuda_ctx->device, i);
-                CUDA_CHECK(cudaStreamWaitEvent(stream, concurrent_event->fork_event));
-            }
+        for (int i = 1; i <= event.n_streams; ++i) {
+            cudaStream_t stream = cuda_ctx->stream(cuda_ctx->device, i);
+            CUDA_CHECK(cudaStreamWaitEvent(stream, event.fork_event));
         }
+    };
+
+    const auto try_launch_concurrent_event = [&](const ggml_tensor * node) {
+        auto it = stream_ctx.concurrent_events.find(node);
+        if (it != stream_ctx.concurrent_events.end()) {
+            GGML_LOG_DEBUG("Launching %d streams at %s\n", it->second.n_streams, node->name);
+            launch_concurrent_event(it->second);
+        }
+    };
+
+    const auto join_concurrent_event = [&] {
+        cuda_ctx->curr_stream_no = 0;
+        for (int i = 1; i <= concurrent_event->n_streams; ++i) {
+            const cudaEvent_t event = concurrent_event->join_events[i - 1];
+            CUDA_CHECK(cudaEventRecord(event, cuda_ctx->stream(cuda_ctx->device, i)));
+            CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), event));
+        }
+        is_concurrent_event_active = false;
+        concurrent_event = nullptr;
     };
 
     while (!graph_evaluated_or_captured) {
@@ -5923,7 +6092,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         if (!use_cuda_graph || cuda_graph_update_required) {
             [[maybe_unused]] int prev_i = 0;
 
-            if (stream_ctx.concurrent_events.size() > 0) {
+            if (!lane_plan && !stream_ctx.concurrent_events.empty()) {
                 should_launch_concurrent_events = true;
                 for (const auto & [tensor, event] : stream_ctx.concurrent_events) {
                     should_launch_concurrent_events = should_launch_concurrent_events && event.is_valid();
@@ -5981,7 +6150,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                         cgraph->nodes[start_pos + i] = const_cast<ggml_tensor *>(event.original_order[i]);
                     }
                 }
-            } else {
+            } else if (!lane_plan) {
                 stream_ctx.concurrent_events.clear();
             }
 
@@ -5989,9 +6158,19 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             static const bool reuse = []() { const char * e = getenv("SHURA_INK_Q8_REUSE"); return !(e && e[0] == '0'); }();
             ggml_cuda_src1_cache & src1_cache = cuda_ctx->src1_cache;
             src1_cache.release();
+            size_t lane_region = 0;
+            ggml_cgraph fusion_graph = *cgraph;
+            fusion_graph.n_nodes = 0;
 
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
+                if (lane_plan && is_concurrent_event_active && i == lane_plan->regions[lane_region].join) {
+                    join_concurrent_event();
+                    if (log_lanes) {
+                        GGML_LOG_DEBUG("Inkling lane 0: join at %s (%s)\n", node->name, ggml_op_name(node->op));
+                    }
+                    ++lane_region;
+                }
                 if (abort_checks && !is_concurrent_event_active && ++cuda_ctx->abort_node_acc >= ggml_cuda_abort_check_nodes()) {
                     // SHURA (VRAMLOGIC3): see ggml_cuda_abort_check_nodes; the count runs across splits (a cached-expert graph has
                     // short splits per layer)
@@ -6026,23 +6205,37 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     chunk_end = i + chunk_size;
                 }
 #endif // USE_CUDA_GRAPH
-                if (is_concurrent_event_active) {
+                if (lane_plan) {
+                    const auto * region = lane_region < lane_plan->regions.size() ? &lane_plan->regions[lane_region] : nullptr;
+                    if (region && region->first == i) {
+                        src1_cache.release();
+                        launch_concurrent_event(region->event);
+                    }
+                    if (is_concurrent_event_active) {
+                        cuda_ctx->curr_stream_no = lane_plan->layout[i];
+                        if (log_lanes && !ggml_cuda_is_view_or_noop(node)) {
+                            GGML_LOG_DEBUG("Inkling lane %d: %s (%s, %s)\n", cuda_ctx->curr_stream_no, node->name,
+                                    ggml_op_name(node->op), node->src[0] ? node->src[0]->name : "");
+                        }
+                    }
+                    if (i >= fusion_graph.n_nodes) {
+                        int end = region ? region->first : cgraph->n_nodes;
+                        if (is_concurrent_event_active) {
+                            end = i + 1;
+                            while (end < region->join && lane_plan->layout[end] == lane_plan->layout[i]) {
+                                ++end;
+                            }
+                        }
+                        // Keep the full use counts, but never fuse across a lane or event boundary.
+                        fusion_graph.n_nodes = end;
+                    }
+                } else if (is_concurrent_event_active) {
                     GGML_ASSERT(concurrent_event);
 
                     if (node == concurrent_event->join_node) {
-                        cuda_ctx->curr_stream_no = 0;
-                        for (int i = 1; i <= concurrent_event->n_streams; ++i) {
-                            // Wait on join events of forked streams in the main stream
-                            CUDA_CHECK(cudaEventRecord(concurrent_event->join_events[i - 1],
-                                                       cuda_ctx->stream(cuda_ctx->device, i)));
-                            CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), concurrent_event->join_events[i - 1]));
-                        }
-
-                        is_concurrent_event_active = false;
-                        concurrent_event           = nullptr;
+                        join_concurrent_event();
                     } else {
-                        GGML_ASSERT (concurrent_event->stream_mapping.find(node) != concurrent_event->stream_mapping.end());
-                        cuda_ctx->curr_stream_no = concurrent_event->stream_mapping[node];
+                        cuda_ctx->curr_stream_no = concurrent_event->stream_mapping.at(node);
                         GGML_LOG_DEBUG("Setting stream no to %d for node %s\n", cuda_ctx->curr_stream_no, node->name);
                     }
                 } else if (i - prev_i > 1) {
@@ -6051,7 +6244,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     try_launch_concurrent_event(prev_node);
 
                     if (is_concurrent_event_active) {
-                        cuda_ctx->curr_stream_no = concurrent_event->stream_mapping[node];
+                        cuda_ctx->curr_stream_no = concurrent_event->stream_mapping.at(node);
                         GGML_LOG_DEBUG("Setting stream no to %d for node %s\n", cuda_ctx->curr_stream_no, node->name);
                     }
                 }
@@ -6070,7 +6263,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     src1_cache.release();
                 }
                 src1_cache.enabled = reuse && !is_concurrent_event_active && (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID);
-                int nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                const bool allow_serial_fusions = lane_plan ? !is_concurrent_event_active : stream_ctx.concurrent_events.empty();
+                int nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, lane_plan ? &fusion_graph : cgraph, i, allow_serial_fusions);
                 src1_cache.enabled = false;
                 for (int k = i; k <= i + nodes_to_skip && src1_cache.src1; ++k) {
                     if (!ggml_cuda_is_view_or_noop(cgraph->nodes[k])) {
@@ -6114,7 +6308,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
                 GGML_ASSERT(ok);
 
-                if (!is_concurrent_event_active) {
+                if (!lane_plan && !is_concurrent_event_active) {
                     try_launch_concurrent_event(node);
                }
             }
@@ -6178,6 +6372,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;
     const void * graph_key = nullptr;
+    std::shared_ptr<ggml_cuda_lane_plan> lane_plan;
 
 #ifdef USE_CUDA_GRAPH
     graph_key = ggml_cuda_graph_get_key(cgraph);
@@ -6186,11 +6381,25 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
     if (graph->is_enabled()) {
+#if defined(GGML_USE_HIP)
+        // Keep the old events alive until their executable has been discarded.
+        [[maybe_unused]] const auto previous_lane_plan = graph->lane_plan;
+        const bool layout_changed = ggml_cuda_prepare_lane_plan(cuda_ctx, cgraph, graph);
+        lane_plan = graph->lane_plan;
+        if (layout_changed) {
+            for (cudaGraphExec_t instance : graph->instances) {
+                CUDA_CHECK(cudaGraphExecDestroy(instance));
+            }
+            graph->instances.clear();
+        }
+#else
+        const bool layout_changed = false;
+#endif
         // graph->uid is set only for a compatible graph (see ggml_cuda_graph_update_required), so a reused graph needs no new check
-        const bool graph_reused     = cgraph->uid != 0 && cgraph->uid == graph->uid;
+        const bool graph_reused     = cgraph->uid != 0 && cgraph->uid == graph->uid && !layout_changed;
         const bool graph_compatible = graph_reused || ggml_cuda_graph_check_compability(cgraph);
         if (graph_compatible) {
-            const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
+            const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph) || layout_changed;
 
             if (!graph->warmup_complete) {
                 // Warmup: need at least 2 calls with no property change on the 2nd call
@@ -6231,7 +6440,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     }
 
     cuda_ctx->aborted = false;
-    ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
+    ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key, lane_plan.get());
 
     return cuda_ctx->aborted ? GGML_STATUS_ABORTED : GGML_STATUS_SUCCESS;
 }
@@ -6447,6 +6656,23 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         const char * env     = getenv("GGML_CUDA_GRAPH_OPT");
         return env != nullptr && atoi(env) == 1;
     }();
+
+#if defined(GGML_USE_HIP) && defined(USE_CUDA_GRAPH)
+    const bool has_lane_markers = std::any_of(cgraph->nodes, cgraph->nodes + cgraph->n_nodes,
+            [](const ggml_tensor * node) { return node->graph_lane != 0; });
+    if (has_lane_markers) {
+        if (enable_graph_optimization) {
+            cuda_ctx->stream_context().reset();
+        }
+        if (use_cuda_graph) {
+            ggml_cuda_for_each_lane_region(cgraph, [&](int first, int join, int) {
+                add_alloc_deps(first, join);
+                cgraph->has_graph_lanes = true;
+            });
+        }
+        return;
+    }
+#endif
 
     if (!enable_graph_optimization) {
         return;

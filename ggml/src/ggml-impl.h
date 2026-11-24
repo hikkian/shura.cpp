@@ -390,6 +390,7 @@ struct ggml_cgraph {
     // an optional identifier that can be utilized to recognize same graphs if two non-zero values match
     // a value of 0 means it is not set and should be ignored
     uint64_t uid;
+    bool has_graph_lanes; // the backend reserved lifetimes for this split's lanes
 };
 
 // returns a slice of cgraph with nodes [i0, i1)

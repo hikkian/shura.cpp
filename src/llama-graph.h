@@ -1578,7 +1578,8 @@ struct llm_graph_context {
             ggml_tensor * sinks, // [n_head_q]
                   float   kq_scale,
                     int   il,
-            ggml_tensor * query_rows = nullptr) const;
+            ggml_tensor * query_rows = nullptr,
+                    int   graph_lanes = 0) const;
 
     // kq_b is added to the KQ mask, after the KQ scale
     ggml_tensor * build_attn(
