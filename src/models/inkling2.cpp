@@ -548,10 +548,15 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     // attention inputs: SWA layers mix one, full-attention layers one each for Q, K and V
     ggml_tensor * inputs[3] = {cur, cur, cur};
     if (layer.attn_res_query) {
+        static const bool mix_slice = []() { const char * e = getenv("SHURA_INK_MIX_SLICE"); return !(e && e[0] == '0'); }();
         ggml_tensor * mixed = mix(blocks, cur, layer.attn_res_query);
         for (int j = 0; j < 3; ++j) {
-            inputs[j] = dedupe && is_swa && j > 0 ? inputs[0] :
-                ggml_cont(ctx0, ggml_view_2d(ctx0, mixed, n_embd, n_tokens, mixed->nb[2], (is_swa ? 0 : j)*mixed->nb[1]));
+            if (dedupe && is_swa && j > 0) {
+                inputs[j] = inputs[0];
+            } else {
+                ggml_tensor * view = ggml_view_2d(ctx0, mixed, n_embd, n_tokens, mixed->nb[2], (is_swa ? 0 : j)*mixed->nb[1]);
+                inputs[j] = mix_slice && ggml_is_contiguous(view) ? view : ggml_cont(ctx0, view);
+            }
         }
     }
 
