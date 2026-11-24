@@ -735,7 +735,10 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
                 for (int j = first; j < i; ++j) {
                     auto * node = ggml_graph_node(gf, j);
                     // A cache cast, if present, must follow its SET_ROWS on the same stream.
-                    node->graph_lane = lanes == 1 ? 1 : (node == flash->src[1] ? 2 : (node == flash->src[2] ? 3 : 1));
+                    // keep the lanes build_attn_rel gave to K/V preparation and the cache writes; mark only the rest
+                    if (node->graph_lane == 0) {
+                        node->graph_lane = lanes == 1 ? 1 : (node == flash->src[1] ? 2 : (node == flash->src[2] ? 3 : 1));
+                    }
                 }
                 flash->graph_lane = GGML_GRAPH_LANE_JOIN;
             }
