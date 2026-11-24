@@ -9933,7 +9933,7 @@ struct test_flash_attn_ext_peaky : public test_flash_attn_ext {
 
 // SHURA (INK5) GGML_OP_FLASH_ATTN_EXT with the relative bias (ggml_flash_attn_ext_rel) in the shapes of Inkling 2 Mini: head 128, 24 query heads on 8 K/V heads, extent 1024.
 // score = scale*q.k + mask + table[row(t, j), h, t], row = distance pos_q - pos_k, or `extent` for a distance outside [0, extent) and for an empty cell (pos_k < 0).
-// The graph has two outputs stacked along dim 3: [0] the rel op, [1] the plain ggml_flash_attn_ext with a dense mask [n_kv, n_batch, n_head] = mask + table[rp[j, t], h, t], built in the graph
+// With the dense check enabled, the graph stacks two outputs along dim 3: [0] the rel op, [1] the plain ggml_flash_attn_ext with a dense mask [n_kv, n_batch, n_head] = mask + table[rp[j, t], h, t], built in the graph
 // from the same table and the row indices `rp` (computed by initialize_tensors from pos_k/pos_q with the formula above). So the CPU backend is not trusted as the reference of the rel
 // kernel: err() compares the backend against the CPU (both halves) AND the two halves of the backend's own output with each other (rel against the dense-mask variant on the same backend).
 // The table holds multiples of 1/32, so it is exact in f16 and the dense mask loses nothing. The cells of the batch are written last in the cache; the last cells may be empty.
@@ -9944,8 +9944,14 @@ struct test_flash_attn_ext_rel : public test_case {
     const ggml_type type_KV;
     const bool shuffled; // cells in a shuffled order of positions (with gaps in the positions) instead of consecutive ones
     const bool dense;    // INK5d: false = only the rel op (the dense-mask half needs [kv, nb, n_head] f16 + f32 tables: GiBs at a long cache), for perf
+    const int64_t window;
 
-    std::string vars() override { return dense ? VARS_TO_STR4(kv, nb, type_KV, shuffled) : VARS_TO_STR5(kv, nb, type_KV, shuffled, dense); }
+    std::string vars() override {
+        if (window) {
+            return VARS_TO_STR4(kv, nb, type_KV, window);
+        }
+        return dense ? VARS_TO_STR4(kv, nb, type_KV, shuffled) : VARS_TO_STR5(kv, nb, type_KV, shuffled, dense);
+    }
 
     double max_nmse_err() override {
         const char * e = getenv("REL_NMSE");  // set REL_NMSE=1e-12 to print every case's error
@@ -9957,13 +9963,26 @@ struct test_flash_attn_ext_rel : public test_case {
         return 2 * N_Q_HEADS * nb * 2 * HS * kv;
     }
 
-    bool run_whole_graph() override { return true; }   // only `out` is compared: err() needs the stacked output
+    bool run_whole_graph() override { return true; }   // compare only the final output
 
-    test_flash_attn_ext_rel(int64_t kv, int64_t nb, ggml_type type_KV, bool shuffled, bool dense = true) : kv(kv), nb(nb), type_KV(type_KV), shuffled(shuffled), dense(dense) {}
+    test_flash_attn_ext_rel(int64_t kv, int64_t nb, ggml_type type_KV, bool shuffled, bool dense = true, int64_t window = 0)
+        : kv(kv), nb(nb), type_KV(type_KV), shuffled(shuffled), dense(dense), window(window) {}
 
     // positions: pos_k[kv], pos_q[nb]
     void positions(std::vector<int32_t> & pk, std::vector<int32_t> & pq) const {
         pk.assign(kv, -1); pq.assign(nb, 0);
+        if (window) {
+            // The newest positions wrap across the end of the cache. Leave holes within the window.
+            for (int64_t j = 32; j < kv; ++j) {
+                if (j % 256 < 192) {
+                    pk[j] = 5000 + (j + kv - 560) % kv;
+                }
+            }
+            for (int64_t i = 0; i < nb; ++i) {
+                pq[i] = 5000 + kv - nb + i;
+            }
+            return;
+        }
         const int64_t n_empty = (kv - nb >= 16) ? 8 : 0;
         const int64_t n_past  = kv - nb - n_empty;
         uint64_t rs = 0x9E3779B97F4A7C15ull + kv * 31 + nb;
@@ -9983,7 +10002,10 @@ struct test_flash_attn_ext_rel : public test_case {
         ggml_tensor * pk = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kv, 1); ggml_set_name(pk, "pk");
         ggml_tensor * pq = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, nb, 1); ggml_set_name(pq, "pq");
         ggml_tensor * rp = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kv, nb); ggml_set_name(rp, "rp");
-        ggml_tensor * s  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, N_Q_HEADS); ggml_set_name(s, "s");
+        ggml_tensor * s  = window ? nullptr : ggml_new_tensor_1d(ctx, GGML_TYPE_F32, N_Q_HEADS);
+        if (s) {
+            ggml_set_name(s, "s");
+        }
         const float scale = 1.0f/sqrtf((float) HS);
 
         ggml_tensor * out_rel = ggml_flash_attn_ext_rel(ctx, q, k, v, m, t, pk, pq, scale, 0.0f, 0.0f);
@@ -10024,7 +10046,13 @@ struct test_flash_attn_ext_rel : public test_case {
                 ggml_backend_tensor_set(t, pq.data(), 0, pq.size()*sizeof(int32_t));
             } else if (strcmp(t->name, "m") == 0) {
                 std::vector<ggml_fp16_t> d((size_t) kv*nb);
-                for (int64_t i = 0; i < nb; ++i) for (int64_t j = 0; j < kv; ++j) d[i*kv + j] = ggml_fp32_to_fp16((pk[j] < 0 || pk[j] > pq[i]) ? -INFINITY : 0.0f);
+                for (int64_t i = 0; i < nb; ++i) {
+                    for (int64_t j = 0; j < kv; ++j) {
+                        const int32_t dist = pq[i] - pk[j];
+                        const bool visible = pk[j] >= 0 && dist >= 0 && (!window || dist < window);
+                        d[i*kv + j] = ggml_fp32_to_fp16(visible ? 0.0f : -INFINITY);
+                    }
+                }
                 ggml_backend_tensor_set(t, d.data(), 0, d.size()*sizeof(ggml_fp16_t));
             } else if (strcmp(t->name, "rp") == 0) {
                 std::vector<int32_t> d((size_t) kv*nb);
@@ -10040,6 +10068,9 @@ struct test_flash_attn_ext_rel : public test_case {
     }
 
     double err(const float * a, const float * b, size_t n) override {
+        if (!dense) {
+            return nmse(a, b, n);
+        }
         const size_t h = n/2;
         return std::max(nmse(a, b, n), nmse(a, a + h, h));   // the backend against the CPU (both halves), and its rel half against its own dense-mask half
     }
@@ -14391,6 +14422,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_flash_attn_ext_rel(256, 64, GGML_TYPE_F16, false));
     test_cases.emplace_back(new test_flash_attn_ext_rel(1280, 65, GGML_TYPE_F16, true));
+    test_cases.emplace_back(new test_flash_attn_ext_rel(3075, 65, GGML_TYPE_F16, false, false, 1024));
+    test_cases.emplace_back(new test_flash_attn_ext_rel(3076, 65, GGML_TYPE_Q8_0, false, false, 1024));
     // MTP verify batch and a larger batch with a grouped f16 copy of the quantized cache.
     for (ggml_type tkv : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q5_0, GGML_TYPE_Q4_0}) {
         test_cases.emplace_back(new test_flash_attn_ext_rel(1280, 3, tkv, true));

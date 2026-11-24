@@ -56,6 +56,7 @@ struct ink_params {
     const int32_t * pos_k;
     const int32_t * pos_q;
     const int * kv_max;
+    const uint8_t * visibility;
     float * out;
     size_t mask_stride;
     int n_q, n_kv, n_head, extent;
@@ -160,6 +161,8 @@ static __global__ void flash_attn_ink(const ink_params p) {
     const int q = query_tile*queries_per_block + (wave / gqa)*wmma_dim + lc;
     const bool valid_q = q < p.n_q;
     const int kv_end = p.kv_max[query_tile];
+    const uint8_t * visibility = p.visibility ?
+        p.visibility + size_t(query_tile)*((p.n_kv - 1) / FATTN_KQ_STRIDE + 1) : nullptr;
     const char * k = p.k.data + size_t(hkv)*p.k.head_stride;
     const char * v = p.v.data + size_t(hkv)*p.v.head_stride;
     const float * qr = valid_q ? reinterpret_cast<const float *>(p.q.data + size_t(q)*p.q.row_stride + size_t(head)*p.q.head_stride) : nullptr;
@@ -189,6 +192,10 @@ static __global__ void flash_attn_ink(const ink_params p) {
 
     constexpr int kv_load_threads = tile_k * (head_dim/quant_size);
     for (int key0 = 0; key0 < kv_end; key0 += tile_k) {
+        const int bit = key0 % FATTN_KQ_STRIDE / tile_k;
+        if (visibility && !(visibility[key0 / FATTN_KQ_STRIDE] & (1u << bit))) {
+            continue;
+        }
         __syncthreads();
         // Separate waves load K and V.
         for (int i = tid; i < 2*kv_load_threads; i += threads) {
@@ -360,9 +367,15 @@ void ggml_cuda_flash_attn_ext_ink(ggml_backend_cuda_context & ctx, ggml_tensor *
     const ggml_tensor * mask = dst->src[3];
     const ggml_tensor * sinks = dst->src[4];
 
+    static const bool skip = []() { const char * e = getenv("SHURA_INK_FA_SKIP"); return !(e && e[0] == '0'); }();
     const int ntiles_q = (q->ne[1] + queries_per_block - 1) / queries_per_block;
     const cudaStream_t stream = ctx.stream();
     ggml_cuda_pool_alloc<int> kv_max(ctx.pool(), ntiles_q);
+    ggml_cuda_pool_alloc<uint8_t> visibility(ctx.pool());
+    if (skip) {
+        const size_t nbytes = (k->ne[1] - 1) / FATTN_KQ_STRIDE + 1;
+        visibility.alloc(size_t(ntiles_q)*nbytes);
+    }
 
     ink_params p = {};
     p.q = { (const char *) q->data, q->nb[1], q->nb[2] };
@@ -374,6 +387,7 @@ void ggml_cuda_flash_attn_ext_ink(ggml_backend_cuda_context & ctx, ggml_tensor *
     p.pos_k = (const int32_t *) dst->src[7]->data;
     p.pos_q = (const int32_t *) dst->src[8]->data;
     p.kv_max = kv_max.ptr;
+    p.visibility = visibility.ptr;
     p.out = (float *) dst->data;
     p.mask_stride = mask->nb[1] / sizeof(half);
     p.n_q = q->ne[1];
@@ -383,8 +397,13 @@ void ggml_cuda_flash_attn_ext_ink(ggml_backend_cuda_context & ctx, ggml_tensor *
     memcpy(&p.scale, dst->op_params, sizeof(float));
 
     const ggml_cuda_kernel_launch_params mask_lp(dim3(ntiles_q), dim3(FATTN_KQ_STRIDE/2), 0, stream);
-    ggml_cuda_kernel_launch(flash_attn_mask_to_KV_max<queries_per_block, true>, mask_lp,
-        p.mask, kv_max.ptr, p.n_kv, p.n_q, int64_t(p.mask_stride), int64_t(0));
+    if (skip) {
+        ggml_cuda_kernel_launch(flash_attn_mask_to_KV_max<queries_per_block, true, tile_k>, mask_lp,
+            p.mask, kv_max.ptr, p.n_kv, p.n_q, int64_t(p.mask_stride), int64_t(0), visibility.ptr);
+    } else {
+        ggml_cuda_kernel_launch(flash_attn_mask_to_KV_max<queries_per_block, true>, mask_lp,
+            p.mask, kv_max.ptr, p.n_kv, p.n_q, int64_t(p.mask_stride), int64_t(0), nullptr);
+    }
 
     const ggml_cuda_kernel_launch_params lp(dim3(ntiles_q, k->ne[2]), dim3(threads), 0, stream);
     switch (k->type) {

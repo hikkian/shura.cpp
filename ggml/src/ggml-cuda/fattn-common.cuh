@@ -769,10 +769,11 @@ constexpr __device__ dequantize_V_t get_dequantize_V() {
     }
 }
 
-template <int ncols1, bool check_bounds = false>
+template <int ncols1, bool check_bounds = false, int visibility_tile_k = 0>
 __launch_bounds__(FATTN_KQ_STRIDE/2, 1)
 static __global__ void flash_attn_mask_to_KV_max(
-        const half * mask_ptr, int * KV_max_ptr, const int n_kv, const int n_queries, const int64_t s31, const int64_t s33) {
+        const half * mask_ptr, int * KV_max_ptr, const int n_kv, const int n_queries, const int64_t s31, const int64_t s33,
+        uint8_t * visibility) {
     const half  * GGML_CUDA_RESTRICT mask   = mask_ptr;
     int         * GGML_CUDA_RESTRICT KV_max = KV_max_ptr;
 
@@ -787,20 +788,27 @@ static __global__ void flash_attn_mask_to_KV_max(
     const bool aligned_rows = (s31 & 1) == 0 && reinterpret_cast<uintptr_t>(mask) % alignof(half2) == 0;
 
     __shared__ int buf_iw[WARP_SIZE];
-    if (tid < WARP_SIZE) {
+    if (visibility_tile_k == 0 && tid < WARP_SIZE) {
         buf_iw[tid] = 1;
     }
     ggml_cuda_pdl_sync();
-    __syncthreads();
+    if constexpr (visibility_tile_k == 0) {
+        __syncthreads();
+    }
 
     int KV_max_sj = n_kv > 0 ? ((n_kv - 1) / FATTN_KQ_STRIDE) * FATTN_KQ_STRIDE : -FATTN_KQ_STRIDE;
+    int kv_end = 0;
+    if constexpr (visibility_tile_k > 0) {
+        const int nbytes = (n_kv - 1) / FATTN_KQ_STRIDE + 1;
+        visibility += (size_t(sequence)*ne31 + jt)*nbytes;
+    }
     for (; KV_max_sj >= 0; KV_max_sj -= FATTN_KQ_STRIDE) {
         int all_inf = 1;
         const int k = KV_max_sj + 2*tid;
 
 #pragma unroll
         for (int j = 0; j < ncols1; ++j) {
-            if (check_bounds && j >= n_q) {
+            if ((check_bounds && j >= n_q) || (visibility_tile_k > 0 && !all_inf)) {
                 break;
             }
             const half * row = mask + j*s31;
@@ -813,29 +821,54 @@ static __global__ void flash_attn_mask_to_KV_max(
             }
         }
 
-        all_inf = warp_reduce_all(all_inf);
-        if (tid % WARP_SIZE == 0) {
-            buf_iw[tid / WARP_SIZE] = all_inf;
-        }
-        __syncthreads();
-        all_inf = buf_iw[tid % WARP_SIZE];
-        __syncthreads();
-        all_inf = warp_reduce_all(all_inf);
+        if constexpr (visibility_tile_k > 0) {
+            constexpr int lanes_per_tile = visibility_tile_k / 2;
+            constexpr int tiles_per_byte = FATTN_KQ_STRIDE / visibility_tile_k;
+            static_assert(check_bounds && FATTN_KQ_STRIDE == 8*visibility_tile_k);
+            const int visible = warp_reduce_any<lanes_per_tile>(!all_inf);
+            if (tid % lanes_per_tile == 0) {
+                buf_iw[tid / lanes_per_tile] = visible;
+            }
+            __syncthreads();
+            if (tid == 0) {
+                uint8_t bits = 0;
+#pragma unroll
+                for (int i = 0; i < tiles_per_byte; ++i) {
+                    bits |= buf_iw[i] << i;
+                }
+                visibility[KV_max_sj / FATTN_KQ_STRIDE] = bits;
+                if (bits && kv_end == 0) {
+                    kv_end = KV_max_sj + min(FATTN_KQ_STRIDE, n_kv - KV_max_sj);
+                }
+            }
+            __syncthreads();
+        } else {
+            all_inf = warp_reduce_all(all_inf);
+            if (tid % WARP_SIZE == 0) {
+                buf_iw[tid / WARP_SIZE] = all_inf;
+            }
+            __syncthreads();
+            all_inf = buf_iw[tid % WARP_SIZE];
+            __syncthreads();
+            all_inf = warp_reduce_all(all_inf);
 
-        if (!all_inf) {
-            break;
+            if (!all_inf) {
+                break;
+            }
         }
     }
 
-    // If the break in the loop was not triggered, KV_max_sj is now -FATTN_KQ_STRIDE.
-    // If the break was triggered it's the lower edge of the tile with the first non-masked values.
-    // In either case, walk back the decrementation by FATTN_KQ_STRIDE.
     if (threadIdx.x != 0) {
         return;
     }
 
-    KV_max[sequence*ne31 + jt] = check_bounds && KV_max_sj >= 0 ?
-        KV_max_sj + min(FATTN_KQ_STRIDE, n_kv - KV_max_sj) : KV_max_sj + FATTN_KQ_STRIDE;
+    if constexpr (visibility_tile_k > 0) {
+        KV_max[size_t(sequence)*ne31 + jt] = kv_end;
+    } else {
+        // The scan stops at the last visible chunk or one chunk before the start.
+        KV_max[sequence*ne31 + jt] = check_bounds && KV_max_sj >= 0 ?
+            KV_max_sj + min(FATTN_KQ_STRIDE, n_kv - KV_max_sj) : KV_max_sj + FATTN_KQ_STRIDE;
+    }
 }
 
 void ggml_cuda_flash_attn_ext_compact_mask(
@@ -1249,7 +1282,7 @@ void launch_fattn(
         KV_max.alloc(ne_KV_max);
         ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_KV_max, block_dim_KV_max, 0, main_stream);
         ggml_cuda_kernel_launch(flash_attn_mask_to_KV_max<ncols1>, launch_params,
-            (const half *) mask->data, KV_max.ptr, int(n_kv_cols), 0, s31, s33);
+            (const half *) mask->data, KV_max.ptr, int(n_kv_cols), 0, s31, s33, nullptr);
         CUDA_CHECK(cudaGetLastError());
     }
 
