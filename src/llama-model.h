@@ -1149,7 +1149,9 @@ struct llama_model_base : public llama_model {
         int64_t         n_out;
         ggml_tensor  ** out;
     };
-    void create_tensors_stacked(int bid, int64_t n_in, const std::vector<stack_part> & parts, const char * tag, bool stack);
+    // float_ok (INK6b C2): F32 parts are stacked too, with any number of rows (for a batched mul_mat over the stack as [n_in, n_out, parts],
+    // the parts then have the same shape); the quantized ones only if it is false
+    void create_tensors_stacked(int bid, int64_t n_in, const std::vector<stack_part> & parts, const char * tag, bool stack, bool float_ok = false);
 
     // helper: tensor flags for a file that holds the trunk, the NextN layers, or both
     struct nextn_flags_t {

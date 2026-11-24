@@ -4135,19 +4135,54 @@ static ggml_tensor * test_f32_padded_rows(ggml_context * ctx, std::array<int64_t
                         (row_width - ne[0])*sizeof(float));
 }
 
+// An operand [w, n, 3] of a batch of three controllers (INK6b C2), a view of a smaller tensor: batch 1 takes its three slices from a
+// [w, 3, n] tensor (the depth mix output), batch 2 repeats one [w, n] tensor three times with stride 0.
+static ggml_tensor * test_f32_batch3(ggml_context * ctx, int64_t w, int64_t n, int batch) {
+    if (batch == 1) {
+        ggml_tensor * base = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, w, 3, n);
+        return ggml_view_3d(ctx, base, w, n, 3, base->nb[2], base->nb[1], 0);
+    }
+    ggml_tensor * base = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, w, n);
+    return ggml_view_3d(ctx, base, w, n, 3, base->nb[1], 0, 0);
+}
+
+// only the tensors that own their data hold random values, the views read them
+static void test_init_owners(ggml_context * ctx) {
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+        if (!t->view_src) {
+            init_tensor_uniform(t);
+        }
+    }
+}
+
 // GGML_OP_RMS_NORM_CONCAT
 struct test_rms_norm_concat : public test_case {
     const std::array<int64_t, 4> ne;
     const int64_t b_width;
+    const int batch; // 0: plain, 1, 2: a batch of three, see test_f32_batch3
     static constexpr float eps = 1e-6f;
     ggml_tensor * inputs[2] = {};
 
-    test_rms_norm_concat(std::array<int64_t, 4> ne, int64_t b_width) : ne(ne), b_width(b_width) {}
+    test_rms_norm_concat(std::array<int64_t, 4> ne, int64_t b_width, int batch = 0) : ne(ne), b_width(b_width), batch(batch) {}
 
-    std::string vars() override { return VARS_TO_STR2(ne, b_width); }
+    std::string vars() override { return VARS_TO_STR3(ne, b_width, batch); }
     bool run_whole_graph() override { return true; }
 
+    void initialize_tensors(ggml_context * ctx) override {
+        if (batch) {
+            test_init_owners(ctx);
+        } else {
+            test_case::initialize_tensors(ctx);
+        }
+    }
+
     ggml_tensor * build_graph(ggml_context * ctx) override {
+        if (batch) {
+            // ne = { a width, tokens, 3, 1 }; b is a batch of slices, a is a batch of the kind given
+            inputs[0] = test_f32_batch3(ctx, ne[0], ne[1], batch);
+            inputs[1] = test_f32_batch3(ctx, b_width, ne[1], 1);
+            return ggml_rms_norm_concat(ctx, inputs[0], inputs[1], eps);
+        }
         inputs[0] = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
         auto b_shape = ne;
         b_shape[0] = b_width;
@@ -4186,15 +4221,29 @@ struct test_loop_gate : public test_case {
     ggml_tensor * msg = nullptr;
     ggml_tensor * gain = nullptr;
     ggml_tensor * forget = nullptr;
+    const int batch; // 0: plain, 1, 2: cur and the message are a batch of three, see test_f32_batch3 (ne = { width, tokens, 3, 1 })
 
-    explicit test_loop_gate(std::array<int64_t, 4> ne) : ne(ne) {}
+    explicit test_loop_gate(std::array<int64_t, 4> ne, int batch = 0) : ne(ne), batch(batch) {}
 
-    std::string vars() override { return VARS_TO_STR1(ne); }
+    std::string vars() override { return VARS_TO_STR2(ne, batch); }
     bool run_whole_graph() override { return true; }
 
+    void initialize_tensors(ggml_context * ctx) override {
+        if (batch) {
+            test_init_owners(ctx);
+        } else {
+            test_case::initialize_tensors(ctx);
+        }
+    }
+
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        cur = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
-        msg = test_f32_padded_rows(ctx, ne, 4*ne[0]);
+        if (batch) {
+            cur = test_f32_batch3(ctx, ne[0], ne[1], batch);
+            msg = test_f32_batch3(ctx, ne[0], ne[1], 1);
+        } else {
+            cur = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+            msg = test_f32_padded_rows(ctx, ne, 4*ne[0]);
+        }
         gain = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
         forget = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
         return ggml_loop_gate(ctx, cur, msg, gain, forget);
@@ -11779,6 +11828,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_rms_norm_concat({ 257, 5, 2, 3 }, 513));
     test_cases.emplace_back(new test_loop_gate({ 2304, 1, 1, 1 }));
     test_cases.emplace_back(new test_loop_gate({ 129, 5, 2, 3 }));
+    // a batch of the three controllers of a looped layer: three slots of the depth mix, or one input repeated (SWA layers)
+    for (int batch : { 1, 2 }) {
+        for (int64_t n_tokens : { 1, 3, 8 }) {
+            test_cases.emplace_back(new test_rms_norm_concat({ 2304, n_tokens, 3, 1 }, 2304, batch));
+            test_cases.emplace_back(new test_loop_gate({ 2304, n_tokens, 3, 1 }, batch));
+        }
+        test_cases.emplace_back(new test_rms_norm_concat({ 257, 5, 3, 1 }, 513, batch));
+        test_cases.emplace_back(new test_loop_gate({ 129, 5, 3, 1 }, batch));
+    }
     test_cases.emplace_back(new test_situ({ 1152, 8, 1, 1 }, 25.0f));
     test_cases.emplace_back(new test_situ({ 129, 5, 2, 3 }, 0.0f));
 

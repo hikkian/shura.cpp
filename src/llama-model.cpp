@@ -4247,7 +4247,7 @@ void llama_model_base::create_tensor_qkv(llama_layer & layer, int bid,
     }
 }
 
-void llama_model_base::create_tensors_stacked(int bid, int64_t n_in, const std::vector<stack_part> & parts, const char * tag, bool stack) {
+void llama_model_base::create_tensors_stacked(int bid, int64_t n_in, const std::vector<stack_part> & parts, const char * tag, bool stack, bool float_ok) {
     GGML_ASSERT(ml != nullptr);
 
     std::vector<bool> done(parts.size(), false);
@@ -4257,8 +4257,13 @@ void llama_model_base::create_tensors_stacked(int bid, int64_t n_in, const std::
     // the MMQ kernel then runs the same tile configuration for each part alone and for the stack (ggml_cuda_mmq_needs_fallback).
     const auto type_of = [&](const stack_part & p) -> ggml_type {
         const auto * w = ml->get_weight(tn(p.tensor, "weight", bid).str().c_str());
-        if (!stack || ml->files.empty() || !w || !w->tensor || w->tensor->type == GGML_TYPE_NVFP4 ||
-                !ggml_is_quantized(w->tensor->type) || p.n_out % 128 != 0 || w->tensor->ne[0] != n_in) {
+        if (!stack || ml->files.empty() || !w || !w->tensor || w->tensor->type == GGML_TYPE_NVFP4 || w->tensor->ne[0] != n_in) {
+            return GGML_TYPE_COUNT;
+        }
+        if (float_ok) {
+            return w->tensor->type == GGML_TYPE_F32 ? GGML_TYPE_F32 : GGML_TYPE_COUNT;
+        }
+        if (!ggml_is_quantized(w->tensor->type) || p.n_out % 128 != 0) {
             return GGML_TYPE_COUNT;
         }
         return w->tensor->type;

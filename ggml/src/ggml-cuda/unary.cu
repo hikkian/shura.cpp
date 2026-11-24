@@ -316,19 +316,38 @@ static f32_rows get_f32_rows(const ggml_tensor * src) {
     return { (const char *) src->data, src->nb[1] };
 }
 
-static __global__ void loop_gate_f32(f32_rows cur, f32_rows msg, f32_rows gain, f32_rows forget,
-                                     float * dst, int n, int ncols) {
+// an operand of loop_gate: rows by the strides of dims 1..3, indexed like the rows of dst
+struct loop_gate_src {
+    const char * data;
+    size_t nb1;
+    size_t nb2;
+    size_t nb3;
+
+    __device__ const float * row(int64_t i1, int64_t i2, int64_t i3) const {
+        return (const float *) (data + i1*nb1 + i2*nb2 + i3*nb3);
+    }
+};
+
+static loop_gate_src get_loop_gate_src(const ggml_tensor * src) {
+    return { (const char *) src->data, src->nb[1], src->nb[2], src->nb[3] };
+}
+
+static __global__ void loop_gate_f32(loop_gate_src cur, loop_gate_src msg, loop_gate_src gain, loop_gate_src forget,
+                                     float * dst, int n, int ncols, int64_t ne1, int64_t ne2) {
     ggml_cuda_pdl_lc();
     const int i = blockIdx.x*blockDim.x + threadIdx.x;
     if (i >= n) {
         return;
     }
-    const int row = i/ncols;
+    const int64_t row = i/ncols;
     const int col = i%ncols;
+    const int64_t i1 = row % ne1;
+    const int64_t i2 = (row / ne1) % ne2;
+    const int64_t i3 = row / (ne1*ne2);
     ggml_cuda_pdl_sync();
-    const float x = cur.get(row, col);
-    const float decay = __fmul_rn(tanhf(forget.get(row, col)), x);
-    const float update = __fmul_rn(tanhf(gain.get(row, col)), msg.get(row, col));
+    const float x = cur.row(i1, i2, i3)[col];
+    const float decay = __fmul_rn(tanhf(forget.row(i1, i2, i3)[col]), x);
+    const float update = __fmul_rn(tanhf(gain.row(i1, i2, i3)[col]), msg.row(i1, i2, i3)[col]);
     dst[i] = (x - decay) + update;
 }
 
@@ -338,8 +357,8 @@ void ggml_cuda_op_loop_gate(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     const dim3 blocks((unsigned) ((n + CUDA_GLU_BLOCK_SIZE - 1)/CUDA_GLU_BLOCK_SIZE));
     const ggml_cuda_kernel_launch_params launch_params(blocks, CUDA_GLU_BLOCK_SIZE, 0, ctx.stream());
     ggml_cuda_kernel_launch(loop_gate_f32, launch_params,
-        get_f32_rows(dst->src[0]), get_f32_rows(dst->src[1]), get_f32_rows(dst->src[2]), get_f32_rows(dst->src[3]),
-        (float *) dst->data, (int) n, (int) dst->ne[0]);
+        get_loop_gate_src(dst->src[0]), get_loop_gate_src(dst->src[1]), get_loop_gate_src(dst->src[2]), get_loop_gate_src(dst->src[3]),
+        (float *) dst->data, (int) n, (int) dst->ne[0], dst->ne[1], dst->ne[2]);
 }
 
 static __global__ void situ_f32(f32_rows gate, f32_rows up, float * dst, int n, int ncols,

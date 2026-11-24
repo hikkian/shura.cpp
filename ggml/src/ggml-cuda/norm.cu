@@ -4,14 +4,26 @@
 
 static constexpr int rms_norm_concat_block_size = 256;
 
+// an operand of the concatenation: rows by the strides of dims 1..3, indexed like the rows of dst
+struct rms_norm_concat_src {
+    const char * data;
+    size_t nb1;
+    size_t nb2;
+    size_t nb3;
+};
+
 static __global__ void rms_norm_concat_f32(
-        const char * a, const char * b, float * dst,
-        int64_t na, int64_t nb, size_t stride_a, size_t stride_b, float eps) {
+        rms_norm_concat_src a, rms_norm_concat_src b, float * dst,
+        int64_t na, int64_t nb, int64_t ne1, int64_t ne2, float eps) {
     ggml_cuda_pdl_lc();
     const int64_t row = blockIdx.x;
     const bool second = blockIdx.y == 1;
     const int64_t n = second ? nb : na;
-    const float * x = (const float *) (second ? b + row*stride_b : a + row*stride_a);
+    const rms_norm_concat_src src = second ? b : a;
+    const int64_t i1 = row % ne1;
+    const int64_t i2 = (row / ne1) % ne2;
+    const int64_t i3 = row / (ne1*ne2);
+    const float * x = (const float *) (src.data + i1*src.nb1 + i2*src.nb2 + i3*src.nb3);
     float * y = dst + row*(na + nb) + (second ? na : 0);
     __shared__ float partial[rms_norm_concat_block_size / WARP_SIZE];
 
@@ -34,8 +46,9 @@ void ggml_cuda_op_rms_norm_concat(ggml_backend_cuda_context & ctx, ggml_tensor *
     const dim3 blocks((unsigned) ggml_nrows(dst), 2);
     const ggml_cuda_kernel_launch_params launch_params(blocks, rms_norm_concat_block_size, 0, ctx.stream());
     ggml_cuda_kernel_launch(rms_norm_concat_f32, launch_params,
-        (const char *) a->data, (const char *) b->data, (float *) dst->data,
-        a->ne[0], b->ne[0], a->nb[1], b->nb[1], ggml_get_op_params_f32(dst, 0));
+        rms_norm_concat_src { (const char *) a->data, a->nb[1], a->nb[2], a->nb[3] },
+        rms_norm_concat_src { (const char *) b->data, b->nb[1], b->nb[2], b->nb[3] },
+        (float *) dst->data, a->ne[0], b->ne[0], dst->ne[1], dst->ne[2], ggml_get_op_params_f32(dst, 0));
 }
 
 template <int block_size, bool do_multiply = false, bool do_add = false>

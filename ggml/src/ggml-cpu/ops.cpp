@@ -4263,7 +4263,7 @@ void ggml_compute_forward_rms_norm_concat(const ggml_compute_params * params, gg
     for (int64_t row = params->ith; row < nrows; row += params->nth) {
         float * y = (float *) dst->data + row*dst->ne[0];
         for (int src = 0; src < 2; ++src) {
-            const float * x = ggml_f32_row(dst->src[src], row);
+            const float * x = ggml_f32_row_nd(dst->src[src], dst, row);
             const int64_t n = dst->src[src]->ne[0];
             ggml_float sum = 0.0;
             for (int64_t i = 0; i < n; ++i) {
@@ -4284,10 +4284,10 @@ void ggml_compute_forward_loop_gate(const ggml_compute_params * params, ggml_ten
     const int64_t nrows = ggml_nrows(dst);
     const int64_t ncols = dst->ne[0];
     for (int64_t row = params->ith; row < nrows; row += params->nth) {
-        const float * cur    = ggml_f32_row(dst->src[0], row);
-        const float * msg    = ggml_f32_row(dst->src[1], row);
-        const float * gain   = ggml_f32_row(dst->src[2], row);
-        const float * forget = ggml_f32_row(dst->src[3], row);
+        const float * cur    = ggml_f32_row_nd(dst->src[0], dst, row);
+        const float * msg    = ggml_f32_row_nd(dst->src[1], dst, row);
+        const float * gain   = ggml_f32_row_nd(dst->src[2], dst, row);
+        const float * forget = ggml_f32_row_nd(dst->src[3], dst, row);
         float * y = (float *) dst->data + row*ncols;
         for (int64_t i = 0; i < ncols; ++i) {
             y[i] = (cur[i] - tanhf(forget[i])*cur[i]) + tanhf(gain[i])*msg[i];

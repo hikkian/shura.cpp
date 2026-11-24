@@ -87,16 +87,27 @@ static bool ggml_are_same_layout(const struct ggml_tensor * a, const struct ggml
     return true;
 }
 
+// the rows of an F32 operand of a row-wise fused op, indexed like the rows of dst (dims 1..3 of dst, dim 1 fastest)
+static inline const float * ggml_f32_row_nd(const struct ggml_tensor * src, const struct ggml_tensor * dst, int64_t row) {
+    const int64_t i1 = row % dst->ne[1];
+    const int64_t i2 = (row / dst->ne[1]) % dst->ne[2];
+    const int64_t i3 = row / (dst->ne[1]*dst->ne[2]);
+    return (const float *) ((const char *) src->data + i1*src->nb[1] + i2*src->nb[2] + i3*src->nb[3]);
+}
+
 static inline bool ggml_f32_row_fusion_supported(const struct ggml_tensor * dst) {
     if (dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst)) {
         return false;
     }
 
     const bool concat = dst->op == GGML_OP_RMS_NORM_CONCAT;
+    // SHURA (INK6b C2): these two read their operands by the strides of every dimension (a batch of controllers can be
+    // a strided view of one tensor, or one operand repeated with stride 0), the others need rows contiguous in dims 2, 3
+    const bool nd = concat || dst->op == GGML_OP_LOOP_GATE;
     const int n_src = dst->op == GGML_OP_LOOP_GATE ? 4 : 2;
     for (int i = 0; i < n_src; ++i) {
         const struct ggml_tensor * src = dst->src[i];
-        if (!src || src->type != GGML_TYPE_F32 || !ggml_is_contiguous_1(src)) {
+        if (!src || src->type != GGML_TYPE_F32 || (nd ? src->nb[0] != sizeof(float) : !ggml_is_contiguous_1(src))) {
             return false;
         }
         for (int d = concat ? 1 : 0; d < GGML_MAX_DIMS; ++d) {

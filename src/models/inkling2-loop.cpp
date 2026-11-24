@@ -54,11 +54,28 @@ void llama_model_inkling2_loop::load_arch_tensors(llama_model_loader & ml) {
         auto & l = loop_layers[il - core_start];
         // the q, k, v and ffn message queries
         l.msg_query = create_tensor(tn(LLM_TENSOR_LOOP_MSG_QUERY, "weight", il), {n_embd, LOOP_CTRL_COUNT}, 0);
-        for (int c = 0; c < LOOP_CTRL_COUNT; ++c) {
-            l.ctrl_down[c]   = create_tensor(tn(down[c],   "weight", il), {2*n_embd, rank}, 0);
-            l.ctrl_gain[c]   = create_tensor(tn(gain[c],   "weight", il), {rank, n_embd}, 0);
-            l.ctrl_forget[c] = create_tensor(tn(forget[c], "weight", il), {rank, n_embd}, 0);
-        }
+        // SHURA (INK6b C2): the Q, K and V controllers of one kind (same F32 shape) are consecutive rows of one stacked weight, so that one
+        // batched mul_mat [n_in, n_out, 3] runs all three. The ffn controller stays apart, as before.
+        const bool group = ink_ctrl_group_enabled();
+        create_tensors_stacked(il, 2*n_embd, {
+            { down[LOOP_CTRL_Q], rank, &l.ctrl_down[LOOP_CTRL_Q] },
+            { down[LOOP_CTRL_K], rank, &l.ctrl_down[LOOP_CTRL_K] },
+            { down[LOOP_CTRL_V], rank, &l.ctrl_down[LOOP_CTRL_V] },
+        }, "ctrl_down", group, true);
+        create_tensors_stacked(il, rank, {
+            { gain[LOOP_CTRL_Q], n_embd, &l.ctrl_gain[LOOP_CTRL_Q] },
+            { gain[LOOP_CTRL_K], n_embd, &l.ctrl_gain[LOOP_CTRL_K] },
+            { gain[LOOP_CTRL_V], n_embd, &l.ctrl_gain[LOOP_CTRL_V] },
+        }, "ctrl_gain", group, true);
+        create_tensors_stacked(il, rank, {
+            { forget[LOOP_CTRL_Q], n_embd, &l.ctrl_forget[LOOP_CTRL_Q] },
+            { forget[LOOP_CTRL_K], n_embd, &l.ctrl_forget[LOOP_CTRL_K] },
+            { forget[LOOP_CTRL_V], n_embd, &l.ctrl_forget[LOOP_CTRL_V] },
+        }, "ctrl_forget", group, true);
+        const int ffn = LOOP_CTRL_FFN;
+        l.ctrl_down[ffn]   = create_tensor(tn(down[ffn],   "weight", il), {2*n_embd, rank}, 0);
+        l.ctrl_gain[ffn]   = create_tensor(tn(gain[ffn],   "weight", il), {rank, n_embd}, 0);
+        l.ctrl_forget[ffn] = create_tensor(tn(forget[ffn], "weight", il), {rank, n_embd}, 0);
     }
 }
 

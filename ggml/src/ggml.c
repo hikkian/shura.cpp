@@ -3213,7 +3213,7 @@ struct ggml_tensor * ggml_rms_norm_concat(
         struct ggml_tensor  * b,
         float                 eps) {
     GGML_ASSERT(a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32);
-    GGML_ASSERT(ggml_is_contiguous_1(a) && ggml_is_contiguous_1(b));
+    GGML_ASSERT(a->nb[0] == sizeof(float) && b->nb[0] == sizeof(float));
     GGML_ASSERT(a->ne[0] > 0 && b->ne[0] > 0 && a->ne[0] <= INT64_MAX - b->ne[0]);
     GGML_ASSERT(a->ne[1] == b->ne[1] && a->ne[2] == b->ne[2] && a->ne[3] == b->ne[3]);
     GGML_ASSERT(eps >= 0.0f);
@@ -3236,7 +3236,7 @@ struct ggml_tensor * ggml_loop_gate(
     struct ggml_tensor * result = ggml_dup_tensor(ctx, cur);
 
     for (int i = 0; i < 4; ++i) {
-        GGML_ASSERT(src[i]->type == GGML_TYPE_F32 && ggml_is_contiguous_1(src[i]));
+        GGML_ASSERT(src[i]->type == GGML_TYPE_F32 && src[i]->nb[0] == sizeof(float));
         GGML_ASSERT(ggml_are_same_shape(cur, src[i]));
         result->src[i] = src[i];
     }

@@ -219,6 +219,12 @@ static bool ink_proj_fused() {
     return fused;
 }
 
+// SHURA (INK6b C2): the Q, K and V controllers of a looped layer in one batch, from one stacked weight per kind
+bool ink_ctrl_group_enabled() {
+    static const bool group = []() { const char * e = getenv("SHURA_INK_CTRL_GROUP"); return !(e && e[0] == '0'); }();
+    return group;
+}
+
 void llama_model_inkling2::load_arch_tensors(llama_model_loader &) {
     LLAMA_LOAD_LOCALS;
 
@@ -493,6 +499,82 @@ ggml_tensor * llama_model_inkling2::graph::control(ggml_tensor * cur, ggml_tenso
     return ggml_add(ctx0, ggml_sub(ctx0, cur, ggml_mul(ctx0, forget, cur)), ggml_mul(ctx0, gain, message));
 }
 
+bool llama_model_inkling2::graph::plain_weight(ggml_tensor * w) const {
+    if (model.get_w_scale(w) || prec_policy.prec_acc.count(w) || prec_policy.prec_src1.count(w) ||
+            (hdmd && hdmd->rot.count(w)) || w->type == GGML_TYPE_NVFP4) {
+        return false;
+    }
+    for (const auto & lora : *loras) {
+        if (lora.first->get_weight(w)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool llama_model_inkling2::graph::control_group_ok(const loop_layer & loop, int il) const {
+    if (!ink_ctrl_group_enabled() || !ink_ctrl_fused()) {
+        return false;
+    }
+
+    // The batched mul_mat must pick the kernel of the single one and sum in the same order. HIP on RDNA and CUDA run an F32 weight with
+    // up to 8 (HIP, MMVF_MAX_BATCH_SIZE) or 3 (CUDA with tensor cores) columns by the vector kernel, whose launch for a batch only adds
+    // a grid dimension; beyond that the single product is cuBLAS sgemm and the batched one strided-batched gemm, which need not agree
+    // to the last bit. The CPU computes every output alone. SHURA_INK_CTRL_GROUP_MAX overrides the limit.
+    static const int64_t max_env = []() { const char * e = getenv("SHURA_INK_CTRL_GROUP_MAX"); return e ? atoll(e) : -1ll; }();
+    int64_t max_tokens = INT64_MAX;
+    if (max_env >= 0) {
+        max_tokens = max_env;
+    } else if (auto dev = model.dev_layer(il)) {
+        if (auto reg = ggml_backend_dev_backend_reg(dev)) {
+            const char * name = ggml_backend_reg_name(reg);
+            max_tokens = std::strcmp(name, "ROCm") == 0 ? 8 : (std::strcmp(name, "CUDA") == 0 ? 3 : INT64_MAX);
+        }
+    }
+    if (n_tokens > max_tokens) {
+        return false;
+    }
+
+    // the three weights of each kind: rows of one stacked tensor, one after another, the same plain F32 matrix
+    const ggml_tensor * const * kinds[3] = { loop.ctrl_down, loop.ctrl_gain, loop.ctrl_forget };
+    for (const ggml_tensor * const * kind : kinds) {
+        const ggml_tensor * q = kind[LOOP_CTRL_Q];
+        if (!q || !q->view_src || q->op != GGML_OP_NONE) {
+            return false;
+        }
+        for (int j = 0; j < 3; ++j) {
+            const ggml_tensor * w = kind[LOOP_CTRL_Q + j];
+            if (!w || w->view_src != q->view_src || w->op != GGML_OP_NONE || w->type != GGML_TYPE_F32 || !ggml_are_same_shape(w, q) ||
+                    !ggml_is_contiguous(w) || w->view_offs != q->view_offs + j*ggml_nbytes(q) || !plain_weight(const_cast<ggml_tensor *>(w))) {
+                return false;
+            }
+        }
+        // the stacked parent holds exactly these rows (all of its parts are read as one batch)
+        if (ggml_nbytes(q->view_src) != 3*ggml_nbytes(q) || q->view_offs != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+ggml_tensor * llama_model_inkling2::graph::control_group(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop) {
+    GGML_ASSERT(cur->ne[2] == 3 && message->ne[2] == 3);
+
+    // [n_in, n_out, 3]: the three parts of the stacked parent, a view of it
+    const auto weights = [&](ggml_tensor * const * kind) {
+        ggml_tensor * q = kind[LOOP_CTRL_Q];
+        return ggml_view_3d(ctx0, q->view_src, q->ne[0], q->ne[1], 3, q->nb[1], q->nb[1]*q->ne[1], q->view_offs);
+    };
+
+    // the same operations as control(), each over the batch of three controllers
+    ggml_tensor * gate = ggml_rms_norm_concat(ctx0, cur, message, 1e-6f);
+    gate = ggml_mul_mat(ctx0, weights(loop.ctrl_down), gate);
+
+    ggml_tensor * gain_pre   = ggml_mul_mat(ctx0, weights(loop.ctrl_gain),   gate);
+    ggml_tensor * forget_pre = ggml_mul_mat(ctx0, weights(loop.ctrl_forget), gate);
+    return ggml_loop_gate(ctx0, cur, message, gain_pre, forget_pre);
+}
+
 ggml_tensor * llama_model_inkling2::graph::build_inputs() {
     inp  = build_inp_mem_hybrid_iswa_rel(hparams.n_relative_extent, hparams.n_swa);
     attn = inp->get_attn();
@@ -598,20 +680,39 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
     // attention inputs: SWA layers mix one, full-attention layers one each for Q, K and V
     ggml_tensor * inputs[3] = {cur, cur, cur};
+    // SHURA (INK6b C2): the controllers of Q, K and V in one batch (5 launches, not 15); then the inputs are read from the depth mix
+    // in place (a strided batch, a SWA layer's one input repeated with stride 0), not copied first
+    const bool group = messages && lanes == 0 && (!is_swa || dedupe) &&
+            control_group_ok(*loop, il);
+    ggml_tensor * inputs3 = nullptr;
     if (layer.attn_res_query) {
         static const bool mix_slice = []() { const char * e = getenv("SHURA_INK_MIX_SLICE"); return e && e[0] == '1'; }();
         ggml_tensor * mixed = mix(blocks, cur, layer.attn_res_query);
-        for (int j = 0; j < 3; ++j) {
-            if (dedupe && is_swa && j > 0) {
-                inputs[j] = inputs[0];
-            } else {
-                ggml_tensor * view = ggml_view_2d(ctx0, mixed, n_embd, n_tokens, mixed->nb[2], (is_swa ? 0 : j)*mixed->nb[1]);
-                inputs[j] = mix_slice && ggml_is_contiguous(view) ? view : ggml_cont(ctx0, view);
+        if (group) {
+            GGML_ASSERT(mixed->ne[1] == (is_swa ? 1 : 3));
+            inputs3 = ggml_view_3d(ctx0, mixed, n_embd, n_tokens, 3, mixed->nb[2], is_swa ? 0 : mixed->nb[1], 0);
+        } else {
+            for (int j = 0; j < 3; ++j) {
+                if (dedupe && is_swa && j > 0) {
+                    inputs[j] = inputs[0];
+                } else {
+                    ggml_tensor * view = ggml_view_2d(ctx0, mixed, n_embd, n_tokens, mixed->nb[2], (is_swa ? 0 : j)*mixed->nb[1]);
+                    inputs[j] = mix_slice && ggml_is_contiguous(view) ? view : ggml_cont(ctx0, view);
+                }
             }
         }
+    } else if (group) {
+        inputs3 = ggml_view_3d(ctx0, cur, n_embd, n_tokens, 3, cur->nb[1], 0, 0);
     }
 
-    if (messages) {
+    if (group) {
+        ggml_tensor * messages3 = ggml_view_3d(ctx0, messages, n_embd, n_tokens, 3, messages->nb[2], messages->nb[1], LOOP_CTRL_Q*messages->nb[1]);
+        static_assert(LOOP_CTRL_Q == 0 && LOOP_CTRL_K == 1 && LOOP_CTRL_V == 2, "the Q, K and V messages are consecutive");
+        ggml_tensor * out = control_group(inputs3, messages3, *loop);
+        for (int j = 0; j < 3; ++j) {
+            inputs[j] = ggml_view_2d(ctx0, out, n_embd, n_tokens, out->nb[1], j*out->nb[2]);
+        }
+    } else if (messages) {
         // the messages make the Q, K and V inputs of a SWA layer differ
         for (int j = 0; j < 3; ++j) {
             inputs[j] = control(inputs[j], message(LOOP_CTRL_Q + j), *loop, LOOP_CTRL_Q + j);
@@ -641,18 +742,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     // batches of up to 8 tokens only: at 512 tokens the stacked matrix gave different logits bytes (mmq path)
     if (ink_proj_fused() && lanes == 0 && ubatch.n_tokens <= 8) {
         // a weight with a scale, a precision policy, a rotation or an adapter needs more than the plain product
-        const auto plain = [&](ggml_tensor * w) {
-            if (model.get_w_scale(w) || prec_policy.prec_acc.count(w) || prec_policy.prec_src1.count(w) ||
-                    (hdmd && hdmd->rot.count(w)) || w->type == GGML_TYPE_NVFP4) {
-                return false;
-            }
-            for (const auto & lora : *loras) {
-                if (lora.first->get_weight(w)) {
-                    return false;
-                }
-            }
-            return true;
-        };
+        const auto plain = [&](ggml_tensor * w) { return plain_weight(w); };
 
         struct request { ggml_tensor * w; ggml_tensor * in; };
         std::vector<request> requests;

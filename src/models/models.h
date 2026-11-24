@@ -2501,6 +2501,9 @@ struct llama_model_falcon_h1 : public llama_model_base {
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
 
+// SHURA (INK6b C2): the controllers of a looped layer are stacked at load time and run in one batch (SHURA_INK_CTRL_GROUP=0 keeps them apart)
+bool ink_ctrl_group_enabled();
+
 struct llama_model_inkling2 : public llama_model_base {
     llama_model_inkling2(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
@@ -2538,6 +2541,13 @@ struct llama_model_inkling2 : public llama_model_base {
                 int64_t offset,
                 ggml_tensor * residual = nullptr);
         ggml_tensor * control(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop, int ctrl);
+        // SHURA (INK6b C2): the Q, K and V controllers of layer il in one batch: cur and message are [n_embd, n_tokens, 3] (views, a repeated
+        // operand has stride 0), the result is [n_embd, n_tokens, 3] contiguous. control_group_ok says whether the weights and the
+        // graph allow it (the three weights of each kind are rows of one stacked tensor, plain F32, no adapter), else control() is used.
+        bool          control_group_ok(const loop_layer & loop, int il) const;
+        ggml_tensor * control_group(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop);
+        // a weight with no scale, precision policy, rotation or adapter: its mul_mat is the plain product
+        bool          plain_weight(ggml_tensor * w) const;
 
     protected:
         // the helpers alone, a derived graph builds its own body
