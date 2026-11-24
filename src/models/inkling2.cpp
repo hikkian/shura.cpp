@@ -213,6 +213,12 @@ void llama_model_inkling2::load_arch_hparams(llama_model_loader & ml) {
     type = LLM_TYPE_UNKNOWN;
 }
 
+// SHURA (INK6b): one mul_mat for the projections that read the same input, from one stacked weight
+static bool ink_proj_fused() {
+    static const bool fused = []() { const char * e = getenv("SHURA_INK_PROJ_FUSED"); return !(e && e[0] == '0'); }();
+    return fused;
+}
+
 void llama_model_inkling2::load_arch_tensors(llama_model_loader &) {
     LLAMA_LOAD_LOCALS;
 
@@ -243,17 +249,33 @@ void llama_model_inkling2::load_arch_tensors(llama_model_loader &) {
         const int64_t n_extent    = hparams.is_swa(i) ? hparams.n_swa : hparams.n_relative_extent;
 
         // attention
-        layer.wq        = create_tensor(tn(LLM_TENSOR_ATTN_Q,    "weight", i), {n_embd, n_embd_head*n_head}, 0);
-        layer.wk        = create_tensor(tn(LLM_TENSOR_ATTN_K,    "weight", i), {n_embd, n_embd_head*n_head_kv}, 0);
-        layer.wv        = create_tensor(tn(LLM_TENSOR_ATTN_V,    "weight", i), {n_embd, n_embd_head*n_head_kv}, 0);
+        // the Q, relative table and gate projections read the Q input, K and V their own: in a SWA layer all of them read the same one.
+        // Those of one quantized type become row views of one stacked weight (SHURA_INK_PROJ_FUSED=0 keeps them apart).
+        // In a full-attention layer K and V have inputs of their own: only the Q group is stacked, so a stack never holds weights
+        // that read different inputs. (BF16 tensors are never stacked: only quantized types are.)
+        if (hparams.is_swa(i)) {
+            create_tensors_stacked(i, n_embd, {
+                { LLM_TENSOR_ATTN_Q,    n_embd_head*n_head,    &layer.wq        },
+                { LLM_TENSOR_ATTN_REL,  n_rel*n_head,          &layer.attn_rel  },
+                { LLM_TENSOR_ATTN_GATE, n_embd_head*n_head,    &layer.wqkv_gate },
+                { LLM_TENSOR_ATTN_K,    n_embd_head*n_head_kv, &layer.wk        },
+                { LLM_TENSOR_ATTN_V,    n_embd_head*n_head_kv, &layer.wv        },
+            }, "attn", ink_proj_fused());
+        } else {
+            create_tensors_stacked(i, n_embd, {
+                { LLM_TENSOR_ATTN_Q,    n_embd_head*n_head,    &layer.wq        },
+                { LLM_TENSOR_ATTN_REL,  n_rel*n_head,          &layer.attn_rel  },
+                { LLM_TENSOR_ATTN_GATE, n_embd_head*n_head,    &layer.wqkv_gate },
+            }, "attn", ink_proj_fused());
+            layer.wk = create_tensor(tn(LLM_TENSOR_ATTN_K, "weight", i), {n_embd, n_embd_head*n_head_kv}, 0);
+            layer.wv = create_tensor(tn(LLM_TENSOR_ATTN_V, "weight", i), {n_embd, n_embd_head*n_head_kv}, 0);
+        }
         layer.wo        = create_tensor(tn(LLM_TENSOR_ATTN_OUT,  "weight", i), {n_embd_head*n_head, n_embd}, 0);
-        layer.wqkv_gate = create_tensor(tn(LLM_TENSOR_ATTN_GATE, "weight", i), {n_embd, n_embd_head*n_head}, 0);
 
         layer.attn_q_clip    = create_tensor(tn(LLM_TENSOR_ATTN_Q_CLIP,    "weight", i), {n_embd_head, n_head}, 0);
         layer.attn_sink_proj = create_tensor(tn(LLM_TENSOR_ATTN_SINK_PROJ, "weight", i), {n_embd, n_head}, 0);
 
         // relative-position bias
-        layer.attn_rel      = create_tensor(tn(LLM_TENSOR_ATTN_REL,      "weight", i), {n_embd, n_rel*n_head}, 0);
         layer.attn_rel_bias = create_tensor(tn(LLM_TENSOR_ATTN_REL_BIAS, "weight", i), {n_rel, n_extent}, 0);
         layer.attn_rel_clip = create_tensor(tn(LLM_TENSOR_ATTN_REL_CLIP, "weight", i), {n_rel, n_head}, 0);
 
@@ -301,6 +323,9 @@ ggml_tensor * llama_model_inkling2::graph::clip(ggml_tensor * cur, ggml_tensor *
     }
 
     // the chain of nine operations (SHURA_INK_CLIP_FUSED=0)
+    if (!ggml_is_contiguous(cur)) {
+        cur = ggml_cont(ctx0, cur); // a row slice of a stacked projection (SHURA_INK_PROJ_FUSED)
+    }
     if (scale) {
         cur = ggml_mul(ctx0, cur, scale);
     }
@@ -384,6 +409,11 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
 
     static const bool fused = []() { const char * e = getenv("SHURA_INK_CONV_FUSED"); return !(e && e[0] == '0'); }();
     static const bool fused_state = []() { const char * e = getenv("SHURA_INK_CONV_STATE"); return !(e && e[0] == '0'); }();
+    // SHURA (INK6b): the fused kernel reads the input with its strides, the other paths reshape it and need it contiguous
+    // (a row slice of a stacked projection with more than one token is not)
+    if (!(fused && fused_state && n_conv > 1 && state->type == GGML_TYPE_F32) && !ggml_is_contiguous(cur)) {
+        cur = ggml_cont(ctx0, cur);
+    }
     ggml_tensor * taps = fused && dynamic ? ggml_reshape_3d(ctx0, dynamic, n_conv, dynamic->ne[0]/n_conv, n_tokens) : nullptr;
     const float scale = 1.0f/sqrtf((dynamic ? 2 : 1)*n_conv + 1);
     const size_t state_offset = offset*(n_conv - 1)*ggml_element_size(state);
@@ -604,6 +634,85 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         inputs[2] = build_norm(inputs[2], layer.attn_v_inp_norm, nullptr, LLM_NORM_RMS, il);
     }
 
+    // SHURA (INK6b): the projections that read one input and are rows of one stacked weight come from one mul_mat; the output of
+    // each is a strided view of its result, a row slice [n_out of this weight, n_tokens] of [sum of the n_out, n_tokens]
+    struct fused_slice { ggml_tensor * res; size_t offs; };
+    std::map<const ggml_tensor *, fused_slice> fused_out;
+    if (ink_proj_fused() && lanes == 0) {
+        // a weight with a scale, a precision policy, a rotation or an adapter needs more than the plain product
+        const auto plain = [&](ggml_tensor * w) {
+            if (model.get_w_scale(w) || prec_policy.prec_acc.count(w) || prec_policy.prec_src1.count(w) ||
+                    (hdmd && hdmd->rot.count(w)) || w->type == GGML_TYPE_NVFP4) {
+                return false;
+            }
+            for (const auto & lora : *loras) {
+                if (lora.first->get_weight(w)) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        struct request { ggml_tensor * w; ggml_tensor * in; };
+        std::vector<request> requests;
+        // one adapter, scale or policy on any of the layer's projection weights: the whole layer keeps separate mul_mats
+        bool all_plain = true;
+        for (const request & r : { request{ layer.wq, inputs[0] }, request{ layer.attn_rel, inputs[0] }, request{ layer.wqkv_gate, inputs[0] },
+                                   request{ layer.wk, inputs[1] }, request{ layer.wv,        inputs[2] } }) {
+            all_plain = all_plain && plain(r.w);
+            if (r.w->view_src && ggml_is_contiguous(r.w) && r.w->op == GGML_OP_NONE) {
+                requests.push_back(r);
+            }
+        }
+        if (!all_plain) {
+            requests.clear();
+        }
+        // by stacked weight and position in it, then split into runs of neighbours that read the same input
+        std::sort(requests.begin(), requests.end(), [](const request & a, const request & b) {
+            return a.w->view_src != b.w->view_src ? a.w->view_src < b.w->view_src : a.w->view_offs < b.w->view_offs;
+        });
+        for (size_t first = 0; first < requests.size(); ) {
+            size_t last = first + 1;
+            while (last < requests.size() && requests[last].w->view_src == requests[first].w->view_src &&
+                    requests[last].in == requests[first].in &&
+                    requests[last].w->view_offs == requests[last - 1].w->view_offs + ggml_nbytes(requests[last - 1].w)) {
+                ++last;
+            }
+            if (last - first > 1) {
+                ggml_tensor * stacked = requests[first].w->view_src;
+                const size_t  begin   = requests[first].w->view_offs;
+                const size_t  end     = requests[last - 1].w->view_offs + ggml_nbytes(requests[last - 1].w);
+                ggml_tensor * w = begin == 0 && end == ggml_nbytes(stacked) ? stacked :
+                        ggml_view_2d(ctx0, stacked, stacked->ne[0], (end - begin)/stacked->nb[1], stacked->nb[1], begin);
+                ggml_tensor * res = ggml_mul_mat(ctx0, w, requests[first].in);
+                size_t offs = 0;
+                for (size_t k = first; k < last; ++k) {
+                    fused_out[requests[k].w] = { res, offs };
+                    offs += requests[k].w->ne[1]*sizeof(float);
+                }
+            }
+            first = last;
+        }
+    }
+
+    // the output of weight w on input in: [n_out, n tokens] ...
+    const auto project = [&](ggml_tensor * w, ggml_tensor * in) -> ggml_tensor * {
+        const auto it = fused_out.find(w);
+        if (it == fused_out.end()) {
+            return build_lora_mm(w, in);
+        }
+        return ggml_view_2d(ctx0, it->second.res, w->ne[1], it->second.res->ne[1], it->second.res->nb[1], it->second.offs);
+    };
+    // ... or [a, b, c] (a*b == n_out) in place of the reshape, which would need the slice contiguous
+    const auto project_3d = [&](ggml_tensor * w, ggml_tensor * in, int64_t a, int64_t b, int64_t c) -> ggml_tensor * {
+        const auto it = fused_out.find(w);
+        if (it == fused_out.end()) {
+            return ggml_reshape_3d(ctx0, build_lora_mm(w, in), a, b, c);
+        }
+        GGML_ASSERT(a*b == w->ne[1] && c == it->second.res->ne[1]);
+        return ggml_view_3d(ctx0, it->second.res, a, b, c, a*sizeof(float), it->second.res->nb[1], it->second.offs);
+    };
+
     // self-attention
     {
         const auto mark_lane = [&](int first, int lane) {
@@ -625,7 +734,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             ggml_graph_node(gf, -1)->graph_lane = GGML_GRAPH_LANE_FORK;
         };
 
-        ggml_tensor * Qcur = build_lora_mm(layer.wq, inputs[0]);
+        ggml_tensor * Qcur = lanes ? build_lora_mm(layer.wq, inputs[0]) : nullptr;
         if (lanes == 2) {
             // Queue Q while the other streams prepare their projection inputs.
             fork();
@@ -634,13 +743,13 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             expand_lane(inputs[2], 3);
         }
         int first = ggml_graph_n_nodes(gf);
-        ggml_tensor * Kcur = convolve(build_lora_mm(layer.wk, inputs[1]), layer.attn_k_conv,
+        ggml_tensor * Kcur = convolve(project(layer.wk, inputs[1]), layer.attn_k_conv,
                 is_swa ? nullptr : build_lora_mm(layer.attn_k_conv_proj, inputs[1]), state, history, recr, 0);
         if (lanes == 2) {
             mark_lane(first, 2);
             first = ggml_graph_n_nodes(gf);
         }
-        ggml_tensor * Vcur = convolve(build_lora_mm(layer.wv, inputs[2]), layer.attn_v_conv,
+        ggml_tensor * Vcur = convolve(project(layer.wv, inputs[2]), layer.attn_v_conv,
                 is_swa ? nullptr : build_lora_mm(layer.attn_v_conv_proj, inputs[2]), state, history, recr, n_embd_k_gqa);
         if (lanes == 2) {
             mark_lane(first, 3);
@@ -649,12 +758,14 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             fork();
         }
 
-        ggml_tensor * Rcur = build_lora_mm(layer.attn_rel, inputs[0]);
+        ggml_tensor * Rcur = lanes ? build_lora_mm(layer.attn_rel, inputs[0]) : nullptr;
 
-        Qcur = clip(ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head,    n_queries), layer.attn_q_clip, hparams.f_qk_clip);
+        Qcur = clip(lanes ? ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head, n_queries) :
+                project_3d(layer.wq, inputs[0], n_embd_head, n_head, n_queries), layer.attn_q_clip, hparams.f_qk_clip);
         Kcur = clip(ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens), nullptr,           hparams.f_qk_clip);
         Vcur = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens), hparams.f_norm_rms_eps);
-        Rcur = clip(ggml_reshape_3d(ctx0, Rcur, hparams.n_relative, n_head, n_queries), layer.attn_rel_clip, hparams.f_relative_clip);
+        Rcur = clip(lanes ? ggml_reshape_3d(ctx0, Rcur, hparams.n_relative, n_head, n_queries) :
+                project_3d(layer.attn_rel, inputs[0], hparams.n_relative, n_head, n_queries), layer.attn_rel_clip, hparams.f_relative_clip);
 
         if (!is_swa) {
             ggml_tensor * tau_cur = tau;
@@ -763,7 +874,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         }
 
         if (!gate) {
-            gate = build_lora_mm(layer.wqkv_gate, inputs[0]);
+            gate = project(layer.wqkv_gate, inputs[0]);
         }
         cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, gate));
         cur = restore_rows(build_lora_mm(layer.wo, cur), rows_attn);

@@ -1141,6 +1141,16 @@ struct llama_model_base : public llama_model {
                 int64_t n_embd_, int64_t n_embd_q_, int64_t n_embd_k_, int64_t n_embd_v_,
                 int flags);
 
+    // SHURA (INK6b): weights of one layer that read the same input, as {n_in, n_out} matrices. Those of the same quantized type are
+    // created as row views of one stacked tensor (no extra memory, the loader writes each part at its offset), so that one mul_mat
+    // computes all of their outputs; the others, and all when stack is false or the buffers do not allow it, are created apart.
+    struct stack_part {
+        llm_tensor      tensor;
+        int64_t         n_out;
+        ggml_tensor  ** out;
+    };
+    void create_tensors_stacked(int bid, int64_t n_in, const std::vector<stack_part> & parts, const char * tag, bool stack);
+
     // helper: tensor flags for a file that holds the trunk, the NextN layers, or both
     struct nextn_flags_t {
         int trunk; // TENSOR_NOT_REQUIRED when the file holds only the NextN layers

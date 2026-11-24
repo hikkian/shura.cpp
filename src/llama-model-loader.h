@@ -162,6 +162,23 @@ struct llama_model_loader {
 
     std::map<ctx_key, ggml_context_ptr, ctx_key_comparator> ctx_map;
 
+    // SHURA (INK6b): while a stack is set, create_tensor() makes its tensors as row views (no op, no source) of one stacked
+    // tensor that holds their rows one after another, so one mul_mat can read them all; the loader then writes each file tensor
+    // to its own offset. In the probe pass nothing is created, only the buffer type of every part is recorded.
+    struct tensor_stack {
+        bool probe = false;
+        std::vector<ggml_backend_buffer_type_t> bufts;
+        std::string   name;
+        ggml_type     type   = GGML_TYPE_F32;
+        int64_t       ne0    = 0;
+        int64_t       rows   = 0;
+        ggml_tensor * parent = nullptr;
+        size_t        offs   = 0;
+    } * stack = nullptr;
+
+    // tensors of this buffer type can be stacked: device memory filled by tensor_set (not host memory, not a buffer wrapping the mapping)
+    bool can_stack(ggml_backend_buffer_type_t buft) const;
+
     // track tensors that had to be moved for debugging:
     size_t n_tensors_moved = 0;
     std::string first_tensor_moved_name;

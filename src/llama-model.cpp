@@ -4247,6 +4247,96 @@ void llama_model_base::create_tensor_qkv(llama_layer & layer, int bid,
     }
 }
 
+void llama_model_base::create_tensors_stacked(int bid, int64_t n_in, const std::vector<stack_part> & parts, const char * tag, bool stack) {
+    GGML_ASSERT(ml != nullptr);
+
+    std::vector<bool> done(parts.size(), false);
+
+    // the parts of one stackable type, in the order of the list
+    // A stackable type is quantized and not NVFP4 (it has a scale added to the product), and every part has a multiple of 128 rows:
+    // the MMQ kernel then runs the same tile configuration for each part alone and for the stack (ggml_cuda_mmq_needs_fallback).
+    const auto type_of = [&](const stack_part & p) -> ggml_type {
+        const auto * w = ml->get_weight(tn(p.tensor, "weight", bid).str().c_str());
+        if (!stack || ml->files.empty() || !w || !w->tensor || w->tensor->type == GGML_TYPE_NVFP4 ||
+                !ggml_is_quantized(w->tensor->type) || p.n_out % 128 != 0 || w->tensor->ne[0] != n_in) {
+            return GGML_TYPE_COUNT;
+        }
+        return w->tensor->type;
+    };
+
+    for (size_t i = 0; i < parts.size(); ++i) {
+        const ggml_type type = type_of(parts[i]);
+        if (done[i] || type == GGML_TYPE_COUNT) {
+            continue;
+        }
+
+        std::vector<size_t> group = { i };
+        for (size_t j = i + 1; j < parts.size(); ++j) {
+            if (!done[j] && type_of(parts[j]) == type) {
+                group.push_back(j);
+            }
+        }
+        if (group.size() < 2) {
+            continue;
+        }
+
+        int64_t rows = 0;
+        for (size_t k : group) {
+            rows += parts[k].n_out;
+        }
+
+        llama_model_loader::tensor_stack st;
+        st.type = type;
+        st.ne0  = n_in;
+        st.rows = rows;
+        st.name = format("blk.%d.%s_stack.%s", bid, tag, ggml_type_name(type));
+
+        // probe: the buffer type of every part, then create the views only if all of them are in the same stackable one
+        const size_t n_moved = ml->n_tensors_moved;
+        st.probe = true;
+        ml->stack = &st;
+        try {
+            for (size_t k : group) {
+                create_tensor(*ml, tn(parts[k].tensor, "weight", bid), { n_in, parts[k].n_out }, 0);
+            }
+        } catch (...) {
+            ml->stack = nullptr;
+            throw;
+        }
+        ml->stack = nullptr;
+        ml->n_tensors_moved = n_moved;
+
+        bool ok = st.bufts.size() == group.size() && ml->can_stack(st.bufts[0]);
+        for (auto * buft : st.bufts) {
+            ok = ok && buft == st.bufts[0];
+        }
+        if (!ok) {
+            continue;
+        }
+
+        st.probe = false;
+        st.bufts.clear();
+        ml->stack = &st;
+        try {
+            for (size_t k : group) {
+                *parts[k].out = create_tensor(*ml, tn(parts[k].tensor, "weight", bid), { n_in, parts[k].n_out }, 0);
+                done[k] = true;
+            }
+        } catch (...) {
+            ml->stack = nullptr;
+            throw;
+        }
+        ml->stack = nullptr;
+        GGML_ASSERT(st.offs == ggml_nbytes(st.parent));
+    }
+
+    for (size_t i = 0; i < parts.size(); ++i) {
+        if (!done[i]) {
+            *parts[i].out = create_tensor(tn(parts[i].tensor, "weight", bid), { n_in, parts[i].n_out }, 0);
+        }
+    }
+}
+
 llama_model_base::nextn_flags_t llama_model_base::nextn_flags(llama_model_loader & ml, llm_tensor trunk_probe) const {
     int trunk = 0;
     int mtp   = 0;

@@ -1223,6 +1223,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             int max_n_tensors = n_tensors;
             max_n_tensors += 1;                   // duplicated output tensor
             max_n_tensors += hparams.n_layer()*2; // duplicated rope freq tensors
+            max_n_tensors += hparams.n_layer_all*8; // stacked tensors (create_tensor with a stack set)
             if (files.empty()) {
                 max_n_tensors += hparams.n_layer()*256; // this should be well above what any model actually uses
             }
@@ -1460,7 +1461,34 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         return nullptr;
     }
 
+    if (stack && stack->probe) {
+        stack->bufts.push_back(buft);
+        return nullptr;
+    }
+
     ggml_context * ctx = ctx_for_buft(buft);
+
+    if (stack) {
+        // a row view of the stacked tensor: the data pointer is set when the buffer is allocated, the loader writes the file
+        // tensor through it. no op and no source, so that in a graph it is a leaf like any other weight.
+        GGML_ASSERT(!(flags & (TENSOR_DUPLICATED | TENSOR_ALLOW_RESHAPE | TENSOR_READ_LAZY)));
+        GGML_ASSERT(t_meta.type == stack->type && t_meta.ne[0] == stack->ne0 && t_meta.ne[2] == 1 && t_meta.ne[3] == 1);
+        if (!stack->parent) {
+            stack->parent = ggml_new_tensor_2d(ctx, stack->type, stack->ne0, stack->rows);
+            ggml_set_name(stack->parent, stack->name.c_str());
+        }
+        GGML_ASSERT(stack->offs + ggml_nbytes(&t_meta) <= ggml_nbytes(stack->parent));
+
+        ggml_tensor * view = ggml_view_2d(ctx, stack->parent, t_meta.ne[0], t_meta.ne[1], stack->parent->nb[1], stack->offs);
+        view->op     = GGML_OP_NONE;
+        view->src[0] = nullptr;
+        ggml_set_name(view, ggml_get_name(&t_meta));
+
+        stack->offs += ggml_nbytes(&t_meta);
+        n_created++;
+
+        return view;
+    }
 
     // if duplicated, check if the original tensor was allocated in the same buffer type context and avoid creating a new one
     if (flags & TENSOR_DUPLICATED) {
@@ -1482,6 +1510,20 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     }
 
     return tensor;
+}
+
+bool llama_model_loader::can_stack(ggml_backend_buffer_type_t buft) const {
+    if (!buft || ggml_backend_buft_is_host(buft) || strncmp(ggml_backend_buft_name(buft), "Meta(", 5) == 0) {
+        return false;
+    }
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+    if (!dev) {
+        return false;
+    }
+    ggml_backend_dev_props props;
+    ggml_backend_dev_get_props(dev, &props);
+    // with mmap such a device wraps the mapping in its buffer and the tensors keep the layout of the file
+    return !(use_mmap && props.caps.buffer_from_host_ptr);
 }
 
 void llama_model_loader::done_getting_tensors(bool partial) const {
