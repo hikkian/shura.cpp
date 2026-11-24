@@ -249,7 +249,19 @@ static __global__ void ssm_conv_fused_f32(
         sum += xv*tap;
     }
     const float conv = (*(const float *) (cur + c*c0 + t*c1) + sum)*scale;
-    out[i] = residual ? __fadd_rn(*(const float *) (residual + c*r0 + t*r1), conv) : conv;
+    if (residual) {
+        const float r = *(const float *) (residual + c*r0 + t*r1);
+#if defined(GGML_USE_HIP)
+        // HIP's __fadd_rn can lower to a plain add. Keep the scale rounded before adding the residual.
+        float result;
+        asm("v_add_f32 %0, %1, %2" : "=v"(result) : "v"(r), "v"(conv));
+        out[i] = result;
+#else
+        out[i] = __fadd_rn(r, conv);
+#endif
+    } else {
+        out[i] = conv;
+    }
 }
 
 void ggml_cuda_op_ssm_conv_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * state) {

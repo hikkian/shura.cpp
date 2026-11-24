@@ -1273,6 +1273,8 @@ struct llm_graph_context {
        llm_ffn_gate_type   type_gate,
                      int   il) const;
 
+    ggml_tensor * build_moe_top_k(ggml_tensor * scores, int k) const;
+
     // build MoE FFN without bias tensors
     ggml_tensor * build_moe_ffn(
              ggml_tensor * cur,

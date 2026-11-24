@@ -12,6 +12,7 @@ struct topk_moe_config {
     bool use_sqrt_softplus;
     bool with_norm;
     bool delayed_softmax;
+    bool stable_ties;
     int  n_groups;
     int  n_group_used;
     bool norm_div;
@@ -185,6 +186,7 @@ __global__ void topk_moe_cuda(const float *         logits,
     ids += n_experts * row;
 
     constexpr int experts_per_thread = calc_experts_per_thread(n_experts, warp_size);
+    static_assert(experts_per_thread < 32, "expert slots must fit in the used mask");
 
     float wt[experts_per_thread];
 
@@ -269,9 +271,11 @@ __global__ void topk_moe_cuda(const float *         logits,
     }
 
     ggml_cuda_pdl_lc();
+    uint32_t used = 0;
     for (int k = 0; k < n_expert_used; k++) {
         float max_val    = wt[0];
         int   max_expert = threadIdx.x;
+        float max_score;
 
         if constexpr (has_bias) {
             float max_val_s = selection_wt[0];
@@ -298,9 +302,7 @@ __global__ void topk_moe_cuda(const float *         logits,
                 }
             }
 
-            if ((max_expert & (warp_size - 1)) == threadIdx.x) {
-                selection_wt[max_expert / warp_size] = -INFINITY;
-            }
+            max_score = max_val_s;
         } else {
 #pragma unroll
             for (int i = 1; i < experts_per_thread; i++) {
@@ -321,8 +323,33 @@ __global__ void topk_moe_cuda(const float *         logits,
                 }
             }
 
-            if ((max_expert & (warp_size - 1)) == threadIdx.x) {
-                wt[max_expert / warp_size] = -INFINITY;
+            max_score = max_val;
+        }
+
+        if (config.stable_ties && max_score == -INFINITY) {
+            // Real -inf scores can tie with the sentinel for already selected experts.
+            const int remaining = __ffs(~used) - 1;
+            const int candidate = remaining * warp_size + threadIdx.x;
+            max_expert = min(candidate, n_experts);
+#pragma unroll
+            for (int mask = warp_size / 2; mask > 0; mask /= 2) {
+                max_expert = min(max_expert, ggml_cuda_shfl_xor(max_expert, mask, warp_size));
+            }
+            if constexpr (has_bias) {
+                max_val = ggml_cuda_shfl(wt[max_expert / warp_size], max_expert % warp_size, warp_size);
+            }
+        }
+
+        const int slot = max_expert / warp_size;
+        const bool selected = (max_expert & (warp_size - 1)) == threadIdx.x;
+        if (selected) {
+            if constexpr (has_bias) {
+                selection_wt[slot] = -INFINITY;
+            } else {
+                wt[slot] = -INFINITY;
+            }
+            if (config.stable_ties) {
+                used |= 1u << slot;
             }
         }
 
@@ -330,7 +357,7 @@ __global__ void topk_moe_cuda(const float *         logits,
             output_weights[k / warp_size] = max_val;
         }
 
-        if ((max_expert & (warp_size - 1)) == threadIdx.x) {
+        if (selected) {
             ids[k] = max_expert;
             if (config.with_norm) {
                 wt_sum += max_val;
@@ -491,6 +518,7 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
     config.use_sqrt_softplus = args.sqrt_softplus;
     config.with_norm         = with_norm;
     config.delayed_softmax   = args.delayed_softmax;
+    config.stable_ties       = ggml_get_op_params_i32(ids->src[0], 1);
     config.n_groups          = args.n_groups;
     config.n_group_used      = args.n_group_used;
     if (norm_div) {

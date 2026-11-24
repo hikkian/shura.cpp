@@ -158,7 +158,7 @@ ggml_tensor * llama_model_k2_horizon::graph::build_routed_value(const llama_laye
         cb(selection_probs, "v_moe_probs_biased", il);
     }
 
-    ggml_tensor * selected_experts = ggml_argsort_top_k(ctx0, selection_probs, n_used);
+    ggml_tensor * selected_experts = build_moe_top_k(selection_probs, n_used);
 
     probs = ggml_reshape_3d(ctx0, probs, 1, n_values, n_tokens);
     ggml_tensor * weights = ggml_get_rows(ctx0, probs, selected_experts);

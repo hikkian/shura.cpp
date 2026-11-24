@@ -5465,9 +5465,18 @@ struct ggml_tensor * ggml_argsort_top_k(
         struct ggml_context * ctx,
         struct ggml_tensor  * a,
         int                   k) {
+    return ggml_argsort_top_k_ext(ctx, a, k, false);
+}
+
+struct ggml_tensor * ggml_argsort_top_k_ext(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        int                   k,
+        bool                  stable) {
     GGML_ASSERT(a->ne[0] >= k);
 
     struct ggml_tensor * result = ggml_argsort(ctx, a, GGML_SORT_ORDER_DESC);
+    ggml_set_op_params_i32(result, 1, stable);
 
     result = ggml_view_4d(ctx, result,
                 k, result->ne[1], result->ne[2], result->ne[3],

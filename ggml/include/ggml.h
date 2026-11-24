@@ -2266,6 +2266,13 @@ extern "C" {
             struct ggml_tensor  * a,
             int                   k);
 
+    // With stable ties, equal scores keep the lower index first.
+    GGML_API struct ggml_tensor * ggml_argsort_top_k_ext(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            int                   k,
+            bool                  stable);
+
     // top k elements per row
     // note: the resulting top k indices are in no particular order
     GGML_API struct ggml_tensor * ggml_top_k(

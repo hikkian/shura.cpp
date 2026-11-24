@@ -259,7 +259,7 @@ ggml_tensor * llama_model_zaya1::graph::build_router_moe(const llama_model & mod
     ggml_tensor * scores = ggml_add(ctx0, probs, layer.ffn_exp_probs_b);
     ggml_tensor * real   = ggml_cont(ctx0, ggml_view_2d(ctx0, scores, n_expert, n_rows, scores->nb[1], 0));
     ggml_tensor * skip   = ggml_view_2d(ctx0, scores, 1, n_rows, scores->nb[1], n_expert * ggml_element_size(scores));
-    ggml_tensor * expert = ggml_argsort_top_k(ctx0, real, 1); // {1, n_rows}
+    ggml_tensor * expert = build_moe_top_k(real, 1); // {1, n_rows}
     ggml_tensor * best   = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, real, 1, n_expert, n_rows), expert), 1, n_rows);
     ggml_tensor * keep   = ggml_scale_bias(ctx0, ggml_step(ctx0, ggml_sub(ctx0, skip, best)), -1.0f, 1.0f);
     cb(keep, "router_keep", il);

@@ -325,7 +325,7 @@ llama_model_metis16::graph::graph(const llm_graph_params & params) :
                 logits = ggml_add(ctx0, logits, layer.ffn_gate_inp_b);
 
                 // the balance bias picks the experts; the weights come from the unbiased logits
-                ggml_tensor * selected = ggml_argsort_top_k(ctx0, ggml_add(ctx0, logits, layer.ffn_exp_probs_b), n_used);
+                ggml_tensor * selected = build_moe_top_k(ggml_add(ctx0, logits, layer.ffn_exp_probs_b), n_used);
 
                 ggml_tensor * moe_out = build_moe_ffn(latent, nullptr, nullptr, nullptr, layer.ffn_down_exps, nullptr,
                         n_exp, n_used, LLM_FFN_SILU, false, 0.0f, LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT, il_p,

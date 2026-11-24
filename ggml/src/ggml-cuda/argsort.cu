@@ -49,7 +49,8 @@ void argsort_f32_i32_cuda_cub(ggml_cuda_pool & pool,
                               const int        ncols,
                               const int        nrows,
                               ggml_sort_order  order,
-                              cudaStream_t     stream) {
+                              cudaStream_t     stream,
+                              bool             stable) {
     ggml_cuda_pool_alloc<int>   temp_indices_alloc(pool, ncols * nrows);
     ggml_cuda_pool_alloc<float> temp_keys_alloc(pool, ncols * nrows);
     // Device*Sort algorithms currently do not allow for in-place sorting/aliasing of input/outputs
@@ -77,14 +78,15 @@ void argsort_f32_i32_cuda_cub(ggml_cuda_pool & pool,
 
     size_t temp_storage_bytes = 0;
 
-    bool is_capturing = false;
+    // Radix sort preserves the initial index order for equal keys.
+    bool use_radix = stable;
 #ifdef USE_CUDA_GRAPH
     // Currently (confirmed for CCCL <= 3.2) DeviceSegmentedSort does not support stream capture, while DeviceSegmentedRadixSort does.
     // See https://github.com/NVIDIA/cccl/issues/5661#issuecomment-3229037149
     // TODO: constrain this to the CCCL versions that have this issue once it's resolved in a future CCCL release.
     cudaStreamCaptureStatus capture_status;
     CUDA_CHECK(cudaStreamIsCapturing(stream, &capture_status));
-    is_capturing = (capture_status != cudaStreamCaptureStatusNone);
+    use_radix |= capture_status != cudaStreamCaptureStatusNone;
 #endif  // USE_CUDA_GRAPH
 
     if (order == GGML_SORT_ORDER_ASC) {
@@ -92,7 +94,7 @@ void argsort_f32_i32_cuda_cub(ggml_cuda_pool & pool,
             CUDA_CHECK(DeviceRadixSort::SortPairs(nullptr, temp_storage_bytes, temp_keys, temp_keys_out,  // keys in, keys out
                                                   temp_indices, dst,  // values (indices)
                                                   ncols, 0, sizeof(float) * 8, stream));
-        } else if (is_capturing) {
+        } else if (use_radix) {
             CUDA_CHECK(DeviceSegmentedRadixSort::SortPairs(
                 nullptr, temp_storage_bytes, temp_keys, temp_keys_out,  // keys in, keys out
                 temp_indices, dst,                                  // values (indices)
@@ -111,7 +113,7 @@ void argsort_f32_i32_cuda_cub(ggml_cuda_pool & pool,
                                                             temp_keys_out, // keys out
                                                             temp_indices, dst,  // values (indices)
                                                             ncols, 0, sizeof(float) * 8, stream));
-        } else if (is_capturing) {
+        } else if (use_radix) {
             CUDA_CHECK(DeviceSegmentedRadixSort::SortPairsDescending(
                 nullptr, temp_storage_bytes, temp_keys, temp_keys_out, temp_indices, dst, ncols * nrows, nrows,
                 offset_iterator, offset_iterator + 1, 0, sizeof(float) * 8, stream));
@@ -131,7 +133,7 @@ void argsort_f32_i32_cuda_cub(ggml_cuda_pool & pool,
                                                   temp_keys_out, // keys out
                                                   temp_indices, dst,  // values (indices)
                                                   ncols, 0, sizeof(float) * 8, stream));
-        } else if (is_capturing) {
+        } else if (use_radix) {
             CUDA_CHECK(DeviceSegmentedRadixSort::SortPairs(d_temp_storage, temp_storage_bytes, temp_keys, temp_keys_out,
                                                            temp_indices, dst, ncols * nrows, nrows, offset_iterator,
                                                            offset_iterator + 1, 0, sizeof(float) * 8, stream));
@@ -146,7 +148,7 @@ void argsort_f32_i32_cuda_cub(ggml_cuda_pool & pool,
                                                             temp_keys_out, // keys out
                                                             temp_indices, dst,  // values (indices)
                                                             ncols, 0, sizeof(float) * 8, stream));
-        } else if (is_capturing) {
+        } else if (use_radix) {
             CUDA_CHECK(DeviceSegmentedRadixSort::SortPairsDescending(
                 d_temp_storage, temp_storage_bytes, temp_keys, temp_keys_out, temp_indices, dst, ncols * nrows, nrows,
                 offset_iterator, offset_iterator + 1, 0, sizeof(float) * 8, stream));
@@ -168,28 +170,19 @@ static inline __device__ void ggml_cuda_swap(T & a, T & b) {
 }
 
 // One compare-exchange of the bitonic network at (k, j) for column col.
-template<ggml_sort_order order>
+template<ggml_sort_order order, bool stable>
 static inline __device__ void bitonic_step(const float * x_row, int * dst_row, const int ncols, const int col, const int k, const int j) {
     const int ixj = col ^ j;
     if (ixj <= col) {
         return;
     }
-    if ((col & k) == 0) {
-        if (dst_row[col] >= ncols ||
-            (dst_row[ixj] < ncols && (order == GGML_SORT_ORDER_ASC ?
-                x_row[dst_row[col]] > x_row[dst_row[ixj]] :
-                x_row[dst_row[col]] < x_row[dst_row[ixj]]))
-        ) {
-            ggml_cuda_swap(dst_row[col], dst_row[ixj]);
-        }
-    } else {
-        if (dst_row[ixj] >= ncols ||
-            (dst_row[col] < ncols && (order == GGML_SORT_ORDER_ASC ?
-                x_row[dst_row[col]] < x_row[dst_row[ixj]] :
-                x_row[dst_row[col]] > x_row[dst_row[ixj]]))
-        ) {
-            ggml_cuda_swap(dst_row[col], dst_row[ixj]);
-        }
+    const bool forward = (col & k) == 0;
+    const int a = dst_row[forward ? col : ixj];
+    const int b = dst_row[forward ? ixj : col];
+    if (a >= ncols || (b < ncols &&
+            ((order == GGML_SORT_ORDER_ASC ? x_row[a] > x_row[b] : x_row[a] < x_row[b]) ||
+             (stable && x_row[a] == x_row[b] && a > b)))) {
+        ggml_cuda_swap(dst_row[col], dst_row[ixj]);
     }
 }
 
@@ -198,7 +191,7 @@ static inline __device__ void bitonic_step(const float * x_row, int * dst_row, c
 // shared memory limit) sort with several columns per thread. Every
 // (k, j) stage runs all owned columns before the barrier; a pair
 // (col, col ^ j) is exchanged by the owner of its lower index only.
-template<ggml_sort_order order>
+template<ggml_sort_order order, bool stable = false>
 static __global__ void k_argsort_f32_i32(const float * x, int * dst, const int ncols, int ncols_pad) {
     const int row = blockIdx.x;
 
@@ -215,7 +208,7 @@ static __global__ void k_argsort_f32_i32(const float * x, int * dst, const int n
     for (int k = 2; k <= ncols_pad; k *= 2) {
         for (int j = k / 2; j > 0; j /= 2) {
             for (int col = threadIdx.x; col < ncols_pad; col += blockDim.x) {
-                bitonic_step<order>(x_row, dst_row, ncols, col, k, j);
+                bitonic_step<order, stable>(x_row, dst_row, ncols, col, k, j);
             }
             __syncthreads();
         }
@@ -240,7 +233,8 @@ void argsort_f32_i32_cuda_bitonic(const float *   x,
                                   const int       ncols,
                                   const int       nrows,
                                   ggml_sort_order order,
-                                  cudaStream_t    stream) {
+                                  cudaStream_t    stream,
+                                  bool            stable) {
     // bitonic sort requires ncols to be power of 2
     const int ncols_pad = next_power_of_2(ncols);
 
@@ -253,7 +247,11 @@ void argsort_f32_i32_cuda_bitonic(const float *   x,
     // FIXME: this limit could be raised by ~2-4x on Ampere or newer
     GGML_ASSERT(shared_mem <= ggml_cuda_info().devices[ggml_cuda_get_device()].smpb);
 
-    if (order == GGML_SORT_ORDER_ASC) {
+    if (stable) {
+        GGML_ASSERT(order == GGML_SORT_ORDER_DESC);
+        k_argsort_f32_i32<GGML_SORT_ORDER_DESC, true>
+            <<<block_nums, block_dims, shared_mem, stream>>>(x, dst, ncols, ncols_pad);
+    } else if (order == GGML_SORT_ORDER_ASC) {
         k_argsort_f32_i32<GGML_SORT_ORDER_ASC>
             <<<block_nums, block_dims, shared_mem, stream>>>(x, dst, ncols, ncols_pad);
     } else if (order == GGML_SORT_ORDER_DESC) {
@@ -278,6 +276,7 @@ void ggml_cuda_op_argsort(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int64_t nrows = ggml_nrows(src0);
 
     enum ggml_sort_order order = (enum ggml_sort_order) dst->op_params[0];
+    const bool stable = ggml_get_op_params_i32(dst, 1);
 
 #ifdef GGML_CUDA_USE_CUB
     const int    ncols_pad      = next_power_of_2(ncols);
@@ -286,7 +285,7 @@ void ggml_cuda_op_argsort(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     // early return if we can use bitonic argsort
     if (shared_mem <= max_shared_mem && ncols <= 1024) {
-        argsort_f32_i32_cuda_bitonic(src0_d, (int *) dst_d, ncols, nrows, order, stream);
+        argsort_f32_i32_cuda_bitonic(src0_d, (int *) dst_d, ncols, nrows, order, stream, stable);
         return;
     }
 
@@ -297,12 +296,12 @@ void ggml_cuda_op_argsort(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     for (int64_t i = 0; i < nrows; i += chunk_nrows) {
         int iter_nrows = std::min((int64_t) chunk_nrows, nrows - i);
 
-        argsort_f32_i32_cuda_cub(pool, src0_d, (int *) dst_d, ncols, iter_nrows, order, stream);
+        argsort_f32_i32_cuda_cub(pool, src0_d, (int *) dst_d, ncols, iter_nrows, order, stream, stable);
 
         src0_d += ncols * iter_nrows;
         dst_d  += ncols * iter_nrows;
     }
 #else
-    argsort_f32_i32_cuda_bitonic(src0_d, (int *) dst_d, ncols, nrows, order, stream);
+    argsort_f32_i32_cuda_bitonic(src0_d, (int *) dst_d, ncols, nrows, order, stream, stable);
 #endif
 }

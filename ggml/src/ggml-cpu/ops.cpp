@@ -8930,10 +8930,13 @@ void ggml_compute_forward_timestep_embedding(
 
 // ggml_compute_forward_argsort
 
-template<enum ggml_sort_order order>
+template<enum ggml_sort_order order, bool stable = false>
 struct cmp_argsort {
     const float * data;
     bool operator()(int32_t a, int32_t b) const {
+        if (stable && data[a] == data[b]) {
+            return a < b;
+        }
         if constexpr (order == GGML_SORT_ORDER_ASC) {
             return data[a] < data[b];
         } else {
@@ -8958,6 +8961,7 @@ static void ggml_compute_forward_argsort_f32(
     const int64_t nr = ggml_nrows(src0);
 
     ggml_sort_order order = (ggml_sort_order) ggml_get_op_params_i32(dst, 0);
+    const bool stable = ggml_get_op_params_i32(dst, 1);
 
     for (int64_t i = ith; i < nr; i += nth) {
         const float * src_data = (float *)((char *) src0->data + i*nb01);
@@ -8966,6 +8970,12 @@ static void ggml_compute_forward_argsort_f32(
 
         for (int64_t j = 0; j < ne0; j++) {
             dst_data[j] = j;
+        }
+
+        if (stable) {
+            GGML_ASSERT(order == GGML_SORT_ORDER_DESC);
+            std::sort(dst_data, dst_data + ne0, cmp_argsort<GGML_SORT_ORDER_DESC, true>{src_data});
+            continue;
         }
 
         switch (order) {
