@@ -334,6 +334,8 @@ static loop_gate_src get_loop_gate_src(const ggml_tensor * src) {
 
 static __global__ void loop_gate_f32(loop_gate_src cur, loop_gate_src msg, loop_gate_src gain, loop_gate_src forget,
                                      float * dst, int n, int ncols, int64_t ne1, int64_t ne2) {
+    // no FMA contraction: the unfused chain rounds every product and sum separately (INK6b)
+#pragma clang fp contract(off)
     ggml_cuda_pdl_lc();
     const int i = blockIdx.x*blockDim.x + threadIdx.x;
     if (i >= n) {

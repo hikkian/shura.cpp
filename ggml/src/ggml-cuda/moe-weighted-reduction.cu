@@ -8,6 +8,8 @@ static __global__ void moe_weighted_reduction_f32(const float * __restrict__ exp
                                                   float * __restrict__ dst,
                                                   const int64_t n_embd,
                                                   const int     n_expert_used) {
+    // no FMA contraction: the unfused chain rounds the product (mul node) before the add (INK6b)
+#pragma clang fp contract(off)
     const int64_t token = blockIdx.x;
     const int64_t col   = (int64_t) blockIdx.y * blockDim.x + threadIdx.x;
     if (col >= n_embd) {
