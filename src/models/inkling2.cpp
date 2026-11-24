@@ -638,7 +638,8 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     // each is a strided view of its result, a row slice [n_out of this weight, n_tokens] of [sum of the n_out, n_tokens]
     struct fused_slice { ggml_tensor * res; size_t offs; };
     std::map<const ggml_tensor *, fused_slice> fused_out;
-    if (ink_proj_fused() && lanes == 0) {
+    // batches of up to 8 tokens only: at 512 tokens the stacked matrix gave different logits bytes (mmq path)
+    if (ink_proj_fused() && lanes == 0 && ubatch.n_tokens <= 8) {
         // a weight with a scale, a precision policy, a rotation or an adapter needs more than the plain product
         const auto plain = [&](ggml_tensor * w) {
             if (model.get_w_scale(w) || prec_policy.prec_acc.count(w) || prec_policy.prec_src1.count(w) ||
