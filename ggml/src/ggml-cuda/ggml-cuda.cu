@@ -6235,7 +6235,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     if (node == concurrent_event->join_node) {
                         join_concurrent_event();
                     } else {
-                        cuda_ctx->curr_stream_no = concurrent_event->stream_mapping.at(node);
+                        {
+                            // a node without a mapping (e.g. the join after a fused node) stays on stream 0, as before
+                            const auto it = concurrent_event->stream_mapping.find(node);
+                            cuda_ctx->curr_stream_no = it != concurrent_event->stream_mapping.end() ? it->second : 0;
+                        }
                         GGML_LOG_DEBUG("Setting stream no to %d for node %s\n", cuda_ctx->curr_stream_no, node->name);
                     }
                 } else if (i - prev_i > 1) {
@@ -6244,7 +6248,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     try_launch_concurrent_event(prev_node);
 
                     if (is_concurrent_event_active) {
-                        cuda_ctx->curr_stream_no = concurrent_event->stream_mapping.at(node);
+                        {
+                            // a node without a mapping (e.g. the join after a fused node) stays on stream 0, as before
+                            const auto it = concurrent_event->stream_mapping.find(node);
+                            cuda_ctx->curr_stream_no = it != concurrent_event->stream_mapping.end() ? it->second : 0;
+                        }
                         GGML_LOG_DEBUG("Setting stream no to %d for node %s\n", cuda_ctx->curr_stream_no, node->name);
                     }
                 }
