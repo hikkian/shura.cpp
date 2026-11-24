@@ -4431,7 +4431,7 @@ static bool ggml_cuda_row_norm_div_enabled() {
 static int ggml_cuda_match_topk_norm_div(
         const ggml_cgraph * cgraph, int start, const std::vector<ggml_op> & topk_ops, int ids_idx,
         const ggml_cuda_topk_moe_args & args, ggml_cuda_row_norm_div_match & match, bool check_memory) {
-    static const bool enabled = []() { const char * e = getenv("SHURA_INK_TOPK_NORM"); return !(e && e[0] == '0'); }();
+    static const bool enabled = []() { const char * e = getenv("SHURA_INK_TOPK_NORM"); return e && e[0] == '1'; }();
     if (!enabled || !ggml_cuda_row_norm_div_enabled() || !args.sigmoid || args.norm ||
             ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size != WARP_SIZE) {
         return 0;

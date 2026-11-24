@@ -516,7 +516,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
     static const bool dedupe = []() { const char * e = getenv("SHURA_INK_DEDUPE"); return !(e && e[0] == '0'); }();
 
-    static const bool conv_res = []() { const char * e = getenv("SHURA_INK_CONV_RES"); return !(e && e[0] == '0'); }();
+    static const bool conv_res = []() { const char * e = getenv("SHURA_INK_CONV_RES"); return e && e[0] == '1'; }();
 
     static const int lanes_mode = [] {
         const char * env = std::getenv("SHURA_INK_LANES");
@@ -569,7 +569,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     // attention inputs: SWA layers mix one, full-attention layers one each for Q, K and V
     ggml_tensor * inputs[3] = {cur, cur, cur};
     if (layer.attn_res_query) {
-        static const bool mix_slice = []() { const char * e = getenv("SHURA_INK_MIX_SLICE"); return !(e && e[0] == '0'); }();
+        static const bool mix_slice = []() { const char * e = getenv("SHURA_INK_MIX_SLICE"); return e && e[0] == '1'; }();
         ggml_tensor * mixed = mix(blocks, cur, layer.attn_res_query);
         for (int j = 0; j < 3; ++j) {
             if (dedupe && is_swa && j > 0) {
