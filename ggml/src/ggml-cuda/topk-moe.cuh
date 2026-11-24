@@ -18,6 +18,8 @@ struct ggml_cuda_topk_moe_args {
     int  n_group_used{};
 };
 
+struct ggml_cuda_row_norm_div_match;
+
 void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
                            const ggml_tensor *             logits,
                            ggml_tensor *                   weights,
@@ -25,7 +27,8 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
                            const ggml_tensor *             clamp,
                            const ggml_tensor *             scale,
                            const ggml_tensor *             bias,
-                           const ggml_cuda_topk_moe_args & args);
+                           const ggml_cuda_topk_moe_args & args,
+                           const ggml_cuda_row_norm_div_match * norm_div = nullptr);
 
 bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
                                    const ggml_tensor * weights,

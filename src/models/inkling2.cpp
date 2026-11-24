@@ -373,7 +373,8 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
         ggml_tensor * state,
         ggml_tensor * history,
         llm_graph_input_rs * inp,
-        int64_t offset) {
+        int64_t offset,
+        ggml_tensor * residual) {
     const int64_t n_conv       = hparams.n_shortconv_l_cache;
     const int64_t n_channels   = cur->ne[0];
     const int64_t n_seq_tokens = ubatch.n_seq_tokens;
@@ -389,7 +390,7 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
 
     if (fused && fused_state && n_conv > 1 && state->type == GGML_TYPE_F32) {
         const int64_t n_snapshots = std::min(n_seq_tokens, (int64_t) cparams.n_rs_seq + 1);
-        ggml_tensor * packed = ggml_ssm_conv_fused_state(ctx0, past, weight, taps, cur, scale, n_snapshots);
+        ggml_tensor * packed = ggml_ssm_conv_fused_state(ctx0, past, weight, taps, cur, scale, n_snapshots, residual);
 
         const int64_t state_width = (n_conv - 1)*n_channels;
         const size_t snapshot_row = ggml_row_size(packed->type, state_width);
@@ -412,7 +413,7 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
     build_conv_state_store(inp, state, x, n_conv - 1, state_offset);
 
     if (fused) {
-        return ggml_ssm_conv_fused(ctx0, x, weight, taps, cur, scale);
+        return ggml_ssm_conv_fused(ctx0, x, weight, taps, cur, scale, residual);
     }
 
     ggml_tensor * out = ggml_ssm_conv(ctx0, x, weight);
@@ -436,7 +437,8 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
         }
     }
 
-    return ggml_scale(ctx0, ggml_add(ctx0, cur, out), scale);
+    out = ggml_scale(ctx0, ggml_add(ctx0, cur, out), scale);
+    return residual ? ggml_add(ctx0, residual, out) : out;
 }
 
 static bool ink_ctrl_fused() {
@@ -514,6 +516,8 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
     static const bool dedupe = []() { const char * e = getenv("SHURA_INK_DEDUPE"); return !(e && e[0] == '0'); }();
 
+    static const bool conv_res = []() { const char * e = getenv("SHURA_INK_CONV_RES"); return !(e && e[0] == '0'); }();
+
     const bool    is_swa       = hparams.is_swa(il);
     const int64_t n_head       = hparams.n_head(il);
     const int64_t n_head_kv    = hparams.n_head_kv(il);
@@ -544,6 +548,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     history = ggml_reshape_3d(ctx0, history, hparams.n_shortconv_l_cache - 1, hparams.n_sconv_channels, ubatch.n_seqs);
 
     ggml_tensor * inpSA = cur;
+    const bool starts_block = ip % hparams.attn_res_block_size == 0;
 
     // attention inputs: SWA layers mix one, full-attention layers one each for Q, K and V
     ggml_tensor * inputs[3] = {cur, cur, cur};
@@ -659,14 +664,15 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
         cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, build_lora_mm(layer.wqkv_gate, inputs[0])));
         cur = restore_rows(build_lora_mm(layer.wo, cur), rows_attn);
-        cur = convolve(cur, layer.attn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa);
+        cur = convolve(cur, layer.attn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa,
+                conv_res && !starts_block ? inpSA : nullptr);
         cb(cur, "attn_out", il);
     }
 
     // the first layer of each block starts a new residual stream, the earlier one joins the mixed blocks
-    if (ip % hparams.attn_res_block_size == 0) {
+    if (starts_block) {
         blocks.push_back(inpSA);
-    } else {
+    } else if (!conv_res) {
         cur = ggml_add(ctx0, inpSA, cur);
     }
 
@@ -698,10 +704,13 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             nullptr,
             layer.ffn_gate_up_exps);
 
-    cur = convolve(restore_rows(cur, rows_ffn), layer.ffn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa + n_embd);
+    cur = convolve(restore_rows(cur, rows_ffn), layer.ffn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa + n_embd,
+            conv_res ? ffn_inp : nullptr);
     cb(cur, "ffn_out", il);
 
-    cur = ggml_add(ctx0, ffn_inp, cur);
+    if (!conv_res) {
+        cur = ggml_add(ctx0, ffn_inp, cur);
+    }
     cb(cur, "l_out", il);
 
     return cur;

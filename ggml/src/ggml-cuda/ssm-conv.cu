@@ -211,11 +211,11 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, g
 
 template<bool split_input>
 static __global__ void ssm_conv_fused_f32(
-        const char * x, const char * w, const char * d, const char * cur, float * out,
+        const char * x, const char * w, const char * d, const char * cur, const char * residual, float * out,
         const int64_t nc, const int64_t channels, const int64_t nt, const int64_t ns, const int64_t heads, const int64_t total,
         const size_t x0, const size_t x1, const size_t x2, const size_t w0, const size_t w1,
         const size_t d0, const size_t d1, const size_t d2, const size_t c0, const size_t c1, const float scale,
-        const int64_t n_snapshots, char * state, const size_t s1, const size_t s2) {
+        const size_t r0, const size_t r1, const int64_t n_snapshots, char * state, const size_t s1, const size_t s2) {
     ggml_cuda_pdl_sync();
     const int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
     if (i >= total) {
@@ -248,7 +248,8 @@ static __global__ void ssm_conv_fused_f32(
         }
         sum += xv*tap;
     }
-    out[i] = (*(const float *) (cur + c*c0 + t*c1) + sum)*scale;
+    const float conv = (*(const float *) (cur + c*c0 + t*c1) + sum)*scale;
+    out[i] = residual ? __fadd_rn(*(const float *) (residual + c*r0 + t*r1), conv) : conv;
 }
 
 void ggml_cuda_op_ssm_conv_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * state) {
@@ -256,16 +257,17 @@ void ggml_cuda_op_ssm_conv_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const ggml_tensor * w = dst->src[1];
     const ggml_tensor * d = dst->src[2];
     const ggml_tensor * cur = dst->src[3];
+    const ggml_tensor * residual = dst->src[4];
     const int64_t total = w->ne[1]*cur->ne[1];
     const int64_t n_snapshots = ggml_get_op_params_i32(dst, 1);
     const float scale = ggml_get_op_params_f32(dst, 0);
     const auto launch = [&](auto split_input) {
         ssm_conv_fused_f32<decltype(split_input)::value><<<(unsigned) ((total + 255)/256), 256, 0, ctx.stream()>>>(
                 (const char *) x->data, (const char *) w->data, d ? (const char *) d->data : nullptr,
-                (const char *) cur->data, (float *) dst->data, w->ne[0], w->ne[1], cur->ne[1]/x->ne[2],
+                (const char *) cur->data, residual ? (const char *) residual->data : nullptr, (float *) dst->data, w->ne[0], w->ne[1], cur->ne[1]/x->ne[2],
                 x->ne[2], d ? d->ne[1] : 1, total, x->nb[0], x->nb[1], x->nb[2], w->nb[0], w->nb[1],
                 d ? d->nb[0] : 0, d ? d->nb[1] : 0, d ? d->nb[2] : 0, cur->nb[0], cur->nb[1], scale,
-                n_snapshots, state ? (char *) state->data : nullptr, state ? state->nb[1] : 0, state ? state->nb[2] : 0);
+                residual ? residual->nb[0] : 0, residual ? residual->nb[1] : 0, n_snapshots, state ? (char *) state->data : nullptr, state ? state->nb[1] : 0, state ? state->nb[2] : 0);
     };
     if (n_snapshots > 0) {
         launch(std::true_type{});

@@ -42,7 +42,7 @@ static __global__ void row_norm_div_f32(const float * x_ptr, float * dst_ptr, co
     }
 }
 
-int ggml_cuda_match_row_norm_div(const ggml_cgraph * cgraph, int i, ggml_cuda_row_norm_div_match & match) {
+int ggml_cuda_match_row_norm_div(const ggml_cgraph * cgraph, int i, ggml_cuda_row_norm_div_match & match, bool check_overlap) {
     if (i + 2 >= cgraph->n_nodes) {
         return 0;
     }
@@ -94,7 +94,7 @@ int ggml_cuda_match_row_norm_div(const ggml_cgraph * cgraph, int i, ggml_cuda_ro
     }
 
     // each thread reads x only at the columns it writes, after the row sum
-    if (!ggml_cuda_elem_overlap_ok(out, x)) {
+    if (check_overlap && !ggml_cuda_elem_overlap_ok(out, x)) {
         return 0;
     }
 

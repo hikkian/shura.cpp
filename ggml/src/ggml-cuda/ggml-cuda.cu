@@ -4423,13 +4423,64 @@ static bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
     return is_ok;
 }
 
-// The long form spans 2*k + 1 nodes. ggml_can_fuse_subgraph() accepts at most
-// 31 nodes, so k <= 15; larger values use the per-operation path.
+static bool ggml_cuda_row_norm_div_enabled() {
+    static const bool enabled = []() { const char * e = getenv("SHURA_INK_ROUTER_NORM"); return !(e && e[0] == '0'); }();
+    return enabled;
+}
+
+static int ggml_cuda_match_topk_norm_div(
+        const ggml_cgraph * cgraph, int start, const std::vector<ggml_op> & topk_ops, int ids_idx,
+        const ggml_cuda_topk_moe_args & args, ggml_cuda_row_norm_div_match & match, bool check_memory) {
+    static const bool enabled = []() { const char * e = getenv("SHURA_INK_TOPK_NORM"); return !(e && e[0] == '0'); }();
+    if (!enabled || !ggml_cuda_row_norm_div_enabled() || !args.sigmoid || args.norm ||
+            ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size != WARP_SIZE) {
+        return 0;
+    }
+
+    const int reshape_idx = start + (int) topk_ops.size();
+    const int sum_idx = reshape_idx + 1;
+    if (sum_idx >= cgraph->n_nodes) {
+        return 0;
+    }
+    const ggml_tensor * ids = cgraph->nodes[ids_idx];
+    const ggml_tensor * raw = cgraph->nodes[reshape_idx - 1];
+    const ggml_tensor * reshape = cgraph->nodes[reshape_idx];
+    if (ids->ne[0] > WARP_SIZE || reshape->op != GGML_OP_RESHAPE || reshape->src[0] != raw ||
+            reshape->ne[0] != ids->ne[0] || !ggml_is_matrix(reshape) || reshape->ne[1] != ids->ne[1]) {
+        return 0;
+    }
+
+    const int norm_count = ggml_cuda_match_row_norm_div(cgraph, sum_idx, match, check_memory);
+    if (!norm_count || match.clamp || match.x != reshape) {
+        return 0;
+    }
+
+    const ggml_tensor * gating = cgraph->nodes[start];
+    if (!ggml_cuda_should_use_topk_moe(gating, match.dst, gating->src[0], ids)) {
+        return 0;
+    }
+
+    std::vector<ggml_op> ops = topk_ops;
+    ops.push_back(GGML_OP_RESHAPE);
+    for (int j = 0; j < norm_count; ++j) {
+        ops.push_back(cgraph->nodes[sum_idx + j]->op);
+    }
+    const int count = (int) ops.size();
+    const int outputs[] = { ids_idx, start + count - 1 };
+    if (!ggml_can_fuse_subgraph(cgraph, start, count, ops.data(), outputs, 2) ||
+            (check_memory && !ggml_cuda_check_fusion_memory_ranges(cgraph, start, count, outputs, 2, /*is_topk_moe=*/true))) {
+        return 0;
+    }
+    return count;
+}
+
+// The reduction spans up to 2*k + 1 nodes, plus REPEAT and GET_ROWS for indexed scales.
 static constexpr int MOE_WEIGHTED_REDUCTION_MAX_EXPERTS = 15;
 
 struct ggml_cuda_moe_weighted_reduction_match {
     const ggml_tensor * experts      = nullptr;
     const ggml_tensor * expert_scale = nullptr;
+    const ggml_tensor * scale_ids    = nullptr;
     const ggml_tensor * weights      = nullptr;
     ggml_tensor *       dst          = nullptr;
     int                 node_count   = 0;
@@ -4439,6 +4490,36 @@ static bool ggml_cuda_match_moe_weighted_reduction(
         const ggml_cgraph * cgraph,
         int node_idx,
         ggml_cuda_moe_weighted_reduction_match & match) {
+    const int start = node_idx;
+    const ggml_tensor * gathered_scale = nullptr;
+    const ggml_tensor * scale_vector = nullptr;
+    const ggml_tensor * scale_ids = nullptr;
+    if (cgraph->nodes[node_idx]->op == GGML_OP_REPEAT) {
+        static const bool enabled = []() { const char * e = getenv("SHURA_INK_MOE_SCALE"); return !(e && e[0] == '0'); }();
+        if (!enabled || node_idx + 2 >= cgraph->n_nodes) {
+            return false;
+        }
+        const ggml_tensor * repeat = cgraph->nodes[node_idx];
+        const ggml_tensor * reshape = repeat->src[0];
+        gathered_scale = cgraph->nodes[node_idx + 1];
+        if (gathered_scale->op != GGML_OP_GET_ROWS || gathered_scale->src[0] != repeat ||
+                reshape->op != GGML_OP_RESHAPE || reshape->ne[0] != 1 || reshape->ne[1] != repeat->ne[1] ||
+                reshape->ne[2] != 1 || reshape->ne[3] != 1 || repeat->ne[0] != 1 || repeat->ne[3] != 1) {
+            return false;
+        }
+        scale_vector = reshape->src[0];
+        if (scale_vector->type != GGML_TYPE_F32 || !ggml_is_vector(scale_vector) || !ggml_is_contiguous(scale_vector)) {
+            return false;
+        }
+        scale_ids = gathered_scale->src[1];
+        if (scale_ids->type != GGML_TYPE_I32 || !ggml_is_matrix(scale_ids) ||
+                scale_ids->nb[0] != sizeof(int32_t) || scale_ids->nb[1] % sizeof(int32_t) != 0) {
+            return false;
+        }
+        node_idx += 2;
+    }
+
+    const int prefix = node_idx - start;
     const ggml_tensor * first = cgraph->nodes[node_idx];
     if (first->op != GGML_OP_MUL || first->type != GGML_TYPE_F32 || !ggml_is_contiguous(first)) {
         return false;
@@ -4494,6 +4575,10 @@ static bool ggml_cuda_match_moe_weighted_reduction(
     }
 
     if (experts == nullptr && !split_mul(first, experts, weights)) {
+        return false;
+    }
+
+    if (gathered_scale && expert_scale != gathered_scale) {
         return false;
     }
 
@@ -4555,15 +4640,24 @@ static bool ggml_cuda_match_moe_weighted_reduction(
     }
 
     const int output_idx = node_idx + node_count - 1;
-    if (!ggml_can_fuse_subgraph(cgraph, node_idx, node_count, ops.data(), &output_idx, 1)) {
+    if (prefix) {
+        ops.insert(ops.begin(), { GGML_OP_REPEAT, GGML_OP_GET_ROWS });
+    }
+    const int count = prefix + node_count;
+    int node_idxs[2 * MOE_WEIGHTED_REDUCTION_MAX_EXPERTS + 3];
+    for (int j = 0; j < count; ++j) {
+        node_idxs[j] = start + j;
+    }
+    if (!ggml_can_fuse_subgraph_ext(cgraph, node_idxs, count, ops.data(), &output_idx, 1)) {
         return false;
     }
 
     match.experts      = experts;
-    match.expert_scale = expert_scale;
+    match.expert_scale = scale_vector ? scale_vector : expert_scale;
+    match.scale_ids    = scale_ids;
     match.weights      = weights;
     match.dst          = cgraph->nodes[output_idx];
-    match.node_count   = node_count;
+    match.node_count   = count;
     return true;
 }
 
@@ -4894,9 +4988,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     // Ported from unslothai/llama.cpp PR #412 (MIT)
     if (node->op == GGML_OP_SUM_ROWS) {
-        static const bool enabled = []() { const char * e = getenv("SHURA_INK_ROUTER_NORM"); return !(e && e[0] == '0'); }();
         ggml_cuda_row_norm_div_match match;
-        const int n = enabled ? ggml_cuda_match_row_norm_div(cgraph, i, match) : 0;
+        const int n = ggml_cuda_row_norm_div_enabled() ? ggml_cuda_match_row_norm_div(cgraph, i, match) : 0;
         if (n > 0) {
             ggml_cuda_op_row_norm_div(*cuda_ctx, match);
             return n - 1;
@@ -4923,13 +5016,14 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
 
-    if (node->op == GGML_OP_MUL) {
+    if (node->op == GGML_OP_MUL ||
+            (node->op == GGML_OP_REPEAT && cuda_ctx->stream_context().concurrent_events.empty())) {
         ggml_cuda_moe_weighted_reduction_match match;
         if (ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
             const int output_idx = i + match.node_count - 1;
             if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, match.node_count, &output_idx, 1)) {
                 ggml_cuda_op_moe_weighted_reduction(
-                    *cuda_ctx, match.experts, match.expert_scale, match.weights, match.dst);
+                    *cuda_ctx, match.experts, match.expert_scale, match.scale_ids, match.weights, match.dst);
                 return match.node_count - 1;
             }
         }
@@ -5011,6 +5105,14 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 ops.insert(ops.end(), { GGML_OP_ARGSORT, GGML_OP_VIEW, GGML_OP_GET_ROWS });
                 out_nodes[0] = i + ops.size() - 2;
                 ids = cgraph->nodes[out_nodes[0]];
+
+                if (cuda_ctx->stream_context().concurrent_events.empty()) {
+                    ggml_cuda_row_norm_div_match norm_div;
+                    if (const int n = ggml_cuda_match_topk_norm_div(cgraph, i, ops, out_nodes[0], args, norm_div, true)) {
+                        ggml_cuda_op_topk_moe(*cuda_ctx, logits, norm_div.dst, ids, nullptr, nullptr, bias, args, &norm_div);
+                        return n - 1;
+                    }
+                }
 
                 if (args.norm) {
                     ops.insert(ops.end(),
@@ -6257,6 +6359,11 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                     params->add_alloc_dep(
                         params->user_data, const_cast<ggml_tensor *>(match.expert_scale), match.dst);
                 }
+                if (match.scale_ids != nullptr) {
+                    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.scale_ids), match.dst);
+                    // The fallback from MUL still reads the gathered scale.
+                    params->add_alloc_dep(params->user_data, cgraph->nodes[i + 1], match.dst);
+                }
                 i += match.node_count - 1;
             }
 
@@ -6295,6 +6402,14 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                             out_nodes[0] = i_probs + 3;
                         }
                         ids = cgraph->nodes[out_nodes[0]];
+
+                        ggml_cuda_row_norm_div_match norm_div;
+                        if (const int n = ggml_cuda_match_topk_norm_div(cgraph, i, ops, out_nodes[0], args, norm_div, false)) {
+                            const int weight_idx = i + n - 1;
+                            add_alloc_deps(i, weight_idx);
+                            i = weight_idx;
+                            continue;
+                        }
 
                         if (args.norm) {
                             ops.insert(ops.end(),

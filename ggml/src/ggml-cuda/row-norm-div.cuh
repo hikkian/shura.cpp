@@ -15,6 +15,6 @@ struct ggml_cuda_row_norm_div_match {
     float out_bias    = 0.0f;
 };
 
-int ggml_cuda_match_row_norm_div(const ggml_cgraph * cgraph, int i, ggml_cuda_row_norm_div_match & match);
+int ggml_cuda_match_row_norm_div(const ggml_cgraph * cgraph, int i, ggml_cuda_row_norm_div_match & match, bool check_overlap = true);
 
 void ggml_cuda_op_row_norm_div(ggml_backend_cuda_context & ctx, const ggml_cuda_row_norm_div_match & match);

@@ -1,6 +1,7 @@
 #include "ggml-cuda/common.cuh"
 #include "ggml.h"
 #include "topk-moe.cuh"
+#include "row-norm-div.cuh"
 
 #include <cmath>
 #include <initializer_list>
@@ -13,6 +14,11 @@ struct topk_moe_config {
     bool delayed_softmax;
     int  n_groups;
     int  n_group_used;
+    bool norm_div;
+    bool norm_out_scale;
+    float norm_sum_scale;
+    float norm_sum_bias;
+    float norm_out_bias;
 };
 
 // Warp-local softmax used for both the pre-top-k logits and the post-top-k delayed path.
@@ -332,6 +338,18 @@ __global__ void topk_moe_cuda(const float *         logits,
         }
     }
 
+    if (config.norm_div) {
+        // For up to one warp of columns, reduce_row_f32 sums by column in the first warp.
+        // Any other warps contribute only zeros.
+        const float sum = warp_reduce_sum<warp_size>(0.0f + output_weights[0]);
+        const float d = __fmaf_rn(config.norm_sum_scale, ggml_cuda_shfl(sum, 0, warp_size), config.norm_sum_bias);
+        if (threadIdx.x < n_expert_used) {
+            const float v = output_weights[0] / d;
+            weights[threadIdx.x] = config.norm_out_scale ? __fmaf_rn(scale_val, v, config.norm_out_bias) : v;
+        }
+        return;
+    }
+
     if (config.with_norm) {
         wt_sum              = warp_reduce_sum<warp_size>(wt_sum);
         wt_sum              = max(wt_sum, clamp_val);
@@ -441,7 +459,8 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
                            const ggml_tensor *             clamp,
                            const ggml_tensor *             scale,
                            const ggml_tensor *             bias,
-                           const ggml_cuda_topk_moe_args & args) {
+                           const ggml_cuda_topk_moe_args & args,
+                           const ggml_cuda_row_norm_div_match * norm_div) {
     GGML_ASSERT(logits->type == GGML_TYPE_F32);
     GGML_ASSERT(weights->type == GGML_TYPE_F32);
     GGML_ASSERT(ids->type == GGML_TYPE_I32);
@@ -454,11 +473,11 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
     int32_t *     ids_d     = (int32_t *) ids->data;
     float *       bias_d    = bias ? (float *) bias->data : nullptr;
 
-    float scale_val = scale ? ggml_get_op_params_f32(scale, 0) : 1.0f;
+    const float scale_val = norm_div ? norm_div->out_scale : (scale ? ggml_get_op_params_f32(scale, 0) : 1.0f);
 
     GGML_ASSERT(ids->nb[1] / ggml_type_size(ids->type) == (size_t) n_experts);
 
-    const int n_expert_used = weights->ne[1];
+    const int n_expert_used = norm_div ? ids->ne[0] : weights->ne[1];
 
     const bool with_norm = clamp != nullptr;
 
@@ -467,13 +486,20 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
         clamp_val = ggml_get_op_params_f32(clamp, 0);
     }
 
-    topk_moe_config config;
+    topk_moe_config config{};
     config.use_sigmoid       = args.sigmoid;
     config.use_sqrt_softplus = args.sqrt_softplus;
     config.with_norm         = with_norm;
     config.delayed_softmax   = args.delayed_softmax;
     config.n_groups          = args.n_groups;
     config.n_group_used      = args.n_group_used;
+    if (norm_div) {
+        config.norm_div       = true;
+        config.norm_out_scale = norm_div->has_scale;
+        config.norm_sum_scale = norm_div->p0;
+        config.norm_sum_bias  = norm_div->p1;
+        config.norm_out_bias  = norm_div->out_bias;
+    }
 
     if (bias) {
         launch_topk_moe_cuda<true>(ctx, logits_d, weights_d, ids_d, bias_d, n_rows, n_experts, n_expert_used, clamp_val,

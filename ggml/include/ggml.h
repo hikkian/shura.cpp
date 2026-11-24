@@ -2366,14 +2366,16 @@ extern "C" {
             struct ggml_tensor  * c);
 
     // x: [n_conv - 1 + tokens_per_seq, channels, sequences], weight: [n_conv, channels]
-    // dynamic: optional [n_conv, heads, tokens], cur and result: [channels, tokens]
+    // dynamic: optional [n_conv, heads, tokens], cur, residual and result: [channels, tokens]
+    // residual is optional and added after scaling.
     GGML_API struct ggml_tensor * ggml_ssm_conv_fused(
             struct ggml_context * ctx,
             struct ggml_tensor  * x,
             struct ggml_tensor  * weight,
             struct ggml_tensor  * dynamic,
             struct ggml_tensor  * cur,
-            float                 scale);
+            float                 scale,
+            struct ggml_tensor  * residual);
 
     // past: [n_conv - 1, channels, sequences]. The flat result holds [channels, tokens]
     // followed by [ (n_conv - 1)*channels, sequences, n_snapshots ], newest slot first.
@@ -2384,7 +2386,8 @@ extern "C" {
             struct ggml_tensor  * dynamic,
             struct ggml_tensor  * cur,
             float                 scale,
-            int64_t               n_snapshots);
+            int64_t               n_snapshots,
+            struct ggml_tensor  * residual);
 
     // F32 with contiguous rows: stacked [n_embd, nb, T] (optional), cur [n_embd, T], query [n_embd, nq].
     // Apply attention over stacked and RMS-normalized cur with scale 1/sqrt(n_embd). Result: [n_embd, nq, T].

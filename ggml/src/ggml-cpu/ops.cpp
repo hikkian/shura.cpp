@@ -10251,6 +10251,7 @@ void ggml_compute_forward_ssm_conv_fused(const ggml_compute_params * params, ggm
     const ggml_tensor * w = dst->src[1];
     const ggml_tensor * d = dst->src[2];
     const ggml_tensor * cur = dst->src[3];
+    const ggml_tensor * residual = dst->src[4];
     const int64_t nc = w->ne[0];
     const int64_t channels = w->ne[1];
     const int64_t n_snapshots = ggml_get_op_params_i32(dst, 1);
@@ -10283,8 +10284,15 @@ void ggml_compute_forward_ssm_conv_fused(const ggml_compute_params * params, ggm
             }
             sum += xv*tap;
         }
-        const float residual = *(const float *) ((const char *) cur->data + c*cur->nb[0] + t*cur->nb[1]);
-        out[i] = (residual + sum)*scale;
+        const float cv = *(const float *) ((const char *) cur->data + c*cur->nb[0] + t*cur->nb[1]);
+        if (residual) {
+            // Round the convolution before adding the residual.
+            const volatile float conv = (cv + sum)*scale;
+            const float r = *(const float *) ((const char *) residual->data + c*residual->nb[0] + t*residual->nb[1]);
+            out[i] = r + conv;
+        } else {
+            out[i] = (cv + sum)*scale;
+        }
     }
 }
 

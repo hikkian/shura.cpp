@@ -5768,7 +5768,9 @@ static struct ggml_tensor * ggml_ssm_conv_fused_impl(
         struct ggml_tensor * dynamic,
         struct ggml_tensor * cur,
         float scale,
-        int64_t n_snapshots) {
+        int64_t n_snapshots,
+        struct ggml_tensor * residual) {
+    GGML_ASSERT(!residual || (residual->type == GGML_TYPE_F32 && ggml_are_same_shape(residual, cur)));
     GGML_ASSERT(x->type == GGML_TYPE_F32 && weight->type == GGML_TYPE_F32 && cur->type == GGML_TYPE_F32);
     GGML_ASSERT(ggml_is_3d(x) && ggml_is_matrix(weight) && ggml_is_matrix(cur));
     const int64_t nc = weight->ne[0];
@@ -5807,6 +5809,7 @@ static struct ggml_tensor * ggml_ssm_conv_fused_impl(
     result->src[1] = weight;
     result->src[2] = dynamic;
     result->src[3] = cur;
+    result->src[4] = residual;
     return result;
 }
 
@@ -5816,8 +5819,9 @@ struct ggml_tensor * ggml_ssm_conv_fused(
         struct ggml_tensor * weight,
         struct ggml_tensor * dynamic,
         struct ggml_tensor * cur,
-        float scale) {
-    return ggml_ssm_conv_fused_impl(ctx, x, weight, dynamic, cur, scale, 0);
+        float scale,
+        struct ggml_tensor * residual) {
+    return ggml_ssm_conv_fused_impl(ctx, x, weight, dynamic, cur, scale, 0, residual);
 }
 
 struct ggml_tensor * ggml_ssm_conv_fused_state(
@@ -5827,9 +5831,10 @@ struct ggml_tensor * ggml_ssm_conv_fused_state(
         struct ggml_tensor * dynamic,
         struct ggml_tensor * cur,
         float scale,
-        int64_t n_snapshots) {
+        int64_t n_snapshots,
+        struct ggml_tensor * residual) {
     GGML_ASSERT(n_snapshots > 0);
-    return ggml_ssm_conv_fused_impl(ctx, past, weight, dynamic, cur, scale, n_snapshots);
+    return ggml_ssm_conv_fused_impl(ctx, past, weight, dynamic, cur, scale, n_snapshots, residual);
 }
 
 // ggml_depth_mix

@@ -5250,19 +5250,27 @@ struct test_ssm_conv : public test_case {
 // GGML_OP_SSM_CONV_FUSED
 struct test_ssm_conv_fused : public test_case {
     const int64_t channels, heads, tokens, seqs;
-    const bool dynamic;
+    const bool dynamic, with_residual;
     ggml_tensor * x = nullptr;
     ggml_tensor * w = nullptr;
     ggml_tensor * d = nullptr;
     ggml_tensor * cur = nullptr;
 
     std::string vars() override {
-        return VARS_TO_STR5(channels, heads, tokens, seqs, dynamic);
+        return VARS_TO_STR6(channels, heads, tokens, seqs, dynamic, with_residual);
     }
 
     bool run_whole_graph() override { return true; }
+    std::string op_desc(ggml_tensor *) override { return ggml_op_name(GGML_OP_SSM_CONV_FUSED); }
 
     double err(const float * a, const float * b, size_t n) override {
+        if (with_residual) {
+            const size_t half = n/2;
+            if (memcmp(a, a + half, half*sizeof(float)) != 0 || memcmp(b, b + half, half*sizeof(float)) != 0) {
+                return INFINITY;
+            }
+            return nmse(a, b, half);
+        }
         const std::vector<float> xv = tensor_to_float(x);
         const std::vector<float> wv = tensor_to_float(w);
         const std::vector<float> dv = d ? tensor_to_float(d) : std::vector<float>();
@@ -5284,8 +5292,8 @@ struct test_ssm_conv_fused : public test_case {
         return std::max(nmse(expected.data(), a, n), nmse(expected.data(), b, n));
     }
 
-    test_ssm_conv_fused(int64_t channels, int64_t heads, int64_t tokens, int64_t seqs, bool dynamic)
-        : channels(channels), heads(heads), tokens(tokens), seqs(seqs), dynamic(dynamic) {}
+    test_ssm_conv_fused(int64_t channels, int64_t heads, int64_t tokens, int64_t seqs, bool dynamic, bool with_residual = false)
+        : channels(channels), heads(heads), tokens(tokens), seqs(seqs), dynamic(dynamic), with_residual(with_residual) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t nc = 4;
@@ -5293,28 +5301,36 @@ struct test_ssm_conv_fused : public test_case {
         w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nc, channels);
         d = dynamic ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, nc, heads, tokens) : nullptr;
         cur = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, channels, tokens);
-        return ggml_ssm_conv_fused(ctx, x, w, d, cur, 1.0f/sqrtf((dynamic ? 2 : 1)*nc + 1));
+        const float scale = 1.0f/sqrtf((dynamic ? 2 : 1)*nc + 1);
+        ggml_tensor * residual = with_residual ? ggml_dup_tensor(ctx, cur) : nullptr;
+        ggml_tensor * fused = ggml_ssm_conv_fused(ctx, x, w, d, cur, scale, residual);
+        if (!with_residual) {
+            return fused;
+        }
+        ggml_tensor * separate = ggml_add(ctx, residual, ggml_ssm_conv_fused(ctx, x, w, d, cur, scale, nullptr));
+        return ggml_concat(ctx, fused, separate, 1);
     }
 };
 
 struct test_ssm_conv_fused_state : public test_case {
     static constexpr int64_t nc = 4, channels = 130;
     const int64_t nt, seqs, rollback;
-    const bool dynamic;
+    const bool dynamic, with_residual;
     struct inputs {
         ggml_tensor * history;
         ggml_tensor * cur;
         ggml_tensor * weight;
         ggml_tensor * taps;
         ggml_tensor * state;
+        ggml_tensor * residual;
     } data;
     std::vector<float> expected, expected_state;
 
-    test_ssm_conv_fused_state(int64_t nt, int64_t seqs, int64_t rollback, bool dynamic)
-        : nt(nt), seqs(seqs), rollback(rollback), dynamic(dynamic) {}
+    test_ssm_conv_fused_state(int64_t nt, int64_t seqs, int64_t rollback, bool dynamic, bool with_residual = false)
+        : nt(nt), seqs(seqs), rollback(rollback), dynamic(dynamic), with_residual(with_residual) {}
 
     std::string op_desc(ggml_tensor *) override { return ggml_op_name(GGML_OP_SSM_CONV_FUSED); }
-    std::string vars() override { return VARS_TO_STR4(nt, seqs, rollback, dynamic); }
+    std::string vars() override { return VARS_TO_STR5(nt, seqs, rollback, dynamic, with_residual); }
     bool run_whole_graph() override { return true; }
 
     ggml_tensor * build(ggml_context * ctx, inputs & in, bool legacy) {
@@ -5326,6 +5342,7 @@ struct test_ssm_conv_fused_state : public test_case {
         in.cur     = ::ggml_new_tensor_2d(ctx, GGML_TYPE_F32, channels, tokens);
         in.weight  = ::ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nc, channels);
         in.taps    = dynamic ? ::ggml_new_tensor_3d(ctx, GGML_TYPE_F32, nc, 2, tokens) : nullptr;
+        in.residual = with_residual ? ggml_dup_tensor(ctx, in.cur) : nullptr;
         in.state   = ::ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width + 2*(nc - 1), cells*(rollback + 1));
 
         ggml_tensor * past = ggml_view_3d(ctx, in.history, nc - 1, channels, seqs,
@@ -5339,7 +5356,10 @@ struct test_ssm_conv_fused_state : public test_case {
         if (legacy) {
             ggml_tensor * x = ggml_transpose(ctx, ggml_reshape_3d(ctx, in.cur, channels, nt, seqs));
             x = ggml_concat(ctx, past, x, 0);
-            out = ggml_ssm_conv_fused(ctx, x, in.weight, in.taps, in.cur, scale);
+            out = ggml_ssm_conv_fused(ctx, x, in.weight, in.taps, in.cur, scale, nullptr);
+            if (in.residual) {
+                out = ggml_add(ctx, in.residual, out);
+            }
             if (rollback == 0) {
                 ggml_tensor * tail = ggml_view_3d(ctx, x, nc - 1, channels, seqs,
                         x->nb[1], x->nb[2], nt*x->nb[0]);
@@ -5355,7 +5375,7 @@ struct test_ssm_conv_fused_state : public test_case {
                 store = ggml_set_rows(ctx, dst, windows, order);
             }
         } else {
-            ggml_tensor * packed = ggml_ssm_conv_fused_state(ctx, past, in.weight, in.taps, in.cur, scale, slots);
+            ggml_tensor * packed = ggml_ssm_conv_fused_state(ctx, past, in.weight, in.taps, in.cur, scale, slots, in.residual);
             const size_t snapshot_row = width*sizeof(float);
             ggml_tensor * tail = ggml_view_3d(ctx, packed, width, seqs, slots,
                     snapshot_row, seqs*snapshot_row, ggml_nbytes(in.cur));
@@ -5391,6 +5411,9 @@ struct test_ssm_conv_fused_state : public test_case {
         ggml_backend_tensor_copy(data.state, reference.state);
         if (dynamic) {
             ggml_backend_tensor_copy(data.taps, reference.taps);
+        }
+        if (with_residual) {
+            ggml_backend_tensor_copy(data.residual, reference.residual);
         }
         GGML_ASSERT(ggml_backend_graph_compute(cpu.get(), graph) == GGML_STATUS_SUCCESS);
         expected = tensor_to_float(out);
@@ -8568,13 +8591,17 @@ struct test_topk_moe : public test_case {
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
+        logits = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        exp_probs_b = bias_probs ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne[0]) : nullptr;
+        return build_router(ctx, false);
+    }
+
+    ggml_tensor * build_router(ggml_context * ctx, bool separate_norm) {
         const int n_expert = ne[0];
         const int n_tokens = ne[1];
         const int n_exp_per_group = n_expert / n_expert_groups;
         const int n_group_used = n_expert_groups / 2;
 
-        logits      = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
-        exp_probs_b = nullptr;
         ggml_tensor * probs            =
             (gating_func == GATING_FUNC_SOFTMAX) ? ggml_soft_max(ctx, logits) :
             (gating_func == GATING_FUNC_SIGMOID) ? ggml_sigmoid(ctx, logits) :
@@ -8582,8 +8609,7 @@ struct test_topk_moe : public test_case {
         ggml_set_name(probs, "probs");
 
         ggml_tensor * selection_probs = probs;
-        if (bias_probs) {
-            exp_probs_b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne[0]);
+        if (exp_probs_b) {
             ggml_set_name(exp_probs_b, "exp_probs_b");
             selection_probs = ggml_add(ctx, probs, exp_probs_b);
             ggml_set_name(selection_probs, "selection_probs");
@@ -8620,6 +8646,9 @@ struct test_topk_moe : public test_case {
         }
 
         if (with_norm) {
+            if (separate_norm) {
+                ggml_set_output(weights);
+            }
             weights = ggml_reshape_2d(ctx, weights, n_expert_used, n_tokens);
             ggml_tensor * weights_sum = ggml_sum_rows(ctx, weights); // [1, n_tokens]
             ggml_set_name(weights_sum, "weights_sum");
@@ -8657,6 +8686,32 @@ struct test_topk_moe : public test_case {
     }
 };
 
+struct test_topk_moe_norm_div : public test_topk_moe {
+    test_topk_moe_norm_div(int64_t n_tokens, int n_used, bool bias, float scale)
+        : test_topk_moe({64, n_tokens, 1, 1}, n_used, true, bias, GATING_FUNC_SIGMOID, scale, 1, true) {}
+
+    std::string op_desc(ggml_tensor *) override { return "TOPK_MOE_NORM_DIV"; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * fused = test_topk_moe::build_graph(ctx);
+        ggml_tensor * fused_ids = selected_experts;
+        ggml_tensor * separate = build_router(ctx, true);
+        selected_experts = fused_ids;
+        weights = ggml_concat(ctx, fused, separate, 2);
+        return weights;
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        if (n == (size_t) ggml_nelements(weights)) {
+            const size_t half = n/2;
+            if (memcmp(a, a + half, half*sizeof(float)) != 0 || memcmp(b, b + half, half*sizeof(float)) != 0) {
+                return INFINITY;
+            }
+        }
+        return nmse(a, b, n);
+    }
+};
+
 struct test_moe_reduce : public test_case {
     const int64_t n_embd;
     const int64_t n_expert_used;
@@ -8664,16 +8719,18 @@ struct test_moe_reduce : public test_case {
     const bool unaligned_experts;
     const bool with_expert_scale;
     const bool interleaved_views_adds;
+    const bool gather_scale;
+    ggml_tensor * ids_storage = nullptr;
 
     test_moe_reduce(
             int64_t n_embd, int64_t n_expert_used, int64_t n_tokens,
-            bool unaligned_experts = false, bool with_expert_scale = false, bool interleaved_views_adds = false) :
+            bool unaligned_experts = false, bool with_expert_scale = false, bool interleaved_views_adds = false, bool gather_scale = false) :
         n_embd(n_embd), n_expert_used(n_expert_used), n_tokens(n_tokens),
         unaligned_experts(unaligned_experts), with_expert_scale(with_expert_scale),
-        interleaved_views_adds(interleaved_views_adds) {}
+        interleaved_views_adds(interleaved_views_adds), gather_scale(gather_scale) {}
 
     std::string vars() override {
-        return VARS_TO_STR6(n_embd, n_expert_used, n_tokens, unaligned_experts, with_expert_scale, interleaved_views_adds);
+        return VARS_TO_STR7(n_embd, n_expert_used, n_tokens, unaligned_experts, with_expert_scale, interleaved_views_adds, gather_scale);
     }
 
     std::string op_desc(ggml_tensor * t) override {
@@ -8683,7 +8740,29 @@ struct test_moe_reduce : public test_case {
 
     bool run_whole_graph() override { return true; }
 
+    void initialize_tensors(ggml_context * ctx) override {
+        test_case::initialize_tensors(ctx);
+        if (ids_storage) {
+            std::vector<int32_t> ids(ggml_nelements(ids_storage));
+            for (size_t i = 0; i < ids.size(); ++i) {
+                ids[i] = (i*13 + 7) % 32;
+            }
+            ggml_backend_tensor_set(ids_storage, ids.data(), 0, ggml_nbytes(ids_storage));
+        }
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        if (gather_scale) {
+            const size_t half = n/2;
+            if (memcmp(a, a + half, half*sizeof(float)) != 0 || memcmp(b, b + half, half*sizeof(float)) != 0) {
+                return INFINITY;
+            }
+        }
+        return nmse(a, b, n);
+    }
+
     ggml_tensor * build_graph(ggml_context * ctx) override {
+        ids_storage = nullptr;
         ggml_tensor * experts;
         if (unaligned_experts) {
             ggml_tensor * storage = ggml_new_tensor_1d(
@@ -8698,6 +8777,22 @@ struct test_moe_reduce : public test_case {
         ggml_tensor * weights = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_expert_used, n_tokens);
         ggml_set_name(weights, "weights");
 
+        if (gather_scale) {
+            ids_storage = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_expert_used + 3, n_tokens);
+            ggml_tensor * ids = ggml_view_2d(ctx, ids_storage, n_expert_used, n_tokens, ids_storage->nb[1], 0);
+            ggml_tensor * scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 32);
+            scale = ggml_reshape_3d(ctx, scale, 1, 32, 1);
+            ggml_build_forward_expand(gf, ids);
+            auto gather = [&]() {
+                return ggml_get_rows(ctx, ggml_repeat_4d(ctx, scale, 1, 32, n_tokens, 1), ids);
+            };
+            ggml_tensor * indexed = reduce(ctx, ggml_mul(ctx, experts, gather()), weights);
+            ggml_tensor * gathered = gather();
+            ggml_set_output(gathered);
+            ggml_tensor * separate = reduce(ctx, ggml_mul(ctx, experts, gathered), weights);
+            return ggml_concat(ctx, indexed, separate, 1);
+        }
+
         ggml_tensor * scaled = experts;
         if (with_expert_scale) {
             ggml_tensor * expert_scale = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_expert_used, n_tokens);
@@ -8706,6 +8801,10 @@ struct test_moe_reduce : public test_case {
             ggml_set_name(scaled, "scaled_experts");
         }
 
+        return reduce(ctx, scaled, weights);
+    }
+
+    ggml_tensor * reduce(ggml_context * ctx, ggml_tensor * scaled, ggml_tensor * weights) {
         ggml_tensor * weighted = ggml_mul(ctx, scaled, weights);
         ggml_set_name(weighted, "weighted_experts");
 
@@ -12761,6 +12860,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+    test_cases.emplace_back(new test_ssm_conv_fused(130, 2, 6, 2, true, true));
+    test_cases.emplace_back(new test_ssm_conv_fused_state(5, 2, 2, false, true));
 
     for (int64_t d_conv : {2, 3, 4, 7, 9}) {
         for (int64_t d_inner: {1024, 1536, 2048}) {
@@ -14623,6 +14724,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_topk_moe({384,  1, 1, 1}, 6, true, true, GATING_FUNC_SIGMOID, scale_w, 1, true));
     }
 
+    test_cases.emplace_back(new test_topk_moe_norm_div(1, 6, true, 0.0f));
+    test_cases.emplace_back(new test_topk_moe_norm_div(257, 8, false, 1.7f));
+
     // Cover the supported boundaries, common k = 8 shapes, interleaved views and adds, and k = 16 fallback.
     test_cases.emplace_back(new test_moe_reduce(63,  2, 17));
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128));
@@ -14630,6 +14734,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_moe_reduce(63,   12, 33, true,  true, true));
     test_cases.emplace_back(new test_moe_reduce(2048, 15, 40, false, true));
     test_cases.emplace_back(new test_moe_reduce(2048, 16, 32, false, true));
+    test_cases.emplace_back(new test_moe_reduce(63, 8, 19, false, true, false, true));
 
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 1, 1));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 16, 1, 1));
