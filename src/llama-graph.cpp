@@ -1638,6 +1638,11 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
             if (embeddings_layer_inp[il]) {
                 GGML_ASSERT(t_layer_inp[il] != nullptr && "layer input tensor is null");
                 ggml_set_output(t_layer_inp[il]);
+                // the allocator frees a view through its source and checks the output flag there:
+                // a layer input that is a view (Inkling: the residual inside the fused convolution) needs its source kept too
+                for (ggml_tensor * src = t_layer_inp[il]->view_src; src != nullptr; src = src->view_src) {
+                    ggml_set_output(src);
+                }
             }
         }
     }
