@@ -703,17 +703,35 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
                     expand_lane(gate, 3);
                 }
             }
+            const int first = ggml_graph_n_nodes(gf);
             cur = build_attn_rel(inp, Qcur, Kcur, Vcur, table, sinks, 1.0f/sqrtf(n_embd_head), il, rows_attn, lanes);
             if (lanes) {
-                const int first = ggml_graph_n_nodes(gf);
                 ggml_build_forward_expand(gf, cur);
-                int i = first;
+                // the attention node may already be in the graph (expanded inside build_attn_rel): find it from cur
+                // breadth-first over all sources (the inverse rotation after attention takes the output as src[1])
+                ggml_tensor * flash = nullptr;
+                {
+                    std::vector<ggml_tensor *> queue = {cur};
+                    for (size_t q = 0; q < queue.size() && q < 64 && !flash; ++q) {
+                        ggml_tensor * t = queue[q];
+                        if (t->op == GGML_OP_FLASH_ATTN_EXT) {
+                            flash = t;
+                            break;
+                        }
+                        for (int k = 0; k < GGML_MAX_SRC; ++k) {
+                            if (t->src[k]) {
+                                queue.push_back(t->src[k]);
+                            }
+                        }
+                    }
+                }
+                GGML_ASSERT(flash && flash->op == GGML_OP_FLASH_ATTN_EXT);
                 const int end = ggml_graph_n_nodes(gf);
-                while (i < end && ggml_graph_node(gf, i)->op != GGML_OP_FLASH_ATTN_EXT) {
+                int i = first;
+                while (i < end && ggml_graph_node(gf, i) != flash) {
                     ++i;
                 }
                 GGML_ASSERT(i < end);
-                auto * flash = ggml_graph_node(gf, i);
                 for (int j = first; j < i; ++j) {
                     auto * node = ggml_graph_node(gf, j);
                     // A cache cast, if present, must follow its SET_ROWS on the same stream.
