@@ -32,7 +32,7 @@ template<int tm>
 static __global__ __launch_bounds__(nvfp4_nwaves*nvfp4_wave_size) void nvfp4_wmma(
         const char * weights, const half * activations,
         const int32_t * ids_dst, const ggml_cuda_mm_id_tile_spec * specs, float * dst,
-        const float * x_scale, int k, int n, int64_t nb01, int64_t nb02, int64_t s1) {
+        const float * x_scale, int k, int n, int64_t nb01, int64_t nb02, int64_t s1, const int skip_empty) {
 #if defined(AMD_WMMA_AVAILABLE) && defined(RDNA3)
     using namespace ggml_cuda_mma;
     using input_tile = tile<16, 8, half2, DATA_LAYOUT_I_MAJOR_MIRRORED>;
@@ -68,6 +68,9 @@ static __global__ __launch_bounds__(nvfp4_nwaves*nvfp4_wave_size) void nvfp4_wmm
     const bool w_valid[2] = { nr < n, nr + b_rows_per_load < n };
     const char * wp[2] = { w_valid[0] ? w + (int64_t) nr*nb01 : nullptr,
                           w_valid[1] ? w + (int64_t) (nr + b_rows_per_load)*nb01 : nullptr };
+    // fragments of this wave whose 16 rows are all past col_high give rows that are never written:
+    // skip their loads and products (same for the whole wave); SHURA_INK_NVFP4_SKIP=0 keeps them
+    const int live_frags = skip_empty ? max(0, min(mi, (spec.col_high - spec.col_low - wm*mi*16 + 15)/16)) : mi;
     output_tile c[mi][2];
     uint4 av[tm/a_rows_per_load];
     uint32_t qv[tn/b_rows_per_load][2];
@@ -130,6 +133,7 @@ static __global__ __launch_bounds__(nvfp4_nwaves*nvfp4_wave_size) void nvfp4_wmm
             // Keep two A fragments live at a time for both tile heights.
 #pragma unroll
             for (int i = 0; i < mi; i += 2) {
+                if (i >= live_frags) break;
                 input_tile at[2];
 #pragma unroll
                 for (int ai = 0; ai < 2; ++ai) load_ldmatrix(at[ai], (const half2 *) &a[(wm*mi + i + ai)*16][kk], stride/2);
@@ -159,7 +163,7 @@ static __global__ __launch_bounds__(nvfp4_nwaves*nvfp4_wave_size) void nvfp4_wmm
         }
     }
 #else
-    GGML_UNUSED_VARS(weights, activations, ids_dst, specs, dst, x_scale, k, n, nb01, nb02, s1);
+    GGML_UNUSED_VARS(weights, activations, ids_dst, specs, dst, x_scale, k, n, nb01, nb02, s1, skip_empty);
 #endif
 }
 #endif
@@ -215,12 +219,13 @@ bool ggml_cuda_mul_mat_id_nvfp4_wmma(ggml_backend_cuda_context & ctx, const ggml
     const dim3 grid(nt, (src0->ne[1] + 127)/128);
     const dim3 block(nvfp4_wave_size, nvfp4_nwaves);
     const float * xs = scale ? (const float *) scale->data : nullptr;
+    static const int skip_empty = []() { const char * e = getenv("SHURA_INK_NVFP4_SKIP"); return !(e && e[0] == '0'); }();
     if (tm == 128) {
         nvfp4_wmma<128><<<grid, block, 0, stream>>>((const char *) src0->data, a.get(), ids_dst.get(), specs.get(),
-            (float *) dst->data, xs, src1->ne[0], src0->ne[1], src0->nb[1], src0->nb[2], dst->nb[1]/sizeof(float));
+            (float *) dst->data, xs, src1->ne[0], src0->ne[1], src0->nb[1], src0->nb[2], dst->nb[1]/sizeof(float), skip_empty);
     } else {
         nvfp4_wmma<64><<<grid, block, 0, stream>>>((const char *) src0->data, a.get(), ids_dst.get(), specs.get(),
-            (float *) dst->data, xs, src1->ne[0], src0->ne[1], src0->nb[1], src0->nb[2], dst->nb[1]/sizeof(float));
+            (float *) dst->data, xs, src1->ne[0], src0->ne[1], src0->nb[1], src0->nb[2], dst->nb[1]/sizeof(float), skip_empty);
     }
     CUDA_CHECK(cudaGetLastError());
     return true;
