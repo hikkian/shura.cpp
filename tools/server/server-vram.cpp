@@ -92,7 +92,9 @@ server_vram::server_vram(const common_params & params, llama_context * ctx, std:
     if (llama_moe_cache_get_info(ctx_, &info) && info.n_groups > 0) {
         // the verify batch of speculative decoding (draft + 1 tokens) must read its experts from the cache, else the cache is
         // silently not used for it; without drafting one token
-        const int64_t n_verify = std::max(1, params.speculative.draft.n_max + 1);
+        const bool drafting = params.speculative.has_dft() || std::any_of(params.speculative.types.begin(), params.speculative.types.end(),
+                [](common_speculative_type t) { return t != COMMON_SPECULATIVE_TYPE_NONE; });
+        const int64_t n_verify = vram_verify_tokens(drafting, params.speculative.draft.n_max);
         min_bytes_ = llama_moe_cache_size_for_tokens(ctx_, n_verify);
         max_bytes_ = llama_moe_cache_size_for_tokens(ctx_, -1);
         geometry_ok_ = min_bytes_ > 0 && max_bytes_ >= min_bytes_;

@@ -75,6 +75,12 @@ struct vram_inputs {
 };
 
 struct vram_cache_geometry;
+
+// SHURA (DMASK1): the tokens whose experts the smallest useful cache must hold: the verify batch of speculative decoding
+// (draft + 1 tokens) when drafting is on, one token otherwise (draft.n_max has a non-zero default even without a draft)
+inline int32_t vram_verify_tokens(bool drafting, int32_t n_max) {
+    return drafting ? std::max<int32_t>(1, n_max + 1) : 1;
+}
 static inline int32_t vram_size_mib(const vram_cache_geometry & g, int32_t chunks);
 
 struct vram_cache_geometry {
