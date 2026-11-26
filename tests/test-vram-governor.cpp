@@ -38,6 +38,13 @@ static sim make(int32_t desk, int32_t buffer = 0) {
 }
 
 int main() {
+    // SHURA (DMASK1): without drafting the smallest cache holds one token, whatever draft.n_max says
+    CHECK(vram_verify_tokens(false, 3) == 1);
+    CHECK(vram_verify_tokens(false, 0) == 1);
+    CHECK(vram_verify_tokens(true, 3) == 4);
+    CHECK(vram_verify_tokens(true, 0) == 1);
+    CHECK(vram_verify_tokens(true, -1) == 1);
+
     // 1. fills the room above reserve + hysteresis on the first poll after READY, then holds
     {
         sim s = make(9000);                   // free 3282 with an empty cache
