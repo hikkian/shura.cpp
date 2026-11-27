@@ -26,6 +26,7 @@
 #include "dequantize.cuh"
 
 #include <climits>
+#include <type_traits>
 
 #if defined(GGML_USE_HIP) && defined(FLASH_ATTN_AVAILABLE)
 namespace {
@@ -60,6 +61,7 @@ struct ink_params {
     float * out;
     size_t mask_stride;
     bool edge;           // SHURA (KVREAD1): see "lonely" keys below
+    bool far;            // SHURA (ATTN-LONG): tiles without a key within the extent read no bias table
     int n_q, n_kv, n_head, extent;
     float scale;
 };
@@ -227,23 +229,47 @@ static __global__ void flash_attn_ink(const ink_params p) {
         }
 
         float tile_max = -INFINITY;
+        // SHURA (ATTN-LONG): at depth almost every tile holds no key within the extent of the relative bias for any query of
+        // the wave. Every score of such a tile takes bias_far, but the per score load of the table (skipped lane by lane) still
+        // cost a fifth of the kernel; those tiles take a copy of the score loop without it (the same values).
+        auto score_tile = [&](auto near_tag) {
+            constexpr bool NEAR = decltype(near_tag)::value;
 #pragma unroll
-        for (int slab = 0; slab < n_key_tiles; ++slab) {
+            for (int slab = 0; slab < n_key_tiles; ++slab) {
 #pragma unroll
-            for (int r = 0; r < wmma_dim/2; ++r) {
-                const int j = slab*wmma_dim + 2*r + lh;
-                const int key = key0 + j;
-                const float mask_val = valid_q && key < kv_end ? __half2float(mask[key]) : -INFINITY;
-                float score = -INFINITY;
-                if (mask_val != -INFINITY) {
-                    const int pk = pos_lds[j];
-                    const uint32_t dist = uint32_t(qpos) - uint32_t(pk);
-                    const float bias = pk >= 0 && qpos >= pk && dist < uint32_t(p.extent) ? bias_row[dist] : bias_far;
-                    score = scores[slab][r]*p.scale + mask_val + bias;
+                for (int r = 0; r < wmma_dim/2; ++r) {
+                    const int j = slab*wmma_dim + 2*r + lh;
+                    const int key = key0 + j;
+                    const float mask_val = valid_q && key < kv_end ? __half2float(mask[key]) : -INFINITY;
+                    float score = -INFINITY;
+                    if (mask_val != -INFINITY) {
+                        const int pk = pos_lds[j];
+                        const uint32_t dist = uint32_t(qpos) - uint32_t(pk);
+                        const float bias = NEAR && pk >= 0 && qpos >= pk && dist < uint32_t(p.extent) ? bias_row[dist] : bias_far;
+                        score = scores[slab][r]*p.scale + mask_val + bias;
+                    }
+                    scores[slab][r] = score;
+                    tile_max = fmaxf(tile_max, score);
                 }
-                scores[slab][r] = score;
-                tile_max = fmaxf(tile_max, score);
             }
+        };
+        bool near = true;
+        if (p.far) {
+            bool near_lane = false;
+#pragma unroll
+            for (int slab = 0; slab < n_key_tiles; ++slab) {
+#pragma unroll
+                for (int r = 0; r < wmma_dim/2; ++r) {
+                    const int pk = pos_lds[slab*wmma_dim + 2*r + lh];
+                    near_lane |= pk >= 0 && qpos >= pk && uint32_t(qpos) - uint32_t(pk) < uint32_t(p.extent);
+                }
+            }
+            near = __any(valid_q && near_lane);
+        }
+        if (near) {
+            score_tile(std::true_type{});
+        } else {
+            score_tile(std::false_type{});
         }
 
         const float other_max = __builtin_bit_cast(float, ink_swap_rows(__builtin_bit_cast(uint32_t, tile_max)));
@@ -441,6 +467,8 @@ void ggml_cuda_flash_attn_ext_ink(ggml_backend_cuda_context & ctx, ggml_tensor *
     p.out = (float *) dst->data;
     static const bool edge = []() { const char * e = getenv("SHURA_INK_FA_EDGE"); return e && e[0] == '1'; }();
     p.edge = edge;
+    static const bool far = []() { const char * e = getenv("SHURA_INK_FA_FAR"); return e && e[0] == '1'; }();
+    p.far = far;
     p.mask_stride = mask->nb[1] / sizeof(half);
     p.n_q = q->ne[1];
     p.n_kv = k->ne[1];
