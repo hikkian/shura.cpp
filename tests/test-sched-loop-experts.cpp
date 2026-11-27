@@ -2,9 +2,13 @@
 // node, the experts that the ids of that node select. The copy callback, like llama_context::sched_copy_experts, uploads only the
 // experts selected by the first node of the split; here it first fills the whole copy with NaN so that an expert it did not upload
 // cannot be right by accident. Two expert stacks A and B are read in the order A B A B A B with different experts in every pass, and the
-// graph is computed twice with other ids. A last node reads the whole stack A with another op (it must see every expert).
+// graph is computed repeatedly with other ids. A last node reads the whole stack A with another op (it must see every expert).
 // Modes: callback "used" / none (full copy) / "refuses" (returns false, full copy), one and several pipeline copies, the expert
-// prefetch of the scheduler off and on (GGML_SCHED_PREFETCH_EXPERTS=3).
+// prefetch of the scheduler off and on (GGML_SCHED_PREFETCH_EXPERTS=3 and 5). The graph is computed six times: a backend that
+// captures graphs replays them from the third compute on, and with 5 slots and 6 expert reads per graph a slot assignment that
+// changed between computes would make a replay read a slot that holds the other stack.
+// F32 and F16 weights: on RDNA3 the F32 MUL_MAT_ID of more than 8 tokens synchronizes the stream (no captured graph), the F16
+// one runs the matrix kernel and is captured and replayed.
 // Every output is compared with the product computed in double. Prints the size of the GPU compute buffer. Skips without a GPU.
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -49,13 +53,13 @@ static bool copy_used(ggml_backend_t backend, const ggml_tensor * src, ggml_tens
 
 enum cb_mode { CB_NONE, CB_USED, CB_REFUSE };
 
-static int run(ggml_backend_t gpu, ggml_backend_t cpu, int n_tokens, cb_mode callback, bool parallel, int prefetch) {
+static int run(ggml_backend_t gpu, ggml_backend_t cpu, ggml_type wtype, int n_tokens, cb_mode callback, bool parallel, int prefetch) {
     ggml_init_params ip = { 256*ggml_tensor_overhead() + ggml_graph_overhead_custom(256, false), nullptr, true };
     ggml_context_ptr wctx(ggml_init(ip)), ctx(ggml_init(ip));
 
     std::vector<ggml_tensor *> w;
     for (int s = 0; s < N_STACK; ++s) {
-        w.push_back(ggml_new_tensor_3d(wctx.get(), GGML_TYPE_F32, K, M, N_EXPERT));
+        w.push_back(ggml_new_tensor_3d(wctx.get(), wtype, K, M, N_EXPERT));
         ggml_format_name(w.back(), "experts%d", s);
     }
     ggml_backend_buffer_ptr wbuf(ggml_backend_alloc_ctx_tensors_from_buft(wctx.get(), ggml_backend_cpu_buffer_type()));
@@ -64,7 +68,14 @@ static int run(ggml_backend_t gpu, ggml_backend_t cpu, int n_tokens, cb_mode cal
     for (int s = 0; s < N_STACK; ++s) {
         wv[s].resize((size_t) K*M*N_EXPERT);
         for (size_t i = 0; i < wv[s].size(); ++i) { wv[s][i] = std::sin(0.001f*(float) ((i + 7919*s) % 100003)) / 16.0f; }
-        ggml_backend_tensor_set(w[s], wv[s].data(), 0, ggml_nbytes(w[s]));
+        if (wtype == GGML_TYPE_F16) { // wv keeps the values the tensor holds
+            std::vector<ggml_fp16_t> h(wv[s].size());
+            ggml_fp32_to_fp16_row(wv[s].data(), h.data(), (int64_t) h.size());
+            ggml_fp16_to_fp32_row(h.data(), wv[s].data(), (int64_t) h.size());
+            ggml_backend_tensor_set(w[s], h.data(), 0, ggml_nbytes(w[s]));
+        } else {
+            ggml_backend_tensor_set(w[s], wv[s].data(), 0, ggml_nbytes(w[s]));
+        }
     }
 
     ggml_tensor * x = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, K, 1, n_tokens);
@@ -82,7 +93,9 @@ static int run(ggml_backend_t gpu, ggml_backend_t cpu, int n_tokens, cb_mode cal
         }
     }
 
-    ggml_tensor * whole = ggml_scale(ctx.get(), w[0], 2.0f); // another reader of the whole stack
+    // another reader of the whole stack
+    const float whole_factor = wtype == GGML_TYPE_F32 ? 2.0f : 1.0f;
+    ggml_tensor * whole = wtype == GGML_TYPE_F32 ? ggml_scale(ctx.get(), w[0], 2.0f) : ggml_cast(ctx.get(), w[0], GGML_TYPE_F32);
     ggml_set_name(whole, "whole-stack0");
     ggml_set_output(whole);
     ggml_build_forward_expand(gf, whole);
@@ -96,7 +109,7 @@ static int run(ggml_backend_t gpu, ggml_backend_t cpu, int n_tokens, cb_mode cal
     if (!ggml_backend_sched_alloc_graph(sched, gf)) { printf("alloc failed\n"); ggml_backend_sched_free(sched); return 1; }
 
     int bad = 0;
-    for (int rep = 0; rep < 2; ++rep) {
+    for (int rep = 0; rep < 6; ++rep) {
         std::vector<float> xv((size_t) K*n_tokens);
         for (size_t i = 0; i < xv.size(); ++i) { xv[i] = std::cos(0.013f*(float) ((i + 31*rep) % 7919)); }
         ggml_backend_tensor_set(x, xv.data(), 0, ggml_nbytes(x));
@@ -127,7 +140,8 @@ static int run(ggml_backend_t gpu, ggml_backend_t cpu, int n_tokens, cb_mode cal
                 }
             }
             const double rel = std::sqrt(num/den);
-            const bool ok = std::isfinite(rel) && rel < 1e-4;
+            // a wrong expert or stack gives an error of the order of 1; the F16 matrix kernel also rounds the vector
+            const bool ok = std::isfinite(rel) && rel < (wtype == GGML_TYPE_F32 ? 1e-4 : 5e-3);
             if (!ok) {
                 printf("  WRONG %s repeat %d: relative error %.3e\n", out[n]->name, rep, rel);
                 ++bad;
@@ -136,14 +150,14 @@ static int run(ggml_backend_t gpu, ggml_backend_t cpu, int n_tokens, cb_mode cal
         std::vector<float> z(ggml_nelements(whole));
         ggml_backend_tensor_get(whole, z.data(), 0, ggml_nbytes(whole));
         size_t n_wrong = 0;
-        for (size_t i = 0; i < z.size(); ++i) { n_wrong += !(z[i] == 2.0f*wv[0][i]); }
+        for (size_t i = 0; i < z.size(); ++i) { n_wrong += !(z[i] == whole_factor*wv[0][i]); }
         if (n_wrong) {
             printf("  WRONG %s repeat %d: %zu of %zu values\n", whole->name, rep, n_wrong, z.size());
             ++bad;
         }
     }
-    printf("tokens %4d prefetch %d callback %d parallel %d: splits %d, GPU compute buffer %.1f MiB (one stack %.1f MiB), callback calls %d, %s\n",
-            n_tokens, prefetch, (int) callback, parallel, ggml_backend_sched_get_n_splits(sched),
+    printf("%s tokens %4d prefetch %d callback %d parallel %d: splits %d, GPU compute buffer %.1f MiB (one stack %.1f MiB), callback calls %d, %s\n",
+            ggml_type_name(wtype), n_tokens, prefetch, (int) callback, parallel, ggml_backend_sched_get_n_splits(sched),
             ggml_backend_sched_get_buffer_size(sched, gpu)/1048576.0, ggml_nbytes(w[0])/1048576.0, n_calls, bad ? "FAIL" : "ok");
     ggml_backend_sched_free(sched);
     return bad != 0;
@@ -155,11 +169,13 @@ int main(void) {
     ggml_backend_ptr gpu(ggml_backend_dev_init(gpu_dev, nullptr));
     ggml_backend_ptr cpu(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
     int bad = 0;
-    for (int n_tokens : { 1, 8, 64, 256 }) {
-        for (int prefetch : { 0, 3 }) {
-            for (cb_mode callback : { CB_USED, CB_NONE, CB_REFUSE }) {
-                for (bool parallel : { false, true }) {
-                    bad += run(gpu.get(), cpu.get(), n_tokens, callback, parallel, prefetch);
+    for (ggml_type wtype : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
+        for (int n_tokens : { 1, 8, 64, 256 }) {
+            for (int prefetch : { 0, 3, 5 }) {
+                for (cb_mode callback : { CB_USED, CB_NONE, CB_REFUSE }) {
+                    for (bool parallel : { false, true }) {
+                        bad += run(gpu.get(), cpu.get(), wtype, n_tokens, callback, parallel, prefetch);
+                    }
                 }
             }
         }
