@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <cstdlib>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -2519,6 +2520,21 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
     return gf;
 }
 
+// SHURA (CKPT1): a partial state of a sliding-window cache holds the cells of the window only. Restored "anywhere" they land on other
+// cell indices than the ones they were read from, the kernels then sum them in another order and the answer is not byte for byte the one
+// of a full read (Inkling 2 Mini, 1202 tokens, window 1024: all 48 positions differ; below the window: none). With
+// SHURA_CKPT_KEEP_CELLS=1 the state carries all cells of the sequence with their indices, and the restore puts them back where they
+// were, when those cells are free.
+static constexpr uint32_t SHURA_CELLS_MAGIC = 0x4c4c4543; // "CELL"
+
+static bool shura_keep_cells(llama_seq_id seq_id, llama_state_seq_flags flags, llama_swa_type swa_type) {
+    if (seq_id == -1 || swa_type == LLAMA_SWA_TYPE_NONE || !(flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+        return false;
+    }
+    const char * value = std::getenv("SHURA_CKPT_KEEP_CELLS");
+    return value != nullptr && value[0] == '1';
+}
+
 void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
@@ -2549,7 +2565,9 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
             add_cell = add_cell && (seq_id == -1 || cells.seq_has(i, seq_id));
 
             // check the cell is not SWA-masked
-            if (add_cell && seq_id != -1) {
+            // SHURA (CKPT1): with the cell indices kept, the cells that already left the window go too: a full read still holds them
+            // until their cells are reused, and without them the answer differs (1202 tokens, window 1024)
+            if (add_cell && seq_id != -1 && !shura_keep_cells(seq_id, flags, swa_type)) {
                 const bool is_masked = llama_hparams::is_masked_swa(n_swa, swa_type, cells.pos_get(i), cells.seq_pos_max(seq_id));
 
                 add_cell = !is_masked;
@@ -2584,6 +2602,15 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
         // skip empty streams
         if (cell_count == 0) {
             continue;
+        }
+
+        if (shura_keep_cells(seq_id, flags, swa_type)) {
+            io.write(&SHURA_CELLS_MAGIC, sizeof(SHURA_CELLS_MAGIC));
+            for (const auto & range : cr.data) {
+                for (uint32_t i = range.first; i < range.second; ++i) {
+                    io.write(&i, sizeof(i));
+                }
+            }
         }
 
         state_write_meta(io, cr, seq_id);
@@ -2649,8 +2676,26 @@ const slot_info_vec_t *   sinfos_in) {
 
         slot_info sinfo;
 
+        slot_info saved; // SHURA (CKPT1): the cells the state was taken from
+        const bool keep = shura_keep_cells(seq_id, flags, swa_type);
+        if (keep) {
+            uint32_t magic = 0;
+            io.read(&magic, sizeof(magic));
+            if (magic != SHURA_CELLS_MAGIC || cell_count > v_cells[strm].size()) {
+                throw std::runtime_error("failed to restore kv cache: the state carries no cell indices");
+            }
+            saved.s0 = strm;
+            saved.s1 = strm;
+            saved.resize(1);
+            saved.strm[0] = strm;
+            saved.idxs[0].resize(cell_count);
+            for (uint32_t i = 0; i < cell_count; ++i) {
+                io.read(&saved.idxs[0][i], sizeof(uint32_t));
+            }
+        }
+
         bool res = true;
-        res = res && state_read_meta(io, strm, cell_count, sinfo, seq_id, sinfos_in ? &(*sinfos_in)[s] : nullptr);
+        res = res && state_read_meta(io, strm, cell_count, sinfo, seq_id, sinfos_in ? &(*sinfos_in)[s] : nullptr, keep ? &saved : nullptr);
         res = res && vmm_ensure(v_cells[strm].used_max_p1());   // SHURA (PERF262): the restored cells are mapped before their data is read
 
         try {
@@ -2804,7 +2849,7 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
     }
 }
 
-bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, slot_info & sinfo, llama_seq_id dest_seq_id, const slot_info * sinfo_in) {
+bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, slot_info & sinfo, llama_seq_id dest_seq_id, const slot_info * sinfo_in, const slot_info * saved) {
     auto & cells = v_cells[strm];
     auto & head  = v_heads[strm];
 
@@ -2893,7 +2938,13 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
                 }
             }
         } else {
-            sinfo = find_slot(ubatch, false);
+            // SHURA (CKPT1): back into the cells of the save when all of them are free (another sequence may use them), else anywhere
+            bool back = saved != nullptr;
+            for (uint32_t i = 0; back && i < cell_count; ++i) {
+                const uint32_t idx = saved->idxs[0][i];
+                back = idx < cells.size() && cells.is_empty(idx);
+            }
+            sinfo = back ? *saved : find_slot(ubatch, false);
             if (sinfo.empty()) {
                 LLAMA_LOG_ERROR("%s: failed to find %d available cells in kv cache\n", __func__,  cell_count);
                 return false;
@@ -2904,6 +2955,18 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
         //       only ext.tok and the M-RoPE 2D position round-trip through it
         //       see: https://github.com/ggml-org/llama.cpp/pull/16825#issuecomment-3460868350
         apply_ubatch(sinfo, ubatch);
+
+        // SHURA (CKPT1): the next batch goes after the newest position, as it would have without the restore (the window wraps
+        // around, so that cell need not be the last one in index order)
+        if (saved != nullptr && sinfo.idxs[0] == saved->idxs[0]) {
+            uint32_t newest = 0;
+            for (uint32_t i = 1; i < cell_count; ++i) {
+                if (ubatch.pos[i] > ubatch.pos[newest]) {
+                    newest = i;
+                }
+            }
+            head = sinfo.idxs[0][newest] + 1;
+        }
 
         // apply_ubatch() takes the 2D position from the ubatch, and that ubatch is built with this
         // cache's own n_pos_per_embd. a cache that does not use M-RoPE itself but mirrors one that
