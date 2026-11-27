@@ -300,6 +300,7 @@ static __global__ void flash_attn_ink(const ink_params p) {
         // the lonely keys of this query: this lane saw one key parity, the partner lane the other; most tiles have none
         const uint32_t their_mask = p.edge ? ink_swap_rows(lone_mask) : 0;
         const uint32_t todo = lone_mask | their_mask;
+        // todo must be the same on both lanes of a pair (their_mask is lone_mask swapped), or the permlane below reads an inactive lane
         if (todo) {   // static indices: a dynamic one would move lone[][] out of the registers
 #pragma unroll
             for (int bit = 0; bit < n_key_tiles*(wmma_dim/4); ++bit) {
@@ -320,7 +321,8 @@ static __global__ void flash_attn_ink(const ink_params p) {
                         for (int d = 0; d < n_dim_tiles; ++d) {
 #pragma unroll
                             for (int r = 0; r < wmma_dim/2; ++r) {
-                                out[d][r] += w*(float) v_lds[(d*wmma_dim + 2*r + lh)*v_stride + slab*wmma_dim + e];
+                                // fused on purpose: the rounding must not depend on what the compiler contracts
+                                out[d][r] = __builtin_fmaf(w, (float) v_lds[(d*wmma_dim + 2*r + lh)*v_stride + slab*wmma_dim + e], out[d][r]);
                             }
                         }
                     }

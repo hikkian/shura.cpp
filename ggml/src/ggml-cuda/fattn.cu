@@ -702,7 +702,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         }
         static const bool rel_mma_enabled = []() {
             const char * e = getenv("SHURA_INK_FA_MMA");   // INK5b: on by default, =0 switches back to the tile kernel
-            return !e || strcmp(e, "0") != 0;
+            // SHURA (KVREAD1): this kernel lets closed keys reach the output (see fattn-ink.cu); with SHURA_INK_FA_EDGE=1 the
+            // shapes the INK kernel does not take go to the tile kernel
+            const char * edge = getenv("SHURA_INK_FA_EDGE");
+            return (!e || strcmp(e, "0") != 0) && !(edge && edge[0] == '1');
         }();
         if (rel_mma_enabled && (amd_wmma_available(cc) || turing_mma_available(cc)) &&
                 Q->ne[0] == 128 && Q->ne[1] >= 64 && K->ne[1] % FATTN_KQ_STRIDE == 0) {
