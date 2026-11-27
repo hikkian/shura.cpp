@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -429,6 +430,17 @@ static bool common_reasoning_budget_brake_fires(const common_reasoning_budget_ct
     return (z_top - z_end) / t <= ctx->opts.brake_margin;
 }
 
+// SHURA (EFFORT-OFF): with SHURA_THINK_ZERO_ONCE=1 a budget of 0 means "no thinking": after the first block was closed at once, the
+// start tag is banned. Without it a model that wants to think opens an empty block again and again until the output limit
+// (Inkling 2 Mini: 40 of 80 plain questions). Only for a start tag of a single token; anything longer is left as before.
+static bool common_reasoning_budget_off_once(const common_reasoning_budget_ctx * ctx) {
+    if (ctx->budget != 0 || ctx->opts.shadow || ctx->start_matcher.seqs.size() != 1 || ctx->start_matcher.seqs[0].size() != 1) {
+        return false;
+    }
+    const char * value = std::getenv("SHURA_THINK_ZERO_ONCE");
+    return value != nullptr && value[0] == '1';
+}
+
 static void common_reasoning_budget_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) {
     auto * ctx = (common_reasoning_budget_ctx *) smpl->ctx;
 
@@ -454,6 +466,17 @@ static void common_reasoning_budget_apply(struct llama_sampler * smpl, llama_tok
                 if (cur_p->data[i].id != end0) {
                     cur_p->data[i].logit = -INFINITY;
                 }
+            }
+        }
+        return;
+    }
+
+    if (ctx->state == REASONING_BUDGET_DONE && common_reasoning_budget_off_once(ctx)) {
+        // SHURA (EFFORT-OFF): the block of a zero budget has been closed; a second one is not opened
+        const llama_token start = ctx->start_matcher.seqs[0][0];
+        for (size_t i = 0; i < cur_p->size; i++) {
+            if (cur_p->data[i].id == start) {
+                cur_p->data[i].logit = -INFINITY;
             }
         }
         return;

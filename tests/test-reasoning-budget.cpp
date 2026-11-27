@@ -188,6 +188,47 @@ static void test_reasoning_budget_clone_mid_forcing() {
     llama_sampler_free(sampler);
 }
 
+// SHURA (EFFORT-OFF): the logit of the start tag after the first block of a budget was closed
+static bool start_banned_after_first_block(int32_t budget) {
+    const std::vector<llama_token> start  = {100};
+    const std::vector<llama_token> end    = {101};
+    const std::vector<llama_token> forced = {101};
+
+    auto * sampler = common_reasoning_budget_init(nullptr, {start}, {end}, forced, budget, REASONING_BUDGET_IDLE);
+    llama_sampler_accept(sampler, 100);
+    llama_sampler_accept(sampler, 101); // the block is closed: DONE
+
+    std::vector<llama_token_data> data = { {100, 5.0f, 0.0f}, {101, 1.0f, 0.0f}, {102, 2.0f, 0.0f} };
+    llama_token_data_array cur_p = { data.data(), data.size(), -1, false };
+    llama_sampler_apply(sampler, &cur_p);
+    GGML_ASSERT(std::isfinite(data[1].logit) && std::isfinite(data[2].logit) && "only the start tag may be banned");
+    const bool banned = !std::isfinite(data[0].logit);
+
+    llama_sampler_free(sampler);
+    return banned;
+}
+
+static void test_reasoning_budget_zero_once() {
+#ifdef _WIN32
+    _putenv_s("SHURA_THINK_ZERO_ONCE", "");
+#else
+    unsetenv("SHURA_THINK_ZERO_ONCE");
+#endif
+    GGML_ASSERT(!start_banned_after_first_block(0) && "without the switch nothing changes");
+#ifdef _WIN32
+    _putenv_s("SHURA_THINK_ZERO_ONCE", "1");
+#else
+    setenv("SHURA_THINK_ZERO_ONCE", "1", 1);
+#endif
+    GGML_ASSERT(start_banned_after_first_block(0) && "a zero budget must not open a second block");
+    GGML_ASSERT(!start_banned_after_first_block(5) && "a positive budget keeps the upstream behaviour");
+#ifdef _WIN32
+    _putenv_s("SHURA_THINK_ZERO_ONCE", "");
+#else
+    unsetenv("SHURA_THINK_ZERO_ONCE");
+#endif
+}
+
 static void test_reasoning_budget_force_manual() {
     const std::vector<llama_token> start  = {100};
     const std::vector<llama_token> end    = {101};
@@ -511,8 +552,9 @@ int main(void) {
     test_reasoning_budget_clone_mid_forcing();
     test_reasoning_budget_force_manual();
     test_reasoning_budget_end_match();
+    test_reasoning_budget_zero_once();
 
-    printf("OK (12 tests passed)\n");
+    printf("OK (13 tests passed)\n");
 
     printf("Testing UTF-8 boundary detection... ");
     test_utf8_boundary_detection();
