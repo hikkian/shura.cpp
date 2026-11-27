@@ -59,6 +59,7 @@ struct ink_params {
     const uint8_t * visibility;
     float * out;
     size_t mask_stride;
+    bool edge;           // SHURA (KVREAD1): see "lonely" keys below
     int n_q, n_kv, n_head, extent;
     float scale;
 };
@@ -251,15 +252,31 @@ static __global__ void flash_attn_ink(const ink_params p) {
         m = m_new;
         float sum = 0.0f;
         ink_f16x16 p_frag[n_key_tiles];
+        // SHURA (KVREAD1): keys j and j^2 share a dword of the V and P fragments, and the f16 matrix instruction of RDNA3 rounds
+        // such a pair differently when one weight is zero and that key's V is not: a closed key (a later token of the batch, an
+        // empty cell, a cell outside the window or of another sequence) reached the output through the V of its open partner's
+        // pair. A pair of two closed keys is exact. So an open key whose partner is closed (a "lonely" key: at most two per query
+        // at the causal edge and two at the window edge) gets zero weight here and its p*V is added in f32 after the matrix pass.
+        // lone: the weight, negative when the open key is the second of the pair
+        float lone[n_key_tiles][wmma_dim/4];
+        uint32_t lone_mask = 0;   // bit slab*(wmma_dim/4) + i: this lane has a non-zero lonely weight there
 #pragma unroll
         for (int slab = 0; slab < n_key_tiles; ++slab) {
             ink_u32x8 packed;
 #pragma unroll
             for (int i = 0; i < wmma_dim/4; ++i) {
                 const float s0 = scores[slab][2*i], s1 = scores[slab][2*i + 1];
-                const float p0 = s0 == -INFINITY ? 0.0f : __expf(s0 - m_new);
-                const float p1 = s1 == -INFINITY ? 0.0f : __expf(s1 - m_new);
+                float p0 = s0 == -INFINITY ? 0.0f : __expf(s0 - m_new);
+                float p1 = s1 == -INFINITY ? 0.0f : __expf(s1 - m_new);
                 sum += p0 + p1;
+                lone[slab][i] = 0.0f;
+                if (p.edge && (s0 == -INFINITY) != (s1 == -INFINITY)) {
+                    // the weight rounded to f16, as the matrix pass would use it
+                    lone[slab][i] = s0 == -INFINITY ? -(float) (_Float16) p1 : (float) (_Float16) p0;
+                    lone_mask |= uint32_t(lone[slab][i] != 0.0f) << (slab*(wmma_dim/4) + i);
+                    p0 = 0.0f;
+                    p1 = 0.0f;
+                }
                 const uint32_t local = ink_pack(p0, p1);
                 const uint32_t other = ink_swap_rows(local);
                 packed[i]             = lh ? other : local;
@@ -277,6 +294,37 @@ static __global__ void flash_attn_ink(const ink_params p) {
             for (int slab = 0; slab < n_key_tiles; ++slab) {
                 const auto v_frag = *reinterpret_cast<const ink_lds_f16x16 *>(v_lds + (d*wmma_dim + lc)*v_stride + slab*wmma_dim);
                 out[d] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(v_frag, p_frag[slab], out[d]);
+            }
+        }
+
+        // the lonely keys of this query: this lane saw one key parity, the partner lane the other; most tiles have none
+        const uint32_t their_mask = p.edge ? ink_swap_rows(lone_mask) : 0;
+        const uint32_t todo = lone_mask | their_mask;
+        if (todo) {   // static indices: a dynamic one would move lone[][] out of the registers
+#pragma unroll
+            for (int bit = 0; bit < n_key_tiles*(wmma_dim/4); ++bit) {
+                if (!((todo >> bit) & 1u)) {
+                    continue;
+                }
+                const int slab = bit/(wmma_dim/4), i = bit%(wmma_dim/4);
+                const float mine = lone[slab][i];
+                const float theirs = __builtin_bit_cast(float, ink_swap_rows(__builtin_bit_cast(uint32_t, mine)));
+#pragma unroll
+                for (int side = 0; side < 2; ++side) {
+                    const float x = side ? theirs : mine;
+                    if (x != 0.0f) {
+                        // element of the key in the fragments: [even keys | odd keys], in pairs j, j^2
+                        const int e = (wmma_dim/2)*(side ? lh ^ 1 : lh) + 2*i + (x < 0.0f);
+                        const float w = fabsf(x);
+#pragma unroll
+                        for (int d = 0; d < n_dim_tiles; ++d) {
+#pragma unroll
+                            for (int r = 0; r < wmma_dim/2; ++r) {
+                                out[d][r] += w*(float) v_lds[(d*wmma_dim + 2*r + lh)*v_stride + slab*wmma_dim + e];
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -389,6 +437,8 @@ void ggml_cuda_flash_attn_ext_ink(ggml_backend_cuda_context & ctx, ggml_tensor *
     p.kv_max = kv_max.ptr;
     p.visibility = visibility.ptr;
     p.out = (float *) dst->data;
+    static const bool edge = []() { const char * e = getenv("SHURA_INK_FA_EDGE"); return e && e[0] == '1'; }();
+    p.edge = edge;
     p.mask_stride = mask->nb[1] / sizeof(half);
     p.n_q = q->ne[1];
     p.n_kv = k->ne[1];
