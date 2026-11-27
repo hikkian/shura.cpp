@@ -139,6 +139,14 @@ struct llama_memory_i {
     // if data == true, the data buffers will also be cleared together with the metadata
     virtual void clear(bool data) = 0;
 
+    // SHURA (STATELEAK1): zero the data of cells emptied since the last call; the caller synchronizes before and after.
+    // Why: with the batched WMMA attention of Inkling (bias inside flash attention) the V rows of cells that hold nothing for the
+    // batch reach the output, so an answer depended on what earlier requests left in freed cells. The cause is not found: the same
+    // kernels are not causal within groups of four queries (a later token of the batch changes earlier rows), while the matrix
+    // instruction itself is neutral to a zero weight. Zeroing removes the dependence on earlier requests only (KVREAD1)
+    virtual bool has_removed_cells() const { return false; }
+    virtual void zero_removed_cells() {}
+
     virtual bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) = 0;
     virtual void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) = 0;
     virtual void seq_keep(llama_seq_id seq_id) = 0;

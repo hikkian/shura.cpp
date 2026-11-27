@@ -67,6 +67,9 @@ public:
 
     void clear(bool data) override;
 
+    bool has_removed_cells() const override { return kv_base->has_removed_cells() || kv_swa->has_removed_cells(); }
+    void zero_removed_cells() override { kv_base->zero_removed_cells(); kv_swa->zero_removed_cells(); }
+
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
     void seq_keep(llama_seq_id seq_id)                                                          override;

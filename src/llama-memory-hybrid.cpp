@@ -136,6 +136,14 @@ bool llama_memory_hybrid::get_can_shift() const {
     return mem_attn->get_can_shift();
 }
 
+bool llama_memory_hybrid::has_removed_cells() const {
+    return mem_attn->has_removed_cells();
+}
+
+void llama_memory_hybrid::zero_removed_cells() {
+    mem_attn->zero_removed_cells();
+}
+
 void llama_memory_hybrid::clear(bool data) {
     mem_attn->clear(data);
     mem_recr->clear(data);

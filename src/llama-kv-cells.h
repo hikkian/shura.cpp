@@ -78,6 +78,10 @@ public:
     using seq_set_t = std::bitset<LLAMA_MAX_SEQ>;
 
     void reset() {
+        if (!used.empty()) {
+            mark_removed(used_min(), used_max_p1());
+        }
+
         for (uint32_t i = 0; i < pos.size(); ++i) {
             pos[i]   = -1;
             ext[i].reset();
@@ -105,6 +109,18 @@ public:
 
     uint32_t size() const {
         return pos.size();
+    }
+
+    // SHURA (STATELEAK1): the range of cells that held data and were emptied since the last take_removed()
+    bool has_removed() const {
+        return removed_lo < removed_hi;
+    }
+
+    std::pair<uint32_t, uint32_t> take_removed() {
+        const std::pair<uint32_t, uint32_t> res = { removed_lo, std::min<uint32_t>(removed_hi, size()) };
+        removed_lo = UINT32_MAX;
+        removed_hi = 0;
+        return res;
     }
 
     void resize(uint32_t n) {
@@ -220,6 +236,7 @@ public:
 
             if (pos[idx] != -1 && other.pos[j] == -1) {
                 used.erase(i + j);
+                mark_removed(i + j, i + j + 1);
             }
 
             if (pos[idx] != -1) {
@@ -251,6 +268,7 @@ public:
 
             if (pos[idx] != -1 && other.pos[j] == -1) {
                 used.erase(idx);
+                mark_removed(idx, idx + 1);
             }
 
             if (pos[idx] != -1) {
@@ -282,6 +300,7 @@ public:
         shift[i] = 0;
 
         used.erase(i);
+        mark_removed(i, i + 1);
     }
 
     // note: call only if the cell has seq_id
@@ -301,6 +320,7 @@ public:
             shift[i] = 0;
 
             used.erase(i);
+            mark_removed(i, i + 1);
 
             return true;
         }
@@ -352,6 +372,7 @@ public:
             shift[i] = 0;
 
             used.erase(i);
+            mark_removed(i, i + 1);
 
             return true;
         }
@@ -585,6 +606,7 @@ public:
             shift[i] = 0;
 
             used.erase(i);
+            mark_removed(i, i + 1);
 
             return true;
         }
@@ -614,6 +636,14 @@ public:
     }
 
 private:
+    void mark_removed(uint32_t lo, uint32_t hi) {
+        removed_lo = std::min(removed_lo, lo);
+        removed_hi = std::max(removed_hi, hi);
+    }
+
+    uint32_t removed_lo = UINT32_MAX;
+    uint32_t removed_hi = 0;
+
     bool has_shift = false;
 
     // set of indices of used cells (i.e. pos[i] != -1, allowed to not have any seq_id)

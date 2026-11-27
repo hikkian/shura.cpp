@@ -1881,6 +1881,17 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         ret = GGML_STATUS_FAILED;
         return nullptr;
     }
+    // SHURA (STATELEAK1): before a batch of more than 8 tokens, zero the cells that earlier requests or rollbacks freed (see
+    // llama_memory_i::zero_removed_cells). Zeroing before batches of up to 8 tokens only did not remove the dependence, zeroing
+    // before larger ones only did. SHURA_KV_ZERO_REMOVED=0 turns it off
+    static const bool zero_removed = []() { const char * e = getenv("SHURA_KV_ZERO_REMOVED"); return !(e && e[0] == '0'); }();
+    if (zero_removed && mctx && ubatch.n_tokens > 8 && memory && memory->has_removed_cells()) {
+        synchronize();
+        const int64_t t_zero = ggml_time_us();
+        memory->zero_removed_cells();
+        synchronize();
+        LLAMA_LOG_DEBUG("%s: zeroed freed KV cells in %.2f ms\n", __func__, (ggml_time_us() - t_zero)/1000.0);
+    }
     // SHURA (PERF262): the KV may have shrunk the expert cache inside apply() to map its next step
     if (moe_cache && cparams.moe_cache_resizable && moe_cache->generation() != moe_gen_reserved && !moe_reserve_after_resize()) {
         LLAMA_LOG_ERROR("%s: no compute buffers for any size of the MoE cache\n", __func__);

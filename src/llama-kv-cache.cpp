@@ -470,6 +470,51 @@ void llama_kv_cache::clear(bool data) {
     }
 }
 
+bool llama_kv_cache::has_removed_cells() const {
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        if (v_cells[s].has_removed()) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+void llama_kv_cache::zero_removed_cells() {
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        auto & cells = v_cells[s];
+        const auto [lo, hi] = cells.take_removed();
+
+        // a cache that shares the cells of another one has no data of its own
+        if (other) {
+            continue;
+        }
+
+        for (uint32_t i = lo; i < hi;) {
+            if (!cells.is_empty(i)) {
+                ++i;
+                continue;
+            }
+
+            uint32_t j = i + 1;
+            while (j < hi && cells.is_empty(j)) {
+                ++j;
+            }
+
+            // a transposed V (no flash attention) has no row per cell
+            for (const auto & layer : layers) {
+                for (ggml_tensor * t : { layer.k, v_trans ? nullptr : layer.v }) {
+                    if (t) {
+                        ggml_backend_tensor_memset(t, 0, s*t->nb[2] + i*t->nb[1], (j - i)*t->nb[1]);
+                    }
+                }
+            }
+
+            i = j;
+        }
+    }
+}
+
 bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
