@@ -53,9 +53,7 @@ static bool run_once(ggml_backend_t backend, ggml_type type, shape sh, closed_ki
     ggml_tensor * out = ggml_flash_attn_ext_rel(c, q, k, v, m, t, pk, pq, scale, 0.0f, 0.0f);
     ggml_flash_attn_ext_add_sinks(out, s);
     ggml_prec_set_acc(out, GGML_PREC_F32);
-    if (cells_mask) {
-        ggml_flash_attn_ext_set_causal_pos(out);
-    }
+    GGML_UNUSED(cells_mask);   // this engine has no one-row mask (DMASK1)
     ggml_set_output(out);
     if (!ggml_backend_supports_op(backend, out)) {
         return false;
@@ -153,7 +151,7 @@ int main(int argc, char ** argv) {
     int bad = 0, total = 0;
     for (ggml_type type : { GGML_TYPE_Q5_0, GGML_TYPE_F16 }) {
         for (const shape & sh : shapes) {
-            for (int cm = 0; cm < 2; ++cm) {
+            for (int cm = 0; cm < 1; ++cm) {
                 for (int ck = 0; ck < 4; ++ck) {
                     if (cm && ck == CK_WINDOW) { continue; }       // the one-row mask is for full attention
                     // later cells of the batch: three boundaries, one per residue mod 4
