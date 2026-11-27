@@ -1198,6 +1198,9 @@ struct ggml_backend_sched_split {
     struct ggml_tensor ** own_copies;
     // graph view of this split
     struct ggml_cgraph graph;
+    // SHURA: the prefetch slot the experts of this split were read from at the last compute, NULL: the copy of the split.
+    // A backend may replay a captured graph while graph.uid is unchanged, without comparing data pointers.
+    const void * prefetch_data;
 };
 
 struct ggml_backend_sched {
@@ -2162,6 +2165,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
     // set ids for all splits
     for (int i = 0; i < sched->n_splits; ++i) {
         sched->splits[i].graph.uid = ggml_graph_next_uid();
+        sched->splits[i].prefetch_data = NULL;
     }
 }
 
@@ -2445,6 +2449,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
     int prev_backend_id = -1;
 
+    // SHURA: every evaluation of a graph assigns the same slot to the same split, so its captured graph can be replayed
+    sched->prefetch_cur = 0;
+
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
         struct ggml_backend_sched_split * split = &splits[split_id];
         int split_backend_id = split->backend_id;
@@ -2516,6 +2523,13 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 }
                 ggml_backend_sched_copy_input(sched, split, input);
             }
+        }
+
+        // SHURA: a split that reads other memory than at its last compute must not be replayed from a captured graph
+        const void * prefetch_data = split_prefetch_slot != -1 ? prefetch_input_cpy->data : NULL;
+        if (prefetch_data != split->prefetch_data) {
+            split->prefetch_data = prefetch_data;
+            split->graph.uid = ggml_graph_next_uid();
         }
 
         if (!sched->callback_eval) {
