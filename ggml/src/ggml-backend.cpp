@@ -2264,6 +2264,29 @@ static bool ggml_backend_sched_prefetch_init(ggml_backend_sched_t sched, ggml_ba
     return true;
 }
 
+// SHURA: zero the bytes between the end of a tensor in a prefetch slot and its allocation size on the split backend
+static void ggml_backend_sched_prefetch_clear_padding(ggml_backend_sched_t sched, ggml_backend_t split_backend, const struct ggml_tensor * tensor) {
+    static const uint8_t zeros[8192] = {0};
+    const size_t nbytes = ggml_nbytes(tensor);
+    const size_t alloc  = ggml_backend_buft_get_alloc_size(ggml_backend_get_default_buffer_type(split_backend), tensor);
+    if (alloc <= nbytes) {
+        return;
+    }
+    GGML_ASSERT(alloc - nbytes <= sizeof(zeros));
+    struct ggml_tensor tail = *tensor; // a byte view of the padding, in the same buffer
+    tail.type     = GGML_TYPE_I8;
+    tail.ne[0]    = (int64_t) (alloc - nbytes);
+    tail.nb[0]    = 1;
+    for (int i = 1; i < GGML_MAX_DIMS; ++i) {
+        tail.ne[i] = 1;
+        tail.nb[i] = alloc - nbytes;
+    }
+    tail.data     = (char *) tensor->data + nbytes;
+    tail.view_src = NULL;
+    tail.extra    = NULL;
+    ggml_backend_tensor_set_async(sched->prefetch_backend, &tail, zeros, 0, alloc - nbytes);
+}
+
 static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, struct ggml_tensor * input) {
     const int split_backend_id = split->backend_id;
     ggml_backend_t split_backend = sched->backends[split_backend_id];
@@ -2443,6 +2466,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                             input_cpy->buffer = sched->prefetch_slots[slot];
                             input_cpy->data   = ggml_backend_buffer_get_base(sched->prefetch_slots[slot]);
                             ggml_backend_tensor_set_async(sched->prefetch_backend, input_cpy, input->data, 0, ggml_nbytes(input));
+                            // the slot is reused: the padding past a quantized tensor (read by some kernels) would hold the bytes
+                            // of the tensor that was in it before
+                            ggml_backend_sched_prefetch_clear_padding(sched, split_backend, input_cpy);
                             ggml_backend_event_record(sched->prefetch_ready[slot], sched->prefetch_backend);
                             ggml_backend_event_wait(split_backend, sched->prefetch_ready[slot]);
                             split_prefetch_slot = slot;
