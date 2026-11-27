@@ -2186,28 +2186,9 @@ static void ggml_backend_sched_prefetch_disable(ggml_backend_sched_t sched, ggml
     }
 }
 
-// slots are sized once for the largest offloaded expert tensor in the current graph so that they never need to grow mid-eval
-static size_t ggml_backend_sched_prefetch_max_size(ggml_backend_sched_t sched) {
-    size_t max_size = 0;
-    for (int split_id = 0; split_id < sched->n_splits; split_id++) {
-        struct ggml_backend_sched_split * split = &sched->splits[split_id];
-        if (split->graph.n_nodes == 0 || split->graph.nodes[0]->op != GGML_OP_MUL_MAT_ID) {
-            continue;
-        }
-        for (int input_id = 0; input_id < split->n_inputs; input_id++) {
-            const ggml_tensor * input = split->inputs[input_id];
-            if (input->buffer &&
-                ggml_backend_buffer_get_usage(input->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
-                ggml_backend_buffer_is_host(input->buffer)) {
-                // REBASE1 review: the allocation size (CUDA/HIP pad quantized rows for MMQ), as the regular copy of the input gets
-                max_size = std::max(max_size, ggml_backend_buft_get_alloc_size(ggml_backend_get_default_buffer_type(sched->backends[split->backend_id]), input));
-            }
-        }
-    }
-    return max_size;
-}
-
-static bool ggml_backend_sched_prefetch_init(ggml_backend_sched_t sched, ggml_backend_t split_backend, size_t size) {
+// Every split reads the same slot at every evaluation, so each slot only has to hold the largest tensor of the splits that
+// use it (with 2 slots: the gate/up experts in one, the smaller down experts in the other). A slot grows when a graph needs it.
+static bool ggml_backend_sched_prefetch_init(ggml_backend_sched_t sched, ggml_backend_t split_backend, int slot, size_t size) {
     if (sched->prefetch_backend == NULL) {
         ggml_backend_dev_t dev = split_backend->device;
         ggml_backend_dev_props props;
@@ -2231,35 +2212,22 @@ static bool ggml_backend_sched_prefetch_init(ggml_backend_sched_t sched, ggml_ba
         }
     }
 
-    size = std::max(size, ggml_backend_sched_prefetch_max_size(sched));
-
     ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(split_backend);
-    for (int i = 0; i < sched->prefetch_n_slots; i++) {
-        if (sched->prefetch_slots[i] == NULL || ggml_backend_buffer_get_size(sched->prefetch_slots[i]) < size) {
-            // allocate before freeing so a failure leaves the old slot intact
-            ggml_backend_buffer_t new_buf = ggml_backend_buft_alloc_buffer(buft, size);
-            if (new_buf != NULL) {
-                ggml_backend_buffer_clear(new_buf, 0); // the padding past the tensor stays zero (MMQ reads it)
-            }
-            if (new_buf == NULL) {
-                // overlap needs at least 2 slots, otherwise run with what fits
-                if (i >= 2 && sched->prefetch_slots[0] != NULL &&
-                    ggml_backend_buffer_get_size(sched->prefetch_slots[0]) >= size) {
-                    sched->prefetch_n_slots = i;
-                    sched->prefetch_cur = 0;
-                    return true;
-                }
-                ggml_backend_sched_prefetch_disable(sched, split_backend);
-                return false;
-            }
-            if (sched->prefetch_slots[i] != NULL) {
-                ggml_backend_synchronize(split_backend);
-                ggml_backend_synchronize(sched->prefetch_backend);
-                ggml_backend_buffer_free(sched->prefetch_slots[i]);
-            }
-            sched->prefetch_slots[i] = new_buf;
-            sched->prefetch_used[i] = false;
+    if (sched->prefetch_slots[slot] == NULL || ggml_backend_buffer_get_size(sched->prefetch_slots[slot]) < size) {
+        // allocate before freeing so a failure leaves the old slot intact
+        ggml_backend_buffer_t new_buf = ggml_backend_buft_alloc_buffer(buft, size);
+        if (new_buf == NULL) {
+            ggml_backend_sched_prefetch_disable(sched, split_backend);
+            return false;
         }
+        ggml_backend_buffer_clear(new_buf, 0);
+        if (sched->prefetch_slots[slot] != NULL) {
+            ggml_backend_synchronize(split_backend);
+            ggml_backend_synchronize(sched->prefetch_backend);
+            ggml_backend_buffer_free(sched->prefetch_slots[slot]);
+        }
+        sched->prefetch_slots[slot] = new_buf;
+        sched->prefetch_used[slot] = false;
     }
     return true;
 }
@@ -2450,10 +2418,11 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                     if (node->op == GGML_OP_MUL_MAT_ID && node->src[0] == input_cpy) {
                         const ggml_tensor * ids = node->src[2];
                         const int64_t n_expert = input->ne[2];
+                        const int slot = sched->prefetch_cur;
                         if (ids->ne[0]*ids->ne[1] >= 2*n_expert &&
-                            ggml_backend_sched_prefetch_init(sched, split_backend, ggml_backend_buft_get_alloc_size(ggml_backend_get_default_buffer_type(split_backend), input))) {
-                            const int slot = sched->prefetch_cur;
-                            sched->prefetch_cur = (sched->prefetch_cur + 1) % sched->prefetch_n_slots;
+                            ggml_backend_sched_prefetch_init(sched, split_backend, slot,
+                                    ggml_backend_buft_get_alloc_size(ggml_backend_get_default_buffer_type(split_backend), input))) {
+                            sched->prefetch_cur = (slot + 1) % sched->prefetch_n_slots;
                             // wait for the previous user of this slot to finish computing
                             if (sched->prefetch_used[slot]) {
                                 ggml_backend_event_wait(sched->prefetch_backend, sched->prefetch_free[slot]);
