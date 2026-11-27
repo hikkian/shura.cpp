@@ -16,6 +16,7 @@
 #include "ggml-cpp.h"
 #include "ggml-cpu.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -163,6 +164,85 @@ static int run(ggml_backend_t gpu, ggml_backend_t cpu, ggml_type wtype, int n_to
     return bad != 0;
 }
 
+// A prefetch slot is reused by the next expert weight: the padding past a quantized tensor must not keep the bytes of the
+// tensor before it. Stack N is F16 filled with 0xFF bytes (its outputs are not checked), stack Q is Q8_0 and smaller; the reads
+// alternate N Q N Q N Q, so with 3 slots every slot that gets Q has held N.
+static int run_padding(ggml_backend_t gpu, ggml_backend_t cpu, int n_tokens, int prefetch) {
+    ggml_init_params ip = { 256*ggml_tensor_overhead() + ggml_graph_overhead_custom(256, false), nullptr, true };
+    ggml_context_ptr wctx(ggml_init(ip)), ctx(ggml_init(ip));
+    ggml_tensor * wn = ggml_new_tensor_3d(wctx.get(), GGML_TYPE_F16,  K, M, N_EXPERT);
+    ggml_tensor * wq = ggml_new_tensor_3d(wctx.get(), GGML_TYPE_Q8_0, K, M, N_EXPERT);
+    ggml_set_name(wn, "experts-nan");
+    ggml_set_name(wq, "experts-q8");
+    ggml_backend_buffer_ptr wbuf(ggml_backend_alloc_ctx_tensors_from_buft(wctx.get(), ggml_backend_cpu_buffer_type()));
+    ggml_backend_buffer_set_usage(wbuf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    ggml_backend_tensor_memset(wn, 0xff, 0, ggml_nbytes(wn));
+    std::vector<float> wv((size_t) K*M*N_EXPERT);
+    for (size_t i = 0; i < wv.size(); ++i) { wv[i] = std::sin(0.001f*(float) (i % 100003)) / 16.0f; }
+    std::vector<uint8_t> packed(ggml_nbytes(wq));
+    ggml_quantize_chunk(GGML_TYPE_Q8_0, wv.data(), packed.data(), 0, M*N_EXPERT, K, nullptr);
+    ggml_backend_tensor_set(wq, packed.data(), 0, packed.size());
+    ggml_get_type_traits(GGML_TYPE_Q8_0)->to_float(packed.data(), wv.data(), (int64_t) wv.size()); // the values the tensor holds
+
+    ggml_tensor * x = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, K, 1, n_tokens);
+    ggml_set_input(x);
+    std::vector<ggml_tensor *> ids, out;
+    ggml_cgraph * gf = ggml_new_graph_custom(ctx.get(), 256, false);
+    for (int p = 0; p < N_PASS; ++p) {
+        for (ggml_tensor * w : { wn, wq }) {
+            ids.push_back(ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, N_USED, n_tokens));
+            ggml_set_input(ids.back());
+            out.push_back(ggml_mul_mat_id(ctx.get(), w, x, ids.back()));
+            ggml_set_output(out.back());
+            ggml_build_forward_expand(gf, out.back());
+        }
+    }
+    setenv("GGML_SCHED_PREFETCH_EXPERTS", std::to_string(prefetch).c_str(), 1);
+    std::vector<ggml_backend_t> backends = { gpu, cpu };
+    std::vector<ggml_backend_buffer_type_t> bufts = { ggml_backend_get_default_buffer_type(gpu), ggml_backend_get_default_buffer_type(cpu) };
+    ggml_backend_sched_t sched = ggml_backend_sched_new(backends.data(), bufts.data(), 2, 256, false, true);
+    if (!ggml_backend_sched_alloc_graph(sched, gf)) { printf("alloc failed\n"); ggml_backend_sched_free(sched); return 1; }
+    int bad = 0;
+    double worst = 0.0;
+    for (int rep = 0; rep < 6; ++rep) {
+        std::vector<float> xv((size_t) K*n_tokens);
+        for (size_t i = 0; i < xv.size(); ++i) { xv[i] = std::cos(0.013f*(float) ((i + 31*rep) % 7919)); }
+        ggml_backend_tensor_set(x, xv.data(), 0, ggml_nbytes(x));
+        std::vector<std::vector<int32_t>> iv(ids.size(), std::vector<int32_t>(N_USED*n_tokens));
+        for (size_t n = 0; n < ids.size(); ++n) {
+            const int first = 16*(((int) n/2 + rep) % N_PASS);
+            for (int i = 0; i < N_USED*n_tokens; ++i) { iv[n][i] = first + (i + (int) n) % 16; }
+            ggml_backend_tensor_set(ids[n], iv[n].data(), 0, ggml_nbytes(ids[n]));
+        }
+        if (ggml_backend_sched_graph_compute(sched, gf) != GGML_STATUS_SUCCESS) { printf("compute failed\n"); ++bad; break; }
+        ggml_backend_sched_synchronize(sched);
+        for (size_t n = 1; n < out.size(); n += 2) {
+            std::vector<float> y(ggml_nelements(out[n]));
+            ggml_backend_tensor_get(out[n], y.data(), 0, ggml_nbytes(out[n]));
+            size_t n_bad = 0;
+            for (float v : y) { n_bad += !std::isfinite(v); }
+            double num = 0.0, den = 0.0;
+            for (int t = 0; t < n_tokens; ++t) {
+                for (int u = 0; u < N_USED; ++u) {
+                    const float * we = wv.data() + (size_t) iv[n][t*N_USED + u]*K*M;
+                    for (int64_t r = 0; r < M; ++r) { // every row: the padding is read next to the last rows of the last expert
+                        double v = 0.0;
+                        for (int64_t j = 0; j < K; ++j) { v += (double) we[r*K + j]*(double) xv[(size_t) t*K + j]; }
+                        const double d = (double) y[((size_t) t*N_USED + u)*M + r] - v;
+                        num += d*d; den += v*v;
+                    }
+                }
+            }
+            const double rel = std::sqrt(num/den);
+            worst = std::max(worst, std::isfinite(rel) ? rel : 1e30);
+            if (n_bad || !(rel < 5e-2)) { printf("  WRONG padding split %zu repeat %d: %zu non-finite, relative error %.3e\n", n, rep, n_bad, rel); ++bad; }
+        }
+    }
+    printf("padding tokens %4d prefetch %d: worst relative error %.3e, %s\n", n_tokens, prefetch, worst, bad ? "FAIL" : "ok");
+    ggml_backend_sched_free(sched);
+    return bad != 0;
+}
+
 int main(void) {
     ggml_backend_dev_t gpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
     if (!gpu_dev) { printf("SKIP: no GPU backend\n"); return 0; }
@@ -178,6 +258,11 @@ int main(void) {
                     }
                 }
             }
+        }
+    }
+    for (int n_tokens : { 64, 256 }) {
+        for (int prefetch : { 0, 3 }) {
+            bad += run_padding(gpu.get(), cpu.get(), n_tokens, prefetch);
         }
     }
     printf(bad ? "FAILED: %d cases\n" : "PASSED\n", bad);
