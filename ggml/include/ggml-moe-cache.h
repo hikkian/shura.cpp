@@ -11,10 +11,12 @@ enum {
     GGML_MOE_CACHE_HALF_LIFE = 128,
     GGML_MOE_CACHE_DECAY_SIZE = 150*GGML_MOE_CACHE_HALF_LIFE,
     GGML_MOE_CACHE_STATS_SIZE = 8,
+    GGML_MOE_CACHE_ERROR_BAD_EXPERT = 1,
+    GGML_MOE_CACHE_ERROR_NO_VICTIM  = 2,
 };
 
 // State layout: slots by key, four arrays by slot (key, prev, next, class), heads, tails, filled.
-// Times: last use by key, clocks by layer, then (hits, misses, CPU misses, bytes) for each batch size class.
+// Times: last use by key, clocks by layer, (hits, misses, CPU misses, bytes) for each batch size class, then a sticky error word (layer in the high 32 bits, error in the low 32 bits).
 // Schedule all n_fetch projections on the same backend as PLAN before reading the banks.
 GGML_API struct ggml_tensor * ggml_moe_cache_plan(
         struct ggml_context * ctx,

@@ -1966,11 +1966,15 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
                 uint64_t bytes;
                 memcpy(&bytes, tensor->op_params + 4, sizeof(bytes));
                 const int32_t n_expert = ggml_get_op_params_i32(tensor, 1);
-                ggml_moe_cache_compute_plan(tensor->src[0]->data, tensor->data, tensor->src[1]->data,
+                const int32_t error = ggml_moe_cache_compute_plan(tensor->src[0]->data, tensor->data, tensor->src[1]->data,
                         tensor->src[2]->data, tensor->src[3]->data, tensor->src[4]->data,
                         ggml_nelements(tensor->src[0]), tensor->src[0]->ne[1], tensor->src[2]->ne[0]/n_expert,
                         ggml_get_op_params_i32(tensor, 0), n_expert, ggml_get_op_params_i32(tensor, 2),
                         bytes);
+                if (error != 0) {
+                    GGML_ABORT("MoE cache PLAN failed at layer %d: %s", ggml_get_op_params_i32(tensor, 0),
+                            error == GGML_MOE_CACHE_ERROR_BAD_EXPERT ? "expert ID out of range" : "no eviction victim");
+                }
             }
             break;
         case GGML_OP_MOE_CACHE_FETCH:

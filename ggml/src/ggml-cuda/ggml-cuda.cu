@@ -101,6 +101,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
@@ -4339,7 +4340,7 @@ static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int nod
 
         args.norm = true;
         for (const ggml_op op : norm_ops) {
-            if (nodes[node_idx]->op == op && nodes[node_idx]->src[0] == nodes[node_idx - 1]) {
+            if (node_idx < n_nodes && nodes[node_idx]->op == op && nodes[node_idx]->src[0] == nodes[node_idx - 1]) {
                 node_idx++;
             } else {
                 args.norm = false;
@@ -4348,14 +4349,14 @@ static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int nod
         }
 
         // DIV <- CLAMP, RESHAPE
-        if (nodes[node_idx]->op != GGML_OP_DIV || nodes[node_idx]->src[1] != nodes[node_idx - 1] ||
+        if (node_idx >= n_nodes || nodes[node_idx]->op != GGML_OP_DIV || nodes[node_idx]->src[1] != nodes[node_idx - 1] ||
             nodes[node_idx]->src[0] != nodes[node_idx - 3]) {
             args.norm = false;
             return true;
         }
         node_idx++;
 
-        if (nodes[node_idx]->op != GGML_OP_RESHAPE || nodes[node_idx]->src[0] != nodes[node_idx - 1]) {
+        if (node_idx >= n_nodes || nodes[node_idx]->op != GGML_OP_RESHAPE || nodes[node_idx]->src[0] != nodes[node_idx - 1]) {
             args.norm = false;
             return true;
         }
@@ -4363,7 +4364,7 @@ static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int nod
         node_idx++;
     }
 
-    if (nodes[node_idx]->op == GGML_OP_SCALE && nodes[node_idx]->src[0] == nodes[node_idx - 1]) {
+    if (node_idx < n_nodes && nodes[node_idx]->op == GGML_OP_SCALE && nodes[node_idx]->src[0] == nodes[node_idx - 1]) {
         args.scale = true;
     }
 
@@ -5890,6 +5891,32 @@ static bool ggml_cuda_graph_wants_abort_checks(const ggml_backend_cuda_context *
     return false;
 }
 
+// PLAN mutates shared state, and FETCH writes a bank through a view. Keep their readers on stream 0 too.
+static bool ggml_cuda_moe_cache_access(const ggml_tensor * node) {
+    const auto cache_op = [](const ggml_tensor * t) {
+        return t->op == GGML_OP_MOE_CACHE_PLAN || t->op == GGML_OP_MOE_CACHE_FETCH;
+    };
+    if (cache_op(node)) {
+        return true;
+    }
+    for (const ggml_tensor * src : node->src) {
+        while (src) {
+            if (cache_op(src) || (src->view_src && cache_op(src->view_src))) {
+                return true;
+            }
+            if (!src->view_src || !ggml_cuda_is_view_or_noop(src)) {
+                break;
+            }
+            src = src->src[0] ? src->src[0] : src->view_src;
+        }
+    }
+    return false;
+}
+
+static bool ggml_cuda_graph_uses_moe_cache(const ggml_cgraph * cgraph) {
+    return std::any_of(cgraph->nodes, cgraph->nodes + cgraph->n_nodes, ggml_cuda_moe_cache_access);
+}
+
 #if defined(GGML_USE_HIP) && defined(USE_CUDA_GRAPH)
 template<typename F>
 static void ggml_cuda_for_each_lane_region(const ggml_cgraph * cgraph, F visit) {
@@ -5918,8 +5945,10 @@ static void ggml_cuda_for_each_lane_region(const ggml_cgraph * cgraph, F visit) 
         i = j - 1;
     }
 }
+#endif
 
-static bool ggml_cuda_lane_memory_is_disjoint(const ggml_cgraph * cgraph, int first, int join, ggml_backend_buffer_type_t buft) {
+template<typename F>
+static bool ggml_cuda_parallel_memory_is_disjoint(const ggml_cgraph * cgraph, int first, int join, ggml_backend_buffer_type_t buft, F lane_of) {
     using range = std::pair<uintptr_t, uintptr_t>;
     std::array<std::vector<range>, GGML_CUDA_MAX_STREAMS> reads, writes;
 
@@ -5928,8 +5957,9 @@ static bool ggml_cuda_lane_memory_is_disjoint(const ggml_cgraph * cgraph, int fi
         if (ggml_cuda_is_view_or_noop(node) || !(node->flags & GGML_TENSOR_FLAG_COMPUTE)) {
             continue;
         }
-        const int lane = node->graph_lane;
-        if (!node->data || !node->buffer || ggml_backend_buffer_get_type(node->buffer) != buft) {
+        const int lane = lane_of(node);
+        if (lane <= 0 || lane >= GGML_CUDA_MAX_STREAMS ||
+                !node->data || !node->buffer || ggml_backend_buffer_get_type(node->buffer) != buft) {
             return false;
         }
 
@@ -5977,6 +6007,7 @@ static bool ggml_cuda_lane_memory_is_disjoint(const ggml_cgraph * cgraph, int fi
     return true;
 }
 
+#if defined(GGML_USE_HIP) && defined(USE_CUDA_GRAPH)
 static bool ggml_cuda_prepare_lane_plan(ggml_backend_cuda_context * ctx, const ggml_cgraph * cgraph, ggml_cuda_graph * graph) {
     if (!cgraph->has_graph_lanes) {
         const bool changed = graph->lane_plan != nullptr;
@@ -5996,7 +6027,10 @@ static bool ggml_cuda_prepare_lane_plan(ggml_backend_cuda_context * ctx, const g
     int n_branches = 0;
     const auto buft = ggml_backend_cuda_buffer_type(ctx->device);
     ggml_cuda_for_each_lane_region(cgraph, [&](int first, int join, int streams) {
-        if (!ggml_cuda_lane_memory_is_disjoint(cgraph, first, join, buft)) {
+        if (std::any_of(cgraph->nodes + first, cgraph->nodes + join, ggml_cuda_moe_cache_access)) {
+            return;
+        }
+        if (!ggml_cuda_parallel_memory_is_disjoint(cgraph, first, join, buft, [](const ggml_tensor * node) { return node->graph_lane; })) {
             GGML_LOG_DEBUG("%s: skipping graph lanes before %s: unsafe buffer ranges\n", __func__, cgraph->nodes[join]->name);
             return;
         }
@@ -6042,17 +6076,6 @@ static bool ggml_cuda_prepare_lane_plan(ggml_backend_cuda_context * ctx, const g
 }
 #endif
 
-static bool ggml_cuda_graph_uses_moe_cache(const ggml_cgraph * cgraph) {
-    for (int i = 0; i < cgraph->n_nodes; ++i) {
-        const ggml_tensor * node = cgraph->nodes[i];
-        if (node->op == GGML_OP_MOE_CACHE_PLAN || node->op == GGML_OP_MOE_CACHE_FETCH ||
-                (node->op == GGML_OP_MUL_MAT_ID && node->src[0]->op == GGML_OP_MOE_CACHE_FETCH)) {
-            return true;
-        }
-    }
-    return false;
-}
-
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph,
         const bool cuda_graph_update_required, const void * graph_key, const ggml_cuda_lane_plan * lane_plan) {
     bool graph_evaluated_or_captured = false;
@@ -6066,6 +6089,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
     bool                         is_concurrent_event_active = false;
     const ggml_cuda_concurrent_event * concurrent_event     = nullptr;
     bool                         should_launch_concurrent_events = false;
+    bool                         has_moe_cache = false;
+    std::unordered_set<const ggml_tensor *> moe_cache_forks;
 
 #ifdef USE_CUDA_GRAPH
     ggml_cuda_graph * graph      = use_cuda_graph ? cuda_ctx->cuda_graph(graph_key) : nullptr;
@@ -6091,11 +6116,19 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
     };
 
     const auto try_launch_concurrent_event = [&](const ggml_tensor * node) {
+        if (has_moe_cache && moe_cache_forks.count(node) == 0) {
+            return;
+        }
         auto it = stream_ctx.concurrent_events.find(node);
         if (it != stream_ctx.concurrent_events.end()) {
             GGML_LOG_DEBUG("Launching %d streams at %s\n", it->second.n_streams, node->name);
             launch_concurrent_event(it->second);
         }
+    };
+
+    const auto concurrent_stream = [](const ggml_cuda_concurrent_event & event, const ggml_tensor * node) {
+        const auto it = event.stream_mapping.find(node);
+        return it != event.stream_mapping.end() ? it->second : 0;
     };
 
     const auto join_concurrent_event = [&] {
@@ -6114,13 +6147,16 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         // With the use of CUDA graphs, the execution will be performed by the graph launch.
         if (!use_cuda_graph || cuda_graph_update_required) {
             [[maybe_unused]] int prev_i = 0;
-            const bool has_moe_cache = ggml_cuda_graph_uses_moe_cache(cgraph);
+            has_moe_cache = ggml_cuda_graph_uses_moe_cache(cgraph);
+            const bool limit_fusion = lane_plan || has_moe_cache;
             int pending_fetches = 0;
 
-            if (!lane_plan && !stream_ctx.concurrent_events.empty() && !has_moe_cache) {
+            if (!lane_plan && !stream_ctx.concurrent_events.empty()) {
                 should_launch_concurrent_events = true;
-                for (const auto & [tensor, event] : stream_ctx.concurrent_events) {
-                    should_launch_concurrent_events = should_launch_concurrent_events && event.is_valid();
+                if (!has_moe_cache) {
+                    for (const auto & [tensor, event] : stream_ctx.concurrent_events) {
+                        should_launch_concurrent_events = should_launch_concurrent_events && event.is_valid();
+                    }
                 }
             }
 
@@ -6169,6 +6205,23 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                         continue;
                     }
 
+                    if (has_moe_cache) {
+                        const auto fork = node_to_idx.find(fork_node);
+                        const auto join = node_to_idx.find(event.join_node);
+                        if (fork == node_to_idx.end() || join == node_to_idx.end() || sorted_positions.empty() ||
+                                sorted_positions.front() != fork->second + 1 || sorted_positions.back() != join->second - 1 ||
+                                std::any_of(event.original_order.begin(), event.original_order.end(), ggml_cuda_moe_cache_access) ||
+                                !event.is_valid()) {
+                            continue;
+                        }
+                        const auto buft = ggml_backend_cuda_buffer_type(cuda_ctx->device);
+                        if (!ggml_cuda_parallel_memory_is_disjoint(cgraph, fork->second + 1, join->second, buft,
+                                [&](const ggml_tensor * node) { return concurrent_stream(event, node); })) {
+                            continue;
+                        }
+                        moe_cache_forks.insert(fork_node);
+                    }
+
                     // Restore original order at the sorted positions
                     int start_pos = sorted_positions[0];
                     for (size_t i = 0; i < event.original_order.size(); ++i) {
@@ -6184,8 +6237,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             ggml_cuda_src1_cache & src1_cache = cuda_ctx->src1_cache;
             src1_cache.release();
             size_t lane_region = 0;
+            int lane_fusion_end = 0;
+            int moe_cache_fusion_end = 0;
             ggml_cgraph fusion_graph = *cgraph;
-            fusion_graph.n_nodes = 0;
 
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
@@ -6243,7 +6297,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                                     ggml_op_name(node->op), node->src[0] ? node->src[0]->name : "");
                         }
                     }
-                    if (i >= fusion_graph.n_nodes) {
+                    if (i >= lane_fusion_end) {
                         int end = region ? region->first : cgraph->n_nodes;
                         if (is_concurrent_event_active) {
                             end = i + 1;
@@ -6252,7 +6306,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                             }
                         }
                         // Keep the full use counts, but never fuse across a lane or event boundary.
-                        fusion_graph.n_nodes = end;
+                        lane_fusion_end = end;
                     }
                 } else if (is_concurrent_event_active) {
                     GGML_ASSERT(concurrent_event);
@@ -6260,11 +6314,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     if (node == concurrent_event->join_node) {
                         join_concurrent_event();
                     } else {
-                        {
-                            // a node without a mapping (e.g. the join after a fused node) stays on stream 0, as before
-                            const auto it = concurrent_event->stream_mapping.find(node);
-                            cuda_ctx->curr_stream_no = it != concurrent_event->stream_mapping.end() ? it->second : 0;
-                        }
+                        cuda_ctx->curr_stream_no = concurrent_stream(*concurrent_event, node);
                         GGML_LOG_DEBUG("Setting stream no to %d for node %s\n", cuda_ctx->curr_stream_no, node->name);
                     }
                 } else if (i - prev_i > 1) {
@@ -6273,11 +6323,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     try_launch_concurrent_event(prev_node);
 
                     if (is_concurrent_event_active) {
-                        {
-                            // a node without a mapping (e.g. the join after a fused node) stays on stream 0, as before
-                            const auto it = concurrent_event->stream_mapping.find(node);
-                            cuda_ctx->curr_stream_no = it != concurrent_event->stream_mapping.end() ? it->second : 0;
-                        }
+                        cuda_ctx->curr_stream_no = concurrent_stream(*concurrent_event, node);
                         GGML_LOG_DEBUG("Setting stream no to %d for node %s\n", cuda_ctx->curr_stream_no, node->name);
                     }
                 }
@@ -6296,8 +6342,29 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     src1_cache.release();
                 }
                 src1_cache.enabled = reuse && !is_concurrent_event_active && (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID);
-                const bool allow_serial_fusions = lane_plan ? !is_concurrent_event_active : stream_ctx.concurrent_events.empty();
-                int nodes_to_skip = has_moe_cache ? 0 : ggml_cuda_try_fuse(cuda_ctx, lane_plan ? &fusion_graph : cgraph, i, allow_serial_fusions);
+                const bool allow_serial_fusions = limit_fusion ? !is_concurrent_event_active : stream_ctx.concurrent_events.empty();
+                const bool cache_access = has_moe_cache && ggml_cuda_moe_cache_access(node);
+                if (has_moe_cache && !cache_access && i >= moe_cache_fusion_end) {
+                    const int limit = lane_plan ? lane_fusion_end : cgraph->n_nodes;
+                    int end = i + 1;
+                    for (; end < limit; ++end) {
+                        const ggml_tensor * next = cgraph->nodes[end];
+                        if (ggml_cuda_moe_cache_access(next)) {
+                            break;
+                        }
+                        if (!lane_plan && !moe_cache_forks.empty() && (is_concurrent_event_active ?
+                                next == concurrent_event->join_node || concurrent_stream(*concurrent_event, next) != cuda_ctx->curr_stream_no :
+                                moe_cache_forks.count(cgraph->nodes[end - 1]) != 0)) {
+                            break;
+                        }
+                    }
+                    moe_cache_fusion_end = end;
+                }
+                fusion_graph.n_nodes = has_moe_cache ? moe_cache_fusion_end : lane_fusion_end;
+                GGML_ASSERT(!cache_access || cuda_ctx->curr_stream_no == 0);
+                // Limit the full match, including nodes that would be skipped after launching the fused kernel.
+                int nodes_to_skip = cache_access ? 0 : ggml_cuda_try_fuse(cuda_ctx,
+                        limit_fusion ? &fusion_graph : cgraph, i, allow_serial_fusions);
                 src1_cache.enabled = false;
                 for (int k = i; k <= i + nodes_to_skip && src1_cache.src1; ++k) {
                     if (!ggml_cuda_is_view_or_noop(cgraph->nodes[k])) {
@@ -6352,6 +6419,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                }
             }
             GGML_ASSERT(pending_fetches == 0);
+            GGML_ASSERT(!has_moe_cache || !is_concurrent_event_active);
             src1_cache.release();
         }
 
@@ -6541,12 +6609,7 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
 static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
-    // The cache banks are mutated through views. Keep their readers and writers on the main stream.
-    if (ggml_cuda_graph_uses_moe_cache(cgraph)) {
-        cgraph->has_graph_lanes = false;
-        return;
-    }
-
+    const bool has_moe_cache = ggml_cuda_graph_uses_moe_cache(cgraph);
     const bool disable_fusion = ggml_cuda_fusion_disabled();
 
     auto add_alloc_deps = [&](size_t start, size_t last_node) {
@@ -6566,11 +6629,18 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         // add alloc deps for performance positive fusions. This may increase the overall compute buffer size.
         // TODO: consolidate fusion paths in graph_optimize and graph_compute
         ggml_cuda_set_device(cuda_ctx->device);
+        int reorder_end = has_moe_cache ? 0 : cgraph->n_nodes;
         for (int i = 0; i + 5 < cgraph->n_nodes; ++i) {
+            if (i >= reorder_end) {
+                auto end = std::find_if(cgraph->nodes + i, cgraph->nodes + cgraph->n_nodes, [](const ggml_tensor * node) {
+                    return node->graph_lane != 0 || ggml_cuda_moe_cache_access(node);
+                });
+                reorder_end = end - cgraph->nodes;
+            }
             if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT_ID) {
                 continue;
             }
-            for (int j = i + 3; j + 2 < cgraph->n_nodes; ++j) {
+            for (int j = i + 3; j + 2 < reorder_end; ++j) {
                 if (cgraph->nodes[j]->op == GGML_OP_MUL_MAT_ID && cgraph->nodes[j + 1]->op == GGML_OP_MUL_MAT_ID) {
                     break;
                 }
@@ -6701,7 +6771,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                         if (ggml_can_fuse_subgraph(cgraph, i, ops.size(), ops.data(), out_nodes, 2) &&
                                 ggml_cuda_should_use_topk_moe(node, logits, weights, ids)) {
 
-                            add_alloc_deps(i, i + ops.size());
+                            add_alloc_deps(i, std::min(i + (int) ops.size(), cgraph->n_nodes - 1));
                             i += ops.size() - 1;
                         }
                     }
@@ -6733,6 +6803,9 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         }
         if (use_cuda_graph) {
             ggml_cuda_for_each_lane_region(cgraph, [&](int first, int join, int) {
+                if (has_moe_cache && std::any_of(cgraph->nodes + first, cgraph->nodes + join, ggml_cuda_moe_cache_access)) {
+                    return;
+                }
                 add_alloc_deps(first, join);
                 cgraph->has_graph_lanes = true;
             });
@@ -6839,6 +6912,9 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 }
             }
 
+            if (has_moe_cache && nodes_per_branch.size() != (size_t) count) {
+                continue;
+            }
             GGML_ASSERT(nodes_per_branch.size() == (size_t) count);
 
             //find the join point
@@ -6888,6 +6964,15 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
             }
 
             if (join_node) {
+                const int fork_node_idx = root_node_idx;
+                const int join_node_idx = node_indices[join_node];
+                if (has_moe_cache && (
+                        std::any_of(cgraph->nodes + fork_node_idx + 1, cgraph->nodes + join_node_idx, ggml_cuda_moe_cache_access) ||
+                        std::any_of(concurrent_node_ranges.begin(), concurrent_node_ranges.end(), [&](const auto & range) {
+                            return range.first <= join_node_idx && fork_node_idx <= range.second;
+                        }))) {
+                    continue;
+                }
                 //Create ggml_cuda_concurrent_event
                 ggml_cuda_concurrent_event concurrent_event(nodes_per_branch.size());
                 concurrent_event.join_node = join_node;
@@ -6897,9 +6982,6 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                         concurrent_event.stream_mapping[n] = branch_idx + 1;
                     }
                 }
-
-                int fork_node_idx = node_indices[root_node];
-                int join_node_idx = node_indices[join_node];
 
                 int       current_branch_idx = 0;
                 int       current_node_idx   = fork_node_idx + 1;
@@ -6917,6 +6999,10 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                         "Skipping %s because the number of nodes in the middle is not equal to the total number of "
                         "branch nodes %d != %d\n",
                         root_node->name, join_node_idx - fork_node_idx - 1, total_branch_nodes);
+                    continue;
+                }
+                if (has_moe_cache && !std::all_of(cgraph->nodes + fork_node_idx + 1, cgraph->nodes + join_node_idx,
+                        [&](const ggml_tensor * node) { return concurrent_event.stream_mapping.count(node) != 0; })) {
                     continue;
                 }
 

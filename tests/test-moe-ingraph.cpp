@@ -21,6 +21,7 @@ constexpr int n_proj = 2;
 constexpr int n_banks = 2;
 constexpr int n_keys = n_layers*n_expert;
 constexpr int n_state = n_keys + 4*n_slots + 2*GGML_MOE_CACHE_CLASSES + 1;
+constexpr size_t error_offset = (n_keys + n_layers + GGML_MOE_CACHE_STATS_SIZE)*sizeof(int64_t);
 
 using mapped_ptr_t = void * (*)(ggml_backend_t, const ggml_tensor *);
 
@@ -52,7 +53,7 @@ void run(ggml_backend_t backend, mapped_ptr_t mapped_ptr) {
 
     auto * state = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, n_state);
     auto * crf   = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, n_keys);
-    auto * times = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I64, n_keys + n_layers + GGML_MOE_CACHE_STATS_SIZE);
+    auto * times = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I64, n_keys + n_layers + GGML_MOE_CACHE_STATS_SIZE + 1);
     auto * decay = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, GGML_MOE_CACHE_DECAY_SIZE + GGML_MOE_CACHE_CLASSES);
 
     std::array<std::array<ggml_tensor *, n_proj>, n_banks> banks;
@@ -192,6 +193,8 @@ void run(ggml_backend_t backend, mapped_ptr_t mapped_ptr) {
         write_tensor(crf, reference.crf);
         write_tensor(times, time_from_ref());
         ggml_backend_tensor_set(times, stats.data(), (n_keys + n_layers)*sizeof(int64_t), sizeof(stats));
+        const int64_t no_error = 0;
+        ggml_backend_tensor_set(times, &no_error, error_offset, sizeof(no_error));
         for (int ip = 0; ip < n_proj; ++ip) {
             write_tensor(banks[0][ip], expected_banks[ip]);
         }
@@ -270,6 +273,44 @@ void run(ggml_backend_t backend, mapped_ptr_t mapped_ptr) {
         check_tensor(crf, reference.crf);
         check_tensor(times, time_from_ref());
         check_tensor(times, stats, (n_keys + n_layers)*sizeof(int64_t));
+        check_tensor(times, std::array<int64_t, 1>{0}, error_offset);
+    }
+
+    if (mapped_ptr) {
+        for (const int32_t invalid : {-1, n_expert}) {
+            reset(false);
+            write_tensor(nodes[0][0].ids, std::array<int32_t, n_used>{0, invalid});
+            write_tensor(nodes[0][1].ids, std::array<int32_t, n_used>{1, 2});
+            GGML_ASSERT(ggml_backend_graph_compute(backend, graphs[0]) == GGML_STATUS_SUCCESS);
+            check_tensor(times, std::array<int64_t, 1>{GGML_MOE_CACHE_ERROR_BAD_EXPERT}, error_offset);
+            check_tensor(state, state_from_ref());
+            check_tensor(crf, reference.crf);
+            check_tensor(times, time_from_ref());
+            for (int ip = 0; ip < n_proj; ++ip) {
+                check_tensor(banks[0][ip], expected_banks[ip]);
+            }
+        }
+
+        reset(false);
+        auto blocked = state_from_ref();
+        const size_t head = n_keys + 4*n_slots;
+        // Leave one reachable slot, so the second miss fails after the first fill was added to the packet.
+        blocked[n_keys + 2*n_slots] = -1; // next[0]
+        blocked[head + GGML_MOE_CACHE_CLASSES] = 0; // tail[0]
+        write_tensor(state, blocked);
+        write_tensor(nodes[0][0].ids, std::array<int32_t, n_used>{0, 1});
+        GGML_ASSERT(ggml_backend_graph_compute(backend, graphs[0]) == GGML_STATUS_SUCCESS);
+        check_tensor(times, std::array<int64_t, 1>{GGML_MOE_CACHE_ERROR_NO_VICTIM}, error_offset);
+        for (int il = 0; il < n_layers; ++il) {
+            check_tensor(nodes[0][il].plan, std::array<int32_t, n_used + 1>{0, 1, 0});
+        }
+        blocked[0] = 0; // slots[0]
+        blocked[n_keys] = 0; // key_of[0]
+        blocked.back() = 1; // filled
+        check_tensor(state, blocked);
+        for (int ip = 0; ip < n_proj; ++ip) {
+            check_tensor(banks[0][ip], expected_banks[ip]);
+        }
     }
 }
 

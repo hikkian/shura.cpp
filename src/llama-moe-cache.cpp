@@ -410,8 +410,24 @@ struct llama_moe_cache::impl {
         ggml_backend_tensor_set(g.gpu.times, times.data(), 0, times.size()*sizeof(times[0]));
     }
 
+    size_t ingraph_stats_offset(const group & g) const {
+        return (g.lru.last_use.size() + n_layer)*sizeof(int64_t);
+    }
+
+    static void check_ingraph_error(uint64_t error) {
+        if (error != 0) {
+            GGML_ABORT("in-graph MoE cache PLAN failed at layer %d: %s", (int32_t) (error >> 32),
+                    (uint32_t) error == GGML_MOE_CACHE_ERROR_BAD_EXPERT ? "expert ID out of range" : "no eviction victim");
+        }
+    }
+
     // The caller has synchronized the stream that owns the state.
     void pull_ingraph(group & g) {
+        if (g.gpu.pending) {
+            uint64_t error;
+            ggml_backend_tensor_get(g.gpu.times, &error, ingraph_stats_offset(g) + sizeof(g.gpu.published), sizeof(error));
+            check_ingraph_error(error);
+        }
         auto & lru = g.lru;
         std::vector<int32_t> slots(ggml_nelements(g.gpu.slots));
         ggml_backend_tensor_get(g.gpu.slots, slots.data(), 0, ggml_nbytes(g.gpu.slots));
@@ -467,7 +483,7 @@ struct llama_moe_cache::impl {
         const int64_t n_keys = g.lru.crf.size();
         gpu.slots = ggml_new_tensor_1d(gpu.ctx.get(), GGML_TYPE_I32, n_keys + 4LL*g.n_slots + 2*GGML_MOE_CACHE_CLASSES + 1);
         gpu.crf   = ggml_new_tensor_1d(gpu.ctx.get(), GGML_TYPE_F32, n_keys);
-        gpu.times = ggml_new_tensor_1d(gpu.ctx.get(), GGML_TYPE_I64, n_keys + n_layer + GGML_MOE_CACHE_STATS_SIZE);
+        gpu.times = ggml_new_tensor_1d(gpu.ctx.get(), GGML_TYPE_I64, n_keys + n_layer + GGML_MOE_CACHE_STATS_SIZE + 1);
         gpu.decay = ggml_new_tensor_1d(gpu.ctx.get(), GGML_TYPE_F32, GGML_MOE_CACHE_DECAY_SIZE + GGML_MOE_CACHE_CLASSES);
         for (size_t i = 0; i < descriptors.size(); ++i) {
             gpu.sources.push_back(ggml_new_tensor_1d(gpu.ctx.get(), GGML_TYPE_I64, 2));
@@ -478,7 +494,7 @@ struct llama_moe_cache::impl {
             return;
         }
         ggml_backend_buffer_set_usage(gpu.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-        const std::array<uint64_t, GGML_MOE_CACHE_STATS_SIZE> zero{};
+        const std::array<uint64_t, GGML_MOE_CACHE_STATS_SIZE + 1> zero{};
         ggml_backend_tensor_set(gpu.times, zero.data(), (n_keys + n_layer)*sizeof(int64_t), sizeof(zero));
         std::vector<float> decay(ggml_nelements(gpu.decay));
         ggml_moe_cache_init_decay(decay.data());
@@ -517,16 +533,17 @@ struct llama_moe_cache::impl {
             if (!g.gpu.pending) {
                 continue;
             }
-            std::array<uint64_t, GGML_MOE_CACHE_STATS_SIZE> now;
-            ggml_backend_tensor_get(g.gpu.times, now.data(), (g.lru.last_use.size() + n_layer)*sizeof(int64_t), sizeof(now));
-            for (size_t i = 0; i < now.size(); i += 4) {
+            std::array<uint64_t, GGML_MOE_CACHE_STATS_SIZE + 1> now;
+            ggml_backend_tensor_get(g.gpu.times, now.data(), ingraph_stats_offset(g), sizeof(now));
+            check_ingraph_error(now.back());
+            for (size_t i = 0; i < g.gpu.published.size(); i += 4) {
                 stats & st = i == 0 ? stats_small : stats_large;
                 st.hits   += now[i]     - g.gpu.published[i];
                 st.misses += now[i + 1] - g.gpu.published[i + 1];
                 st.cpu    += now[i + 2] - g.gpu.published[i + 2];
                 st.bytes  += now[i + 3] - g.gpu.published[i + 3];
             }
-            g.gpu.published = now;
+            std::copy_n(now.begin(), g.gpu.published.size(), g.gpu.published.begin());
             g.gpu.pending = false;
         }
     }
@@ -553,7 +570,12 @@ struct llama_moe_cache::impl {
         }
         group & g = groups[ig];
         if (g.gpu.slots && backend == devices[g.id].backend) {
+            uint64_t error = 0;
+            if (g.gpu.pending) {
+                ggml_backend_tensor_get_async(backend, g.gpu.times, &error, ingraph_stats_offset(g) + sizeof(g.gpu.published), sizeof(error));
+            }
             ggml_backend_synchronize(backend);
+            check_ingraph_error(error);
             pull_ingraph_layer(g, il);
         }
     }
@@ -1396,6 +1418,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
             g.moe_cache_last_read.resize(pimpl->groups.size());
         }
         ggml_backend_t backend = pimpl->backend(il);
+        // All projections use the same banks across layers. The previous block result depends on every bank read.
         ggml_tensor * plan = ggml_moe_cache_plan(ctx0, ids, gpu.slots, gpu.crf, gpu.times, gpu.decay,
                 g.moe_cache_last_read[ig], il, group.lru.n_expert, group.n_slots, expert_bytes, (int32_t) group.banks.size());
         llama_moe_cache_lookup lookup;

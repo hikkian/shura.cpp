@@ -4140,7 +4140,7 @@ struct ggml_tensor * ggml_moe_cache_plan(
             ggml_nelements(state) == n_keys + 4LL*n_slots + 2*GGML_MOE_CACHE_CLASSES + 1);
     GGML_ASSERT(crf->type == GGML_TYPE_F32 && ggml_is_contiguous(crf) && ggml_nelements(crf) == n_keys);
     GGML_ASSERT(times->type == GGML_TYPE_I64 && ggml_is_contiguous(times) &&
-            ggml_nelements(times) == n_keys + n_layers + GGML_MOE_CACHE_STATS_SIZE);
+            ggml_nelements(times) == n_keys + n_layers + GGML_MOE_CACHE_STATS_SIZE + 1);
     GGML_ASSERT(decay->type == GGML_TYPE_F32 && ggml_is_contiguous(decay) &&
             ggml_nelements(decay) == GGML_MOE_CACHE_DECAY_SIZE + GGML_MOE_CACHE_CLASSES);
     GGML_ASSERT(expert_bytes <= INT64_MAX);

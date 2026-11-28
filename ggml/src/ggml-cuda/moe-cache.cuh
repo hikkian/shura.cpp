@@ -8,8 +8,15 @@ static __global__ void moe_cache_plan_kernel(
         const int32_t * ids, int32_t * packet, int32_t * state, float * crf, int64_t * times, const float * decay,
         int32_t n_ids, int32_t n_tokens, int32_t n_layers, int32_t layer, int32_t n_expert, int32_t n_slots,
         uint64_t expert_bytes) {
-    ggml_moe_cache_compute_plan(ids, packet, state, crf, times, decay, n_ids, n_tokens, n_layers, layer, n_expert,
+    const int32_t error = ggml_moe_cache_compute_plan(ids, packet, state, crf, times, decay, n_ids, n_tokens, n_layers, layer, n_expert,
             n_slots, expert_bytes);
+    if (error != 0) {
+        // Disable all FETCH copies. Queued matmuls still need in-range slots until the host checks the error.
+        packet[n_ids] = 0;
+        for (int32_t i = 0; i < n_ids; ++i) {
+            packet[i] = i % n_slots;
+        }
+    }
 }
 
 static __global__ void moe_cache_fetch_kernel(

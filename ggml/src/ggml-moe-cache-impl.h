@@ -43,7 +43,7 @@ GGML_MOE_CACHE_FN int32_t ggml_moe_cache_class(float crf, const float * threshol
     return c;
 }
 
-GGML_MOE_CACHE_FN void ggml_moe_cache_compute_plan(
+GGML_MOE_CACHE_FN int32_t ggml_moe_cache_compute_plan(
         const int32_t * ids, int32_t * packet, int32_t * state, float * crf, int64_t * times, const float * decay,
         int32_t n_ids, int32_t n_tokens, int32_t n_layers, int32_t il, int32_t n_expert, int32_t n_slots,
         uint64_t expert_bytes) {
@@ -58,14 +58,24 @@ GGML_MOE_CACHE_FN void ggml_moe_cache_compute_plan(
     int32_t * filled = tail + GGML_MOE_CACHE_CLASSES;
     int64_t * last_use = times;
     int64_t * clock = times + n_keys;
-    uint64_t * stats = (uint64_t *) (clock + n_layers) + (n_tokens <= 8 ? 0 : GGML_MOE_CACHE_STATS_SIZE/2);
+    uint64_t * stats = (uint64_t *) (clock + n_layers);
+    int64_t * error = clock + n_layers + GGML_MOE_CACHE_STATS_SIZE;
+    if (*error != 0) {
+        return (int32_t) (uint32_t) *error;
+    }
+    for (int32_t i = 0; i < n_ids; ++i) {
+        if (ids[i] < 0 || ids[i] >= n_expert) {
+            *error = ((int64_t) il << 32) | GGML_MOE_CACHE_ERROR_BAD_EXPERT;
+            return GGML_MOE_CACHE_ERROR_BAD_EXPERT;
+        }
+    }
+    stats += n_tokens <= 8 ? 0 : GGML_MOE_CACHE_STATS_SIZE/2;
     const int64_t now = clock[il];
     const float * threshold = decay + GGML_MOE_CACHE_DECAY_SIZE;
 
     int32_t n_hit = 0;
     for (int32_t i = 0; i < n_ids; ++i) {
         const int32_t e = ids[i];
-        assert(e >= 0 && e < n_expert);
         const int32_t key = il*n_expert + e;
         // Mark all selected keys before choosing a victim. The clock advances after every plan.
         if (last_use[key] == now) {
@@ -114,7 +124,10 @@ GGML_MOE_CACHE_FN void ggml_moe_cache_compute_plan(
                 victim = s;
             }
         }
-        assert(victim >= 0);
+        if (victim < 0) {
+            *error = ((int64_t) il << 32) | GGML_MOE_CACHE_ERROR_NO_VICTIM;
+            return GGML_MOE_CACHE_ERROR_NO_VICTIM;
+        }
         if (key_of[victim] >= 0) {
             state[key_of[victim]] = n_slots;
         } else {
@@ -135,6 +148,7 @@ GGML_MOE_CACHE_FN void ggml_moe_cache_compute_plan(
     stats[0] += n_hit;
     stats[1] += n_fill;
     stats[3] += n_fill*expert_bytes;
+    return 0;
 }
 
 #undef GGML_MOE_CACHE_FN

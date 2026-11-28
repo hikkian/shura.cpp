@@ -5295,6 +5295,9 @@ void llama_context::moe_sync_backends() {
     for (auto & backend : backends) {
         ggml_backend_synchronize(backend.get());
     }
+    if (moe_cache && moe_cache->ingraph_enabled()) {
+        moe_cache->publish_ingraph_stats();
+    }
 }
 
 // the lazy reserve after a layout change (design §3.3 Г): if the compute buffers do not fit, the previous size, then the empty state
