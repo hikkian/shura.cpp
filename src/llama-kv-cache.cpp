@@ -2525,7 +2525,11 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
 // of a full read (Inkling 2 Mini, 1202 tokens, window 1024: all 48 positions differ; below the window: none). With
 // SHURA_CKPT_KEEP_CELLS=1 the state carries all cells of the sequence with their indices, and the restore puts them back where they
 // were, when those cells are free.
+// Indexed format: magic, version, n_stream. Each stream starts with cell_count, followed by indices, metadata and data if nonempty.
+// The legacy first word is n_stream, which is 1 or n_seq_max (at most LLAMA_MAX_SEQ), so it cannot equal the magic.
 static constexpr uint32_t SHURA_CELLS_MAGIC = 0x4c4c4543; // "CELL"
+static constexpr uint32_t SHURA_CELLS_VERSION = 1;
+static_assert(LLAMA_MAX_SEQ < SHURA_CELLS_MAGIC, "cell format magic overlaps the stream count");
 
 //
 // Only with one sequence (SHURA PKG1b): in a ring shared by several sequences the saved cells (about twice the window) may be
@@ -2536,10 +2540,8 @@ bool llama_kv_cache::shura_keep_cells_for(bool enabled, llama_seq_id seq_id, lla
 }
 
 bool llama_kv_cache::shura_keep_cells(llama_seq_id seq_id, llama_state_seq_flags flags) const {
-    static const bool enabled = [] {
-        const char * value = std::getenv("SHURA_CKPT_KEEP_CELLS");
-        return value != nullptr && value[0] == '1';
-    }();
+    const char * value   = std::getenv("SHURA_CKPT_KEEP_CELLS"); // called once per state write
+    const bool   enabled = value != nullptr && value[0] == '1';
     if (enabled && n_seq_max > 1 && seq_id != -1 && swa_type != LLAMA_SWA_TYPE_NONE) {
         static std::atomic<bool> told { false };
         if (!told.exchange(true)) {
@@ -2559,6 +2561,11 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
         return;
     }
 
+    const bool keep = shura_keep_cells(seq_id, flags); // read once per state write, not per cell
+    if (keep) {
+        io.write(&SHURA_CELLS_MAGIC, sizeof(SHURA_CELLS_MAGIC));
+        io.write(&SHURA_CELLS_VERSION, sizeof(SHURA_CELLS_VERSION));
+    }
     io.write(&n_stream, sizeof(n_stream));
 
     for (uint32_t s = 0; s < n_stream; ++s) {
@@ -2581,7 +2588,7 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
             // check the cell is not SWA-masked
             // SHURA (CKPT1): with the cell indices kept, the cells that already left the window go too: a full read still holds them
             // until their cells are reused, and without them the answer differs (1202 tokens, window 1024)
-            if (add_cell && seq_id != -1 && !shura_keep_cells(seq_id, flags)) {
+            if (add_cell && seq_id != -1 && !keep) {
                 const bool is_masked = llama_hparams::is_masked_swa(n_swa, swa_type, cells.pos_get(i), cells.seq_pos_max(seq_id));
 
                 add_cell = !is_masked;
@@ -2618,8 +2625,7 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
             continue;
         }
 
-        if (shura_keep_cells(seq_id, flags)) {
-            io.write(&SHURA_CELLS_MAGIC, sizeof(SHURA_CELLS_MAGIC));
+        if (keep) {
             for (const auto & range : cr.data) {
                 for (uint32_t i = range.first; i < range.second; ++i) {
                     io.write(&i, sizeof(i));
@@ -2664,6 +2670,20 @@ const slot_info_vec_t *   sinfos_in) {
 
     uint32_t n_stream_cur;
     io.read(&n_stream_cur, sizeof(n_stream_cur));
+    const bool keep = n_stream_cur == SHURA_CELLS_MAGIC;
+    if (keep) {
+        uint32_t version;
+        io.read(&version, sizeof(version));
+        if (version != SHURA_CELLS_VERSION) {
+            throw std::runtime_error("unsupported kv cache cell format version");
+        }
+        io.read(&n_stream_cur, sizeof(n_stream_cur));
+        // SHURA (PKG1b): an indexed state taken with one sequence is refused by a shared cache (its cells may be taken by others);
+        // the server then reads the prompt again
+        if (n_seq_max > 1) {
+            throw std::runtime_error("failed to restore kv cache: an indexed window state needs a cache with one sequence");
+        }
+    }
     if (n_stream_cur != n_stream) {
         throw std::runtime_error("n_stream mismatch");
     }
@@ -2691,12 +2711,9 @@ const slot_info_vec_t *   sinfos_in) {
         slot_info sinfo;
 
         slot_info saved; // SHURA (CKPT1): the cells the state was taken from
-        const bool keep = shura_keep_cells(seq_id, flags);
         if (keep) {
-            uint32_t magic = 0;
-            io.read(&magic, sizeof(magic));
-            if (magic != SHURA_CELLS_MAGIC || cell_count > v_cells[strm].size()) {
-                throw std::runtime_error("failed to restore kv cache: the state carries no cell indices");
+            if (cell_count > v_cells[strm].size()) {
+                throw std::runtime_error("failed to restore kv cache: too many cells");
             }
             saved.s0 = strm;
             saved.s1 = strm;
