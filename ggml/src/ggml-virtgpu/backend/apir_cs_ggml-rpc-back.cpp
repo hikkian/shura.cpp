@@ -91,6 +91,11 @@ ggml_cgraph * apir_deserialize_graph(uint32_t                n_nodes,
                                      uint32_t                n_tensors,
                                      const apir_rpc_tensor * tensors,
                                      const uint64_t *        nodes) {
+    for (uint32_t i = 0; i < n_tensors; ++i) {
+        if (tensors[i].op == GGML_OP_MOE_CACHE_PLAN || tensors[i].op == GGML_OP_MOE_CACHE_FETCH) {
+            return nullptr;
+        }
+    }
     size_t buf_size = ggml_tensor_overhead() * (n_nodes + n_tensors) + ggml_graph_overhead_custom(n_nodes, false);
     ggml_init_params params = {
         /*.mem_size   =*/buf_size,

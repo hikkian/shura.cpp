@@ -74,9 +74,13 @@ static void llama_verify_hadamard_graph(
             continue;
         }
 
-        const auto it = forward.find(node->src[0]);
+        const ggml_tensor * w = node->src[0];
+        if (w->op == GGML_OP_MOE_CACHE_FETCH) {
+            w = w->src[0];
+        }
+        const auto it = forward.find(w);
         if (it == forward.end()) {
-            if (inverses.count(node->src[0])) {
+            if (inverses.count(w)) {
                 throw std::runtime_error(format(
                     "Hadamard-latent table '%s' is used as a head without a forward transform", node->src[0]->name));
             }
@@ -1002,7 +1006,14 @@ void llama_context::synchronize() {
         return;
     }
 
+    std::unique_lock<std::recursive_mutex> moe_lock(moe_mu, std::defer_lock);
+    if (moe_cache && moe_cache->ingraph_enabled()) {
+        moe_lock.lock();
+    }
     ggml_backend_sched_synchronize(sched.get());
+    if (moe_cache && moe_lock.owns_lock()) {
+        moe_cache->publish_ingraph_stats();
+    }
     patch_exposure_count();   // SHURA (PATCH1)
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
@@ -3228,6 +3239,11 @@ ggml_status llama_context::graph_compute(
 
     copy_experts.reset();
 
+    std::unique_lock<std::recursive_mutex> moe_lock(moe_mu, std::defer_lock);
+    if (moe_cache && moe_cache->ingraph_enabled()) {
+        moe_lock.lock();
+        moe_cache->mark_ingraph_compute(gf);
+    }
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
@@ -3280,6 +3296,10 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         }
 
         st.ids = ids;
+    }
+
+    if (lctx->moe_cache && lctx->moe_cache->ingraph_enabled()) {
+        lctx->moe_cache->prepare_copy_experts(backend, src);
     }
 
     // group consecutive experts and copy them together
@@ -5398,6 +5418,11 @@ bool llama_moe_cache_get_info(const struct llama_context * ctx, struct llama_moe
     out->hits_large   = i.hits_large;   out->misses_large = i.misses_large; out->cpu_large = i.cpu_large; out->bytes_large = i.bytes_large;
     out->copy_hits    = i.copy_hits;    out->copy_bytes   = i.copy_bytes;
     return true;
+}
+
+bool llama_moe_cache_get_ingraph_info(const llama_context * ctx, llama_moe_cache_info * out) {
+    const llama_moe_cache * mc = ctx ? ctx->get_moe_cache() : nullptr;
+    return mc && mc->ingraph_enabled() && llama_moe_cache_get_info(ctx, out);
 }
 
 bool llama_moe_cache_set_cpu_share(struct llama_context * ctx, float share) {

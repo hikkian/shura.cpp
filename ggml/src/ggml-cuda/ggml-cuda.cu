@@ -4,6 +4,9 @@
 
 #include "ggml-cuda/allreduce.cuh"
 #include "ggml-cuda/common.cuh"
+#if !defined(GGML_USE_MUSA)
+#include "ggml-cuda/moe-cache.cuh"
+#endif
 #include "ggml-cuda/graph.cuh"
 #include "ggml-cuda/acc.cuh"
 #include "ggml-cuda/add-id.cuh"
@@ -3164,6 +3167,14 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_GET_ROWS_BACK:
             ggml_cuda_op_get_rows_back(ctx, dst);
             break;
+#if !defined(GGML_USE_MUSA)
+        case GGML_OP_MOE_CACHE_PLAN:
+            ggml_cuda_moe_cache_plan(ctx, dst);
+            break;
+        case GGML_OP_MOE_CACHE_FETCH:
+            ggml_cuda_moe_cache_fetch(ctx, dst);
+            break;
+#endif
         case GGML_OP_SET_ROWS:
             ggml_cuda_op_set_rows(ctx, dst);
             break;
@@ -6031,6 +6042,17 @@ static bool ggml_cuda_prepare_lane_plan(ggml_backend_cuda_context * ctx, const g
 }
 #endif
 
+static bool ggml_cuda_graph_uses_moe_cache(const ggml_cgraph * cgraph) {
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        if (node->op == GGML_OP_MOE_CACHE_PLAN || node->op == GGML_OP_MOE_CACHE_FETCH ||
+                (node->op == GGML_OP_MUL_MAT_ID && node->src[0]->op == GGML_OP_MOE_CACHE_FETCH)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph,
         const bool cuda_graph_update_required, const void * graph_key, const ggml_cuda_lane_plan * lane_plan) {
     bool graph_evaluated_or_captured = false;
@@ -6092,8 +6114,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         // With the use of CUDA graphs, the execution will be performed by the graph launch.
         if (!use_cuda_graph || cuda_graph_update_required) {
             [[maybe_unused]] int prev_i = 0;
+            const bool has_moe_cache = ggml_cuda_graph_uses_moe_cache(cgraph);
+            int pending_fetches = 0;
 
-            if (!lane_plan && !stream_ctx.concurrent_events.empty()) {
+            if (!lane_plan && !stream_ctx.concurrent_events.empty() && !has_moe_cache) {
                 should_launch_concurrent_events = true;
                 for (const auto & [tensor, event] : stream_ctx.concurrent_events) {
                     should_launch_concurrent_events = should_launch_concurrent_events && event.is_valid();
@@ -6172,7 +6196,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     }
                     ++lane_region;
                 }
-                if (abort_checks && !is_concurrent_event_active && ++cuda_ctx->abort_node_acc >= ggml_cuda_abort_check_nodes()) {
+                if (abort_checks && !is_concurrent_event_active && pending_fetches == 0 && ++cuda_ctx->abort_node_acc >= ggml_cuda_abort_check_nodes()) {
                     // SHURA (VRAMLOGIC3): see ggml_cuda_abort_check_nodes; the count runs across splits (a cached-expert graph has
                     // short splits per layer)
                     cuda_ctx->abort_node_acc = 0;
@@ -6200,7 +6224,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 #ifdef USE_CUDA_GRAPH
                 // fused nodes are skipped together, so a cut never splits a fusion
                 // a concurrent region must join before its capture can end
-                if (use_cuda_graph && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active) {
+                if (use_cuda_graph && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active && pending_fetches == 0) {
                     ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
                     CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
                     chunk_end = i + chunk_size;
@@ -6273,7 +6297,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
                 src1_cache.enabled = reuse && !is_concurrent_event_active && (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID);
                 const bool allow_serial_fusions = lane_plan ? !is_concurrent_event_active : stream_ctx.concurrent_events.empty();
-                int nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, lane_plan ? &fusion_graph : cgraph, i, allow_serial_fusions);
+                int nodes_to_skip = has_moe_cache ? 0 : ggml_cuda_try_fuse(cuda_ctx, lane_plan ? &fusion_graph : cgraph, i, allow_serial_fusions);
                 src1_cache.enabled = false;
                 for (int k = i; k <= i + nodes_to_skip && src1_cache.src1; ++k) {
                     if (!ggml_cuda_is_view_or_noop(cgraph->nodes[k])) {
@@ -6316,11 +6340,18 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
                 GGML_ASSERT(ok);
+                // A PLAN publishes the new slot owners. Finish their FETCH nodes before an abort or chunk boundary.
+                if (node->op == GGML_OP_MOE_CACHE_PLAN) {
+                    pending_fetches += ggml_get_op_params_i32(node, 3);
+                } else if (node->op == GGML_OP_MOE_CACHE_FETCH && pending_fetches > 0) {
+                    --pending_fetches;
+                }
 
                 if (!lane_plan && !is_concurrent_event_active) {
                     try_launch_concurrent_event(node);
                }
             }
+            GGML_ASSERT(pending_fetches == 0);
             src1_cache.release();
         }
 
@@ -6445,7 +6476,28 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
             ggml_cuda_lock_counter.fetch_add(1, std::memory_order_relaxed);
         }
 
-        CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
+        const cudaError_t status = cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed);
+#if defined(USE_CUDA_GRAPH) && !defined(GGML_USE_MUSA)
+#if defined(GGML_USE_HIP)
+        const bool unsupported = status == hipErrorNotSupported || status == hipErrorStreamCaptureUnsupported;
+#else
+        const bool unsupported = status == cudaErrorNotSupported || status == cudaErrorStreamCaptureUnsupported;
+#endif
+        if (unsupported && ggml_cuda_graph_uses_moe_cache(cgraph)) {
+            (void) cudaGetLastError();
+            GGML_LOG_WARN("%s: in-graph MoE cache will run without capture (%s)\n", __func__, cudaGetErrorString(status));
+            graph->disable_due_to_capture = true;
+            use_cuda_graph = false;
+            cuda_graph_update_required = false;
+            std::lock_guard<std::mutex> lock(ggml_cuda_lock);
+            if (ggml_cuda_lock_counter.fetch_sub(1, std::memory_order_relaxed) == 1) {
+                ggml_cuda_lock_cv.notify_all();
+            }
+        } else
+#endif
+        {
+            CUDA_CHECK(status);
+        }
     }
 
     cuda_ctx->aborted = false;
@@ -6488,6 +6540,12 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
 
 static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+
+    // The cache banks are mutated through views. Keep their readers and writers on the main stream.
+    if (ggml_cuda_graph_uses_moe_cache(cgraph)) {
+        cgraph->has_graph_lanes = false;
+        return;
+    }
 
     const bool disable_fusion = ggml_cuda_fusion_disabled();
 
@@ -7217,6 +7275,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
     }
 
     switch (op->op) {
+#if !defined(GGML_USE_MUSA)
+        case GGML_OP_MOE_CACHE_PLAN:
+        case GGML_OP_MOE_CACHE_FETCH:
+            return true;
+#endif
         case GGML_OP_UNARY:
             switch (ggml_get_unary_op(op)) {
                 case GGML_UNARY_OP_ABS:
@@ -7908,8 +7971,51 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_vmm_buffer_type(ggml_backend
 }
 #endif // defined(GGML_USE_HIP)
 
+#if !defined(GGML_USE_MUSA)
+static void * ggml_backend_cuda_moe_cache_mapped_ptr(ggml_backend_t backend, const ggml_tensor * tensor) {
+    if (!tensor->buffer || !tensor->data || !ggml_backend_buft_is_cuda_host(tensor->buffer->buft)) {
+        return nullptr;
+    }
+    const auto * ctx = static_cast<const ggml_backend_cuda_context *>(backend->context);
+    ggml_cuda_set_device(ctx->device);
+    void * base = ggml_backend_buffer_get_base(tensor->buffer);
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(tensor->data);
+    const uintptr_t start = reinterpret_cast<uintptr_t>(base);
+    const size_t size = ggml_backend_buffer_get_size(tensor->buffer);
+    const size_t bytes = ggml_nbytes(tensor);
+    if (!base || addr < start || bytes > size || addr - start > size - bytes) {
+        return nullptr;
+    }
+    void * mapped = nullptr;
+    if (cudaHostGetDevicePointer(&mapped, base, 0) != cudaSuccess || mapped == nullptr) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    return static_cast<char *>(mapped) + (addr - start);
+}
+
+static void ggml_backend_cuda_moe_cache_retire_graphs(ggml_backend_t backend) {
+#ifdef USE_CUDA_GRAPH
+    auto * ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
+    ggml_cuda_set_device(ctx->device);
+    ctx->cuda_graphs.clear();
+#else
+    GGML_UNUSED(backend);
+#endif
+}
+#endif
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+#if !defined(GGML_USE_MUSA)
+    if (strcmp(name, "ggml_backend_moe_cache_mapped_ptr") == 0) {
+        return (void *) ggml_backend_cuda_moe_cache_mapped_ptr;
+    }
+    if (strcmp(name, "ggml_backend_moe_cache_retire_graphs") == 0) {
+        return (void *) ggml_backend_cuda_moe_cache_retire_graphs;
+    }
+#endif
+
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;
     }

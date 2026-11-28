@@ -1338,7 +1338,12 @@ public:
     }
 
     server_metrics get_metrics() const {
-        return metrics;
+        server_metrics result = metrics;
+        llama_moe_cache_info cache = {};
+        if (llama_moe_cache_get_ingraph_info(ctx_tgt, &cache)) {
+            result.moe_cache = cache;
+        }
+        return result;
     }
 
     void reset_metrics_bucket() {
@@ -3534,7 +3539,7 @@ private:
                     res->id                  = task.id;
                     res->n_processing_slots  = n_processing_slots;
                     res->n_tasks_deferred    = queue_tasks.queue_tasks_deferred_size();
-                    res->metrics             = metrics;
+                    res->metrics             = get_metrics();
 
                     if (task.metrics_reset_bucket) {
                         metrics.reset_bucket();

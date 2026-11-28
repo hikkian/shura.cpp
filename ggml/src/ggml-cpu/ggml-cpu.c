@@ -6,6 +6,7 @@
 #include "traits.h"
 #include "ggml-cpu-impl.h"
 #include "ggml-impl.h"
+#include "ggml-moe-cache-impl.h"
 #include "quants.h"
 #include "ggml-threading.h"
 #include "unary-ops.h"
@@ -1960,6 +1961,32 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_get_rows_back(params, tensor);
             } break;
+        case GGML_OP_MOE_CACHE_PLAN:
+            if (params->ith == 0) {
+                uint64_t bytes;
+                memcpy(&bytes, tensor->op_params + 4, sizeof(bytes));
+                const int32_t n_expert = ggml_get_op_params_i32(tensor, 1);
+                ggml_moe_cache_compute_plan(tensor->src[0]->data, tensor->data, tensor->src[1]->data,
+                        tensor->src[2]->data, tensor->src[3]->data, tensor->src[4]->data,
+                        ggml_nelements(tensor->src[0]), tensor->src[0]->ne[1], tensor->src[2]->ne[0]/n_expert,
+                        ggml_get_op_params_i32(tensor, 0), n_expert, ggml_get_op_params_i32(tensor, 2),
+                        bytes);
+            }
+            break;
+        case GGML_OP_MOE_CACHE_FETCH:
+            if (params->ith == 0) {
+                const int32_t * plan = tensor->src[1]->data;
+                const uint64_t * source = tensor->src[2]->data;
+                const uint8_t * host = (const uint8_t *) (uintptr_t) source[0];
+                const size_t bytes = source[1];
+                const int32_t n_ids = ggml_get_op_params_i32(tensor, 0);
+                assert(bytes == tensor->nb[2]);
+                for (int32_t i = 0; i < plan[n_ids]; ++i) {
+                    const int32_t * fill = plan + n_ids + 1 + 2*i;
+                    memcpy((uint8_t *) tensor->data + fill[1]*bytes, host + fill[0]*bytes, bytes);
+                }
+            }
+            break;
         case GGML_OP_SET_ROWS:
             {
                 ggml_compute_forward_set_rows(params, tensor);
@@ -2572,6 +2599,8 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
             {
                 n_tasks = n_threads;
             } break;
+        case GGML_OP_MOE_CACHE_PLAN:
+        case GGML_OP_MOE_CACHE_FETCH:
         case GGML_OP_NONE:
             {
                 n_tasks = 1;

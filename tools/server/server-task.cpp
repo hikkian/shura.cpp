@@ -1686,6 +1686,20 @@ std::string server_task_result_metrics::to_metrics() {
         }
     }
 
+    if (metrics.moe_cache) {
+        const auto & cache = *metrics.moe_cache;
+        auto add_cache_counter = [&prometheus](const char * name, const char * help, uint64_t small, uint64_t large) {
+            prometheus << "# HELP llamacpp:" << name << " " << help << "\n"
+                       << "# TYPE llamacpp:" << name << " counter\n"
+                       << "llamacpp:" << name << "{batch_rows=\"le_8\"} " << small << "\n"
+                       << "llamacpp:" << name << "{batch_rows=\"gt_8\"} " << large << "\n";
+        };
+        add_cache_counter("moe_cache_hits_total", "Distinct expert cache hits", cache.hits_small, cache.hits_large);
+        add_cache_counter("moe_cache_misses_total", "Distinct expert cache misses", cache.misses_small, cache.misses_large);
+        add_cache_counter("moe_cache_cpu_misses_total", "Expert cache misses computed on the CPU", cache.cpu_small, cache.cpu_large);
+        add_cache_counter("moe_cache_bytes_total", "Expert bytes loaded into cache banks", cache.bytes_small, cache.bytes_large);
+    }
+
     return prometheus.str();
 }
 

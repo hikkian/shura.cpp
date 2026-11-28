@@ -1,4 +1,6 @@
 "backend_name","op_name","op_params","test_mode","supported","error_message","backend_reg_name"
+"CUDA0","MOE_CACHE_PLAN","local expert cache","support","1","yes","CUDA"
+"CUDA0","MOE_CACHE_FETCH","local expert cache","support","1","yes","CUDA"
 "CUDA0","RMS_NORM_CONCAT","ne=[2304,1,1,1],b_width=2304","support","1","yes","CUDA"
 "CUDA0","RMS_NORM_CONCAT","ne=[257,5,2,3],b_width=513","support","1","yes","CUDA"
 "CUDA0","LOOP_GATE","ne=[2304,1,1,1]","support","1","yes","CUDA"

@@ -1036,7 +1036,7 @@ bool ggml_shura_baseline(void) {
         }
         GGML_LOG_WARN("SHURA_BASELINE=1: disabled Inkling projection stacking, controller grouping and fusions, depth-mix stacking and slicing, "
                       "last-row pruning, graph deduplication and lanes, the tuned relative-bias attention kernels (Strata, shifted MMA, GQA vec); "
-                      "disabled CUDA/HIP graph optimization and fusions, Q8 reuse, NVFP4 WMMA, HIP GQA vec and expert prefetch; "
+                      "disabled CUDA/HIP graph optimization and fusions, Q8 reuse, NVFP4 WMMA, HIP GQA vec and expert prefetch, the in-graph MoE cache; "
                       "unchanged: relative bias inside flash attention, KV VMM, the MTP draft window, the op-offload threshold\n");
         return true;
     }();

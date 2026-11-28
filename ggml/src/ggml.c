@@ -7,6 +7,7 @@
 #include "ggml-threading.h"
 #include "ggml-cpu.h"
 #include "ggml.h"
+#include "ggml-moe-cache.h"
 
 // FIXME: required here for quantization functions
 #include "ggml-quants.h"
@@ -1125,9 +1126,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "LOOP_GATE",
     "SITU",
     "FLASH_ATTN_EXT_REL",
+    "MOE_CACHE_PLAN",
+    "MOE_CACHE_FETCH",
 };
 
-static_assert(GGML_OP_COUNT == 108, "GGML_OP_COUNT != 108");
+static_assert(GGML_OP_COUNT == 110, "GGML_OP_COUNT != 110");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1249,9 +1252,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "loop_gate(x,m,g,f)",
     "situ(g,u)",
     "flash_attn_ext_rel(x)",
+    "moe_cache_plan(ids)",
+    "moe_cache_fetch(bank, plan, source)",
 };
 
-static_assert(GGML_OP_COUNT == 108, "GGML_OP_COUNT != 108");
+static_assert(GGML_OP_COUNT == 110, "GGML_OP_COUNT != 110");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -4116,6 +4121,77 @@ struct ggml_tensor * ggml_get_rows_back(
     result->src[1] = b;
 
     return result;
+}
+
+struct ggml_tensor * ggml_moe_cache_plan(
+        struct ggml_context * ctx, struct ggml_tensor * ids, struct ggml_tensor * state,
+        struct ggml_tensor * crf, struct ggml_tensor * times, struct ggml_tensor * decay,
+        struct ggml_tensor * previous_read, int32_t layer, int32_t n_expert, int32_t n_slots,
+        size_t expert_bytes, int32_t n_fetch) {
+    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ggml_is_contiguous(ids) && ggml_n_dims(ids) <= 2);
+    GGML_ASSERT(ids->ne[0] > 0 && ids->ne[1] > 0 && ids->ne[1] <= 32);
+    GGML_ASSERT(n_expert > 0 && crf->ne[0] <= INT32_MAX && crf->ne[0] % n_expert == 0);
+    const int64_t n_keys = crf->ne[0];
+    const int64_t n_layers = n_keys/n_expert;
+    const int64_t n_ids = ggml_nelements(ids);
+    const int64_t capacity = MIN(n_ids, n_expert);
+    GGML_ASSERT(n_ids <= INT32_MAX - 1 - 2*capacity && n_slots >= capacity && layer >= 0 && layer < n_layers);
+    GGML_ASSERT(state->type == GGML_TYPE_I32 && ggml_is_contiguous(state) &&
+            ggml_nelements(state) == n_keys + 4LL*n_slots + 2*GGML_MOE_CACHE_CLASSES + 1);
+    GGML_ASSERT(crf->type == GGML_TYPE_F32 && ggml_is_contiguous(crf) && ggml_nelements(crf) == n_keys);
+    GGML_ASSERT(times->type == GGML_TYPE_I64 && ggml_is_contiguous(times) &&
+            ggml_nelements(times) == n_keys + n_layers + GGML_MOE_CACHE_STATS_SIZE);
+    GGML_ASSERT(decay->type == GGML_TYPE_F32 && ggml_is_contiguous(decay) &&
+            ggml_nelements(decay) == GGML_MOE_CACHE_DECAY_SIZE + GGML_MOE_CACHE_CLASSES);
+    GGML_ASSERT(expert_bytes <= INT64_MAX);
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_ids + 1 + 2*capacity);
+    result->op = GGML_OP_MOE_CACHE_PLAN;
+    result->src[0] = ids;
+    result->src[1] = state;
+    result->src[2] = crf;
+    result->src[3] = times;
+    result->src[4] = decay;
+    result->src[5] = previous_read;
+    ggml_set_op_params_i32(result, 0, layer);
+    ggml_set_op_params_i32(result, 1, n_expert);
+    ggml_set_op_params_i32(result, 2, n_slots);
+    GGML_ASSERT(n_fetch > 0);
+    ggml_set_op_params_i32(result, 3, n_fetch);
+    const uint64_t bytes = expert_bytes;
+    memcpy(result->op_params + 4, &bytes, sizeof(bytes));
+    return result;
+}
+
+struct ggml_tensor * ggml_moe_cache_fetch(
+        struct ggml_context * ctx, struct ggml_tensor * bank, struct ggml_tensor * plan, struct ggml_tensor * source) {
+    GGML_ASSERT(ggml_is_contiguous(bank) && bank->ne[3] == 1);
+    GGML_ASSERT(plan->op == GGML_OP_MOE_CACHE_PLAN && bank->ne[2] >= ggml_get_op_params_i32(plan, 2));
+    GGML_ASSERT(source->type == GGML_TYPE_I64 && ggml_nelements(source) == 2 && ggml_is_contiguous(source));
+    struct ggml_tensor * result = ggml_view_tensor(ctx, bank);
+    result->op = GGML_OP_MOE_CACHE_FETCH;
+    result->src[0] = bank;
+    result->src[1] = plan;
+    result->src[2] = source;
+    ggml_set_op_params_i32(result, 0, ggml_nelements(plan->src[0]));
+    ggml_set_op_params_i32(result, 1, MIN(ggml_nelements(plan->src[0]), ggml_get_op_params_i32(plan, 1)));
+    return result;
+}
+
+void ggml_moe_cache_init_decay(float * table) {
+    for (int age = 0; age < GGML_MOE_CACHE_DECAY_SIZE; ++age) {
+        table[age] = exp2f(-(float) age/GGML_MOE_CACHE_HALF_LIFE);
+    }
+    float * threshold = table + GGML_MOE_CACHE_DECAY_SIZE;
+    for (int c = 0; c < GGML_MOE_CACHE_CLASSES; ++c) {
+        float x = (float) (1 << c);
+        while (log2f(x) < (float) c) {
+            x = nextafterf(x, INFINITY);
+        }
+        while (log2f(nextafterf(x, 0.0f)) >= (float) c) {
+            x = nextafterf(x, 0.0f);
+        }
+        threshold[c] = x;
+    }
 }
 
 // ggml_set_rows
@@ -7456,6 +7532,8 @@ static void ggml_compute_backward(
         case GGML_OP_NONE: {
             // noop
         } break;
+        case GGML_OP_MOE_CACHE_PLAN:
+        case GGML_OP_MOE_CACHE_FETCH:
         case GGML_OP_COUNT:
         default: {
             GGML_ABORT("%s: unsupported ggml op for backward pass: %s\n", __func__, ggml_op_name(tensor->op));

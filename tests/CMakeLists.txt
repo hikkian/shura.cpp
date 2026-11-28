@@ -354,6 +354,9 @@ llama_build_and_test(test-arg-parser.cpp  LABEL behavior)
 llama_build_and_test(test-abort-backtrace.cpp)   # SHURA (HEAPBUG1)
 llama_build_and_test(test-vram-governor.cpp)   # SHURA (VRAMLOGIC1): decision core of the VRAM governor
 llama_build(test-vram-abort.cpp)   # SHURA (VRAMLOGIC3): needs a model argument (see the file); not run by ctest
+if (GGML_CPU)
+    llama_build_and_test(test-moe-ingraph.cpp LINK ggml)
+endif()
 llama_build(test-moe-cache-resize.cpp)   # SHURA (REBASE1): needs a GPU and a small MoE model (see the file); not run by ctest
 llama_build_and_test(test-inkling-attn.cpp LINK ggml Threads::Threads ARGS --quick)   # SHURA (INK13): attention of Inkling 2 Mini against a C++ reference; the full grid: run the binary without --quick
 llama_build(test-patch.cpp)   # SHURA (PATCH1): needs a small MoE model and the cards of tools/patch/test_cards.py (see the file); not run by ctest

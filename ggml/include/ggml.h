@@ -441,6 +441,8 @@ extern "C" {
         GGML_OP_LOOP_GATE,
         GGML_OP_SITU,
         GGML_OP_FLASH_ATTN_EXT_REL,
+        GGML_OP_MOE_CACHE_PLAN,
+        GGML_OP_MOE_CACHE_FETCH,
 
         GGML_OP_COUNT,
     };

@@ -42,6 +42,9 @@ LLAMA_API struct ggml_cgraph * llama_graph_reserve(
         uint32_t n_seqs,
         uint32_t n_outputs);
 
+// Latest synchronized cache counters. False when in-graph caching is disabled.
+LLAMA_API bool llama_moe_cache_get_ingraph_info(const llama_context * ctx, llama_moe_cache_info * info);
+
 // Get the default ggml_type for a given ftype.
 LLAMA_API ggml_type llama_ftype_get_default_type(llama_ftype ftype);
 

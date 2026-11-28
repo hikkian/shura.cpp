@@ -1298,6 +1298,7 @@ void rpc_dispatcher::graph_compute(uint32_t device, const ggml_cgraph * cgraph) 
 
 static bool ggml_rpc_op_supported(const ggml_tensor * op) {
     return op->op != GGML_OP_FLASH_ATTN_EXT_REL &&
+        op->op != GGML_OP_MOE_CACHE_PLAN && op->op != GGML_OP_MOE_CACHE_FETCH &&
         !(op->op == GGML_OP_FLASH_ATTN_EXT && (op->src[6] || op->src[7] || op->src[8])) &&
         !(op->op == GGML_OP_ARGSORT && op->op_params[1]);
 }
@@ -1709,6 +1710,11 @@ bool rpc_server::memset_tensor(const rpc_msg_memset_tensor_req & request) {
 ggml_tensor * rpc_server::deserialize_tensor(struct ggml_context * ctx, const rpc_tensor * tensor) {
     if (tensor->op >= GGML_OP_COUNT) {
         LOG_ERROR("[%s] invalid tensor op received: %u\n", __func__, (unsigned) tensor->op);
+        return nullptr;
+    }
+
+    if (tensor->op == GGML_OP_MOE_CACHE_PLAN || tensor->op == GGML_OP_MOE_CACHE_FETCH) {
+        LOG_ERROR("[%s] MoE cache operations require local state and mapped weights\n", __func__);
         return nullptr;
     }
 

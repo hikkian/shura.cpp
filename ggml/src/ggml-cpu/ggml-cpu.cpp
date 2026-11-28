@@ -440,6 +440,9 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
     }
 
     switch (op->op) {
+        case GGML_OP_MOE_CACHE_PLAN:
+        case GGML_OP_MOE_CACHE_FETCH:
+            return true;
         case GGML_OP_RMS_NORM_CONCAT:
         case GGML_OP_LOOP_GATE:
         case GGML_OP_SITU:
