@@ -2,7 +2,9 @@
 // (shapes of Inkling 2 Mini: head 128, 24 query heads on 8 K/V heads, extent 1024), K/V of the closed cells filled with zeros
 // (reference), random values, huge values (K +-1e4, V +-5e3) and NaN rows. Closed kinds: empty cells, cells of another sequence, cells older than a
 // sliding window, and later cells of the batch itself (causality: only the queries before them are compared).
-// Usage: test-kvread [gpu|cpu|fallback] [verbose]   the attention kernel follows the SHURA_INK_FA_* variables; exit 1 on any difference
+// "far": long K/V (most keys beyond the relative extent), 2048 queries, three sequences in one batch; prints a hash of every
+// output, to compare two settings (SHURA_INK_FA_CUTFAR=0 and 1) byte by byte.
+// Usage: test-kvread [gpu|cpu|fallback|far] [verbose]   the attention kernel follows the SHURA_INK_FA_* variables; exit 1 on any difference
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -18,8 +20,8 @@
 
 static const int64_t HS = 128, N_KV_HEADS = 8, N_Q_HEADS = 24, EXTENT = 1024;
 
-enum closed_kind { CK_EMPTY, CK_OTHER, CK_WINDOW, CK_FUTURE };
-static const char * ck_name[] = { "empty", "other", "window", "future" };
+enum closed_kind { CK_EMPTY, CK_OTHER, CK_WINDOW, CK_FUTURE, CK_MULTI };
+static const char * ck_name[] = { "empty", "other", "window", "future", "multi" };
 enum fill_kind { F_ZERO, F_RAND, F_HUGE, F_NAN };
 static const char * f_name[] = { "zero", "rand", "huge", "nan" };
 
@@ -88,11 +90,13 @@ static bool run_once(ggml_backend_t backend, ggml_type type, shape sh, closed_ki
         if (ck == CK_OTHER)  { closed[j] = j < used - nb && !mine[j]; }
         if (ck == CK_WINDOW) { closed[j] = j < used && vpq[0] - vpk[j] > window; }
         if (ck == CK_FUTURE) { closed[j] = j >= cut && j < used; }
+        if (ck == CK_MULTI)  { closed[j] = j >= used; }   // three sequences interleaved: closed to every query only past the used cells
     }
     std::vector<ggml_fp16_t> d((size_t) kv*(cells_mask ? 1 : nb));
     for (int64_t i = 0; i < (cells_mask ? 1 : nb); ++i) {
         for (int64_t j = 0; j < kv; ++j) {
-            const bool open = cells_mask ? mine[j] : mine[j] && vpk[j] <= vpq[i] && (window == 0 || vpq[i] - vpk[j] <= window);
+            bool open = cells_mask ? mine[j] : mine[j] && vpk[j] <= vpq[i] && (window == 0 || vpq[i] - vpk[j] <= window);
+            if (ck == CK_MULTI) { open = open && (j/37)%3 == (i/5)%3; }
             d[i*kv + j] = ggml_fp32_to_fp16(open ? 0.0f : -INFINITY);
         }
     }
@@ -187,8 +191,14 @@ int main(int argc, char ** argv) {
         printf("relative attention scheduler fallback: %s\n", ok ? "PASS" : "FAIL");
         return !ok;
     }
+    const bool far = argc > 1 && std::string(argv[1]) == "far";
     const bool gpu = argc <= 1 || std::string(argv[1]) != "cpu";
     const bool verbose = argc > 2;
+    const auto hash = [](const std::vector<float> & a) {
+        uint64_t h = 1469598103934665603ull;
+        for (size_t i = 0; i < a.size()*sizeof(float); ++i) { h = (h ^ ((const uint8_t *) a.data())[i])*1099511628211ull; }
+        return h;
+    };
     ggml_backend_ptr backend;
     if (gpu) {
         ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
@@ -198,13 +208,15 @@ int main(int argc, char ** argv) {
         backend.reset(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
     }
     // {used cells, queries, cells in the window}; the sizes of the failing server batches are in the list
-    const shape shapes[] = { {185, 185, 256}, {441, 256, 512}, {353, 353, 512}, {512, 512, 512}, {1064, 551, 1280}, {700, 64, 768},
+    const std::vector<shape> near_shapes = { {185, 185, 256}, {441, 256, 512}, {353, 353, 512}, {512, 512, 512}, {1064, 551, 1280}, {700, 64, 768},
                              {701, 65, 768}, {700, 40, 768}, {700, 9, 768}, {700, 4, 768}, {699, 1, 768} };
+    const std::vector<shape> far_shapes = { {3000, 2048, 4096}, {3001, 1983, 4096}, {5000, 65, 5120}, {4093, 2048, 4128}, {5111, 1, 5120} };
+    const std::vector<shape> & shapes = far ? far_shapes : near_shapes;
     int bad = 0, total = 0;
     for (ggml_type type : { GGML_TYPE_Q5_0, GGML_TYPE_F16 }) {
         for (const shape & sh : shapes) {
             for (int cm = 0; cm < 1; ++cm) {
-                for (int ck = 0; ck < 4; ++ck) {
+                for (int ck = 0; ck < (far ? 5 : 4); ++ck) {
                     if (cm && ck == CK_WINDOW) { continue; }       // the one-row mask is for full attention
                     // later cells of the batch: three boundaries, one per residue mod 4
                     std::vector<int64_t> cuts = { 0 };
@@ -219,8 +231,16 @@ int main(int argc, char ** argv) {
                     for (int64_t cut : cuts) {
                         std::vector<float> ref, got;
                         if (!run_once(backend.get(), type, sh, (closed_kind) ck, F_ZERO, cm, cut, ref)) { continue; }
+                        if (far) {
+                            printf("hash %s %lld %lld %lld %s zero %lld %016llx\n", ggml_type_name(type), (long long) sh.used, (long long) sh.nb,
+                                    (long long) sh.kv, ck_name[ck], (long long) cut, (unsigned long long) hash(ref));
+                        }
                         for (int fk = F_RAND; fk <= F_NAN; ++fk) {
                             run_once(backend.get(), type, sh, (closed_kind) ck, (fill_kind) fk, cm, cut, got);
+                            if (far) {
+                                printf("hash %s %lld %lld %lld %s %s %lld %016llx\n", ggml_type_name(type), (long long) sh.used, (long long) sh.nb,
+                                        (long long) sh.kv, ck_name[ck], f_name[fk], (long long) cut, (unsigned long long) hash(got));
+                            }
                             const size_t per_q = got.size()/sh.nb;
                             const int64_t n_cmp = ck == CK_FUTURE ? cut - (sh.used - sh.nb) : sh.nb;
                             size_t n_diff = 0, n_nan = 0; int64_t first = -1, last = -1; double max_diff = 0.0;
