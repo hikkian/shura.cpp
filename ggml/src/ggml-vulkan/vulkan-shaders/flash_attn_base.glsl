@@ -37,6 +37,49 @@ const uint32_t HSV_pad = (HSV + 15) & ~15;
 
 const bool KV_bounds_check = Clamp != 0;
 
+#ifdef FLASH_ATTN_REL
+layout (push_constant) uniform parameter {
+    uint32_t ne1;
+    uint32_t ne2;
+    uint32_t KV;
+    uint32_t nek2;
+    uint32_t pos_k_batch_stride;
+    uint32_t nem3;
+    uint32_t gqa_ratio;
+
+    uint32_t nb01;
+    uint32_t nb02;
+    uint32_t nb03;
+    uint32_t nb11;
+    uint32_t nb12;
+    uint32_t nb13;
+    uint32_t nb21;
+    uint32_t nb22;
+    uint32_t nb23;
+
+    float scale;
+    float max_bias;
+    float logit_softcap;
+    uint32_t mask_n_head_log2;
+
+    uint32_t q_offset;
+    uint32_t k_offset;
+    uint32_t v_offset;
+    uint32_t m_offset;
+    uint32_t s_offset;
+    uint32_t o_offset;
+    uint32_t table_offset;
+    uint32_t pk_offset;
+    uint32_t pq_offset;
+    uint32_t extent;
+    uint32_t mask_stride;
+    uint32_t mask_batch_stride;
+} p;
+
+layout (binding = 6) readonly buffer RelTable {float data_rel[];};
+layout (binding = 7) readonly buffer PosK {int32_t data_pk[];};
+layout (binding = 8) readonly buffer PosQ {int32_t data_pq[];};
+#else
 layout (push_constant) uniform parameter {
     uint32_t N;
     uint32_t KV;
@@ -77,6 +120,7 @@ layout (push_constant) uniform parameter {
     uint32_t split_kv;
     uint32_t k_num;
 } p;
+#endif
 
 #define SINK_ENABLE_BIT (1<<24)
 #define N_LOG2_MASK 0xFFFF
@@ -86,9 +130,11 @@ layout (binding = 4) readonly buffer S {float data_s[];};
 layout (binding = 5) writeonly buffer O {D_TYPE data_o[];};
 layout (binding = 5) writeonly buffer OV4 {D_TYPEV4 data_ov4[];};
 
+#ifndef FLASH_ATTN_REL
 layout (binding = 6) readonly buffer MO {uint32_t data_mask_opt[];};
 
 layout (binding = 7) readonly buffer SP {int32_t data_sparse[];};
+#endif
 
 // Use -FLT_MAX/2 rather than -inf to reduce the possibility of NaNs, e.g. when computing Mold-M.
 #define NEG_FLT_MAX_OVER_2 uintBitsToFloat(0xFEFFFFFF)
@@ -141,7 +187,11 @@ ACC_TYPE perElemOpComputeSlope(const in uint32_t r, const in uint32_t c, const i
 
     uint32_t n_head_log2 = p.mask_n_head_log2 & N_LOG2_MASK;
 
+#ifdef FLASH_ATTN_REL
+    const ACC_TYPE base = exp2(-p.max_bias / float(h < n_head_log2 ? n_head_log2 : 2*n_head_log2));
+#else
     const ACC_TYPE base = ACC_TYPE(h < n_head_log2 ? p.m0 : p.m1);
+#endif
     const int      exph = int(h < n_head_log2 ? h + 1 : 2*(h - n_head_log2) + 1);
 
     return ACC_TYPE(pow(base, ACC_TYPE(exph)));
@@ -152,7 +202,11 @@ ACC_TYPE perElemOpGetSink(const in uint32_t r, const in uint32_t c, const in ACC
 {
     const uint32_t h = iq2 + (r % p.gqa_ratio);
 
+#ifdef FLASH_ATTN_REL
+    return ACC_TYPE(data_s[p.s_offset + h]);
+#else
     return ACC_TYPE(data_s[h]);
+#endif
 }
 
 uint32_t i, N, KV, split_k_index, Tr, start_j, end_j,
@@ -161,6 +215,23 @@ uint32_t i, N, KV, split_k_index, Tr, start_j, end_j,
 
 void init_indices()
 {
+#ifdef FLASH_ATTN_REL
+    KV = p.KV;
+    bool grouped = p.gqa_ratio > 1;
+    N = grouped ? p.gqa_ratio : p.ne2;
+    i = grouped ? 0 : gl_WorkGroupID.x;
+    gqa_iq1 = grouped ? gl_WorkGroupID.x : 0;
+    start_j = 0;
+    end_j = CEIL_DIV(KV, Bc);
+    iq2 = gl_WorkGroupID.y * p.gqa_ratio;
+    iq3 = gl_WorkGroupID.z;
+    ik2 = iv2 = iq2 / (p.ne1 / p.nek2);
+    ik3 = iv3 = iq3;
+    q_stride = grouped ? p.nb02 / 4 : p.nb01;
+    k_stride = p.nb11;
+    v_stride = p.nb21;
+    m_stride = grouped ? 0 : p.mask_stride;
+#else
     N = p.N;
     KV = p.KV;
 
@@ -233,10 +304,12 @@ void init_indices()
         start_j = min(split_k_index * per_blocks, total_blocks);
         end_j   = min((split_k_index + 1) * per_blocks, total_blocks);
     }
+#endif
 }
 
 // Resolve a linear KV slot to a real column; false for inactive (sparse padding/-1, or dense OOB).
 bool fa_kv_index(uint lin, out uint kv_col) {
+#ifndef FLASH_ATTN_REL
     if (USE_SPARSE) {
         if (lin >= p.split_kv) {
             kv_col = 0;
@@ -246,6 +319,7 @@ bool fa_kv_index(uint lin, out uint kv_col) {
         kv_col = idx >= 0 ? uint(idx) : 0;
         return idx >= 0;
     }
+#endif
     kv_col = lin;
     return !KV_bounds_check || lin < KV;
 }

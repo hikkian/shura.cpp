@@ -764,6 +764,11 @@ void process_shaders() {
         }
     }
 
+    string_to_spv("flash_attn_rel", "flash_attn.comp",
+        {{"FLASH_ATTN_REL", "1"}, {"DATA_A_IQ4_NL", "1"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"FLOAT_TYPEV4", "vec4"},
+         {"ACC_TYPE", "float"}, {"ACC_TYPEV2", "vec2"}, {"ACC_TYPEV4", "vec4"},
+         {"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}}, false);
+
     const std::map<std::string, std::string> fa_bf16_dict = {
         {"FLOAT_TYPE",   "bfloat16_t"},
         {"FLOAT_TYPEV2", "bf16vec2"},
@@ -1219,6 +1224,8 @@ void process_shaders() {
     string_to_spv("ssm_scan_f32",          "ssm_scan.comp", {{"A_TYPE", "float"}});
     string_to_spv("ssm_scan_subgroup_f32", "ssm_scan.comp", {{"A_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}});
 
+    string_to_spv("inkling_rows", "inkling_rows.comp", {});
+    string_to_spv("ssm_conv_fused", "ssm_conv_fused.comp", {});
     string_to_spv("ssm_conv_f32", "ssm_conv.comp", {{"A_TYPE", "float"}});
 
     string_to_spv("topk_moe_f32", "topk_moe.comp", {});

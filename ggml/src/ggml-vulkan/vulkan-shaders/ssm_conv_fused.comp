@@ -1,0 +1,68 @@
+#version 450
+
+layout(local_size_x = 128) in;
+
+layout(binding = 0) readonly buffer X { float data_x[]; };
+layout(binding = 1) readonly buffer W { float data_w[]; };
+layout(binding = 2) readonly buffer T { float data_t[]; };
+layout(binding = 3) readonly buffer C { float data_c[]; };
+layout(binding = 4) readonly buffer R { float data_r[]; };
+layout(binding = 5) writeonly buffer D { float data_d[]; };
+
+layout(push_constant) uniform parameter {
+    uvec4 src[5]; // three strides and descriptor offset in floats
+    uint dst_offset;
+    uint taps;
+    uint channels;
+    uint tokens;
+    uint sequences;
+    uint dynamic_heads;
+    uint snapshots;
+    uint has_residual;
+    float scale;
+} p;
+
+uint index_of(uint src, uint i, uint j, uint k) {
+    uvec4 s = p.src[src];
+    return s.w + i*s.x + j*s.y + k*s.z;
+}
+
+void main() {
+    uint total = p.channels*p.tokens*p.sequences;
+    uint step = gl_NumWorkGroups.x*gl_WorkGroupSize.x;
+    for (uint i = gl_GlobalInvocationID.x; i < total; i += step) {
+        uint channel = i % p.channels;
+        uint token = i / p.channels;
+        uint seq = token / p.tokens;
+        uint pos = token % p.tokens;
+        uint slot = p.tokens - 1 - pos;
+
+        precise float sum = 0.0;
+        for (uint k = 0; k < p.taps; ++k) {
+            uint window = pos + k;
+            float x;
+            if (p.snapshots != 0 && window >= p.taps - 1) {
+                uint cur_token = seq*p.tokens + (window - (p.taps - 1));
+                x = data_c[index_of(3, channel, cur_token, 0)];
+            } else {
+                x = data_x[index_of(0, window, channel, seq)];
+            }
+            if (slot < p.snapshots && k > 0) {
+                uint state = ((slot*p.sequences + seq)*p.channels + channel)*(p.taps - 1) + k - 1;
+                data_d[p.dst_offset + total + state] = x;
+            }
+            float tap = data_w[index_of(1, k, channel, 0)];
+            if (p.dynamic_heads != 0) {
+                uint head = channel / (p.channels / p.dynamic_heads);
+                tap += data_t[index_of(2, p.taps - 1 - k, head, token)];
+            }
+            sum += x*tap;
+        }
+
+        precise float conv = (data_c[index_of(3, channel, token, 0)] + sum)*p.scale;
+        if (p.has_residual != 0) {
+            conv = data_r[index_of(4, channel, token, 0)] + conv;
+        }
+        data_d[p.dst_offset + i] = conv;
+    }
+}

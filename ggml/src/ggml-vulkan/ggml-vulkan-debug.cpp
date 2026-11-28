@@ -1018,6 +1018,13 @@ void ggml_vk_check_results_0(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
             if (src_clone[4]) {
                 ggml_flash_attn_ext_add_sinks(tensor_clone, src_clone[4]);
             }
+        } else if (tensor->op == GGML_OP_FLASH_ATTN_EXT_REL || tensor->op == GGML_OP_CLIP_NORM ||
+                   tensor->op == GGML_OP_RMS_NORM_CONCAT || tensor->op == GGML_OP_LOOP_GATE ||
+                   tensor->op == GGML_OP_SITU || tensor->op == GGML_OP_DEPTH_MIX || tensor->op == GGML_OP_SSM_CONV_FUSED) {
+            tensor_clone = ggml_dup_tensor(ggml_ctx, tensor);
+            tensor_clone->op = tensor->op;
+            memcpy(tensor_clone->op_params, tensor->op_params, sizeof(tensor->op_params));
+            std::copy(src_clone.begin(), src_clone.end(), tensor_clone->src);
         } else if (tensor->op == GGML_OP_MUL_MAT) {
             tensor_clone = ggml_mul_mat(ggml_ctx, src_clone[0], src_clone[1]);
         } else if (tensor->op == GGML_OP_MUL_MAT_ID) {

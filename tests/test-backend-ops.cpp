@@ -10248,8 +10248,12 @@ struct test_flash_attn_ext_rel : public test_case {
     const bool shuffled; // cells in a shuffled order of positions (with gaps in the positions) instead of consecutive ones
     const bool dense;    // INK5d: false = only the rel op (the dense-mask half needs [kv, nb, n_head] f16 + f32 tables: GiBs at a long cache), for perf
     const int64_t window;
+    const bool edge_positions;
 
     std::string vars() override {
+        if (edge_positions) {
+            return VARS_TO_STR6(kv, nb, type_KV, shuffled, dense, edge_positions);
+        }
         if (window) {
             return VARS_TO_STR4(kv, nb, type_KV, window);
         }
@@ -10270,8 +10274,8 @@ struct test_flash_attn_ext_rel : public test_case {
 
     std::string op_desc(ggml_tensor *) override { return ggml_op_name(GGML_OP_FLASH_ATTN_EXT_REL); }
 
-    test_flash_attn_ext_rel(int64_t kv, int64_t nb, ggml_type type_KV, bool shuffled, bool dense = true, int64_t window = 0)
-        : kv(kv), nb(nb), type_KV(type_KV), shuffled(shuffled), dense(dense), window(window) {}
+    test_flash_attn_ext_rel(int64_t kv, int64_t nb, ggml_type type_KV, bool shuffled, bool dense = true, int64_t window = 0, bool edge_positions = false)
+        : kv(kv), nb(nb), type_KV(type_KV), shuffled(shuffled), dense(dense), window(window), edge_positions(edge_positions) {}
 
     // positions: pos_k[kv], pos_q[nb]
     void positions(std::vector<int32_t> & pk, std::vector<int32_t> & pq) const {
@@ -10296,12 +10300,35 @@ struct test_flash_attn_ext_rel : public test_case {
         for (int64_t j = 0; j < n_past; ++j) { if (shuffled && j > 0 && rnd() % 50 == 0) p += 1 + rnd() % 3000; pk[j] = (int32_t) p++; }
         for (int64_t i = 0; i < nb; ++i) { pq[i] = (int32_t) (p + i); pk[n_past + i] = pq[i]; }
         if (shuffled) { for (int64_t j = kv - 1; j > 0; --j) { std::swap(pk[j], pk[rnd() % (j + 1)]); } }
+        if (edge_positions) {
+            pk[0] = pq[0] - EXTENT - 7;
+            pk[1] = -1;
+            pk[2] = pq.back() + 1;
+        }
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, HS, nb, N_Q_HEADS, 1); ggml_set_name(q, "q");
-        ggml_tensor * k = ggml_new_tensor_4d(ctx, type_KV, HS, kv, N_KV_HEADS, 1); ggml_set_name(k, "k");
-        ggml_tensor * v = ggml_new_tensor_4d(ctx, type_KV, HS, kv, N_KV_HEADS, 1); ggml_set_name(v, "v");
+        ggml_tensor * q;
+        ggml_tensor * k;
+        ggml_tensor * v;
+        if (edge_positions && !dense) {
+            // Strided Q/K/V views with offsets measured in vectors or quantized blocks.
+            auto view = [&](ggml_type type, int64_t rows, int64_t heads, size_t offset) {
+                ggml_tensor * base = ggml_new_tensor_3d(ctx, type, HS, heads + 1, rows);
+                return ggml_view_4d(ctx, base, HS, rows, heads, 1, base->nb[2], base->nb[1], base->nb[3], offset);
+            };
+            const size_t kv_offset = type_KV == GGML_TYPE_F16 ? 4*sizeof(ggml_fp16_t) : ggml_type_size(type_KV);
+            q = view(GGML_TYPE_F32, nb, N_Q_HEADS, 4*sizeof(float));
+            k = view(type_KV, kv, N_KV_HEADS, kv_offset);
+            v = view(type_KV, kv, N_KV_HEADS, kv_offset);
+        } else {
+            q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, HS, nb, N_Q_HEADS, 1);
+            k = ggml_new_tensor_4d(ctx, type_KV, HS, kv, N_KV_HEADS, 1);
+            v = ggml_new_tensor_4d(ctx, type_KV, HS, kv, N_KV_HEADS, 1);
+        }
+        ggml_set_name(q, "q");
+        ggml_set_name(k, "k");
+        ggml_set_name(v, "v");
         ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, 1); ggml_set_name(m, "m");
         ggml_tensor * t = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, EXTENT + 1, N_Q_HEADS, nb, 1); ggml_set_name(t, "t");
         ggml_tensor * pk = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kv, 1); ggml_set_name(pk, "pk");
@@ -10354,7 +10381,7 @@ struct test_flash_attn_ext_rel : public test_case {
                 for (int64_t i = 0; i < nb; ++i) {
                     for (int64_t j = 0; j < kv; ++j) {
                         const int32_t dist = pq[i] - pk[j];
-                        const bool visible = pk[j] >= 0 && dist >= 0 && (!window || dist < window);
+                        const bool visible = (edge_positions && j < 3) || (pk[j] >= 0 && dist >= 0 && (!window || dist < window));
                         d[i*kv + j] = ggml_fp32_to_fp16(visible ? 0.0f : -INFINITY);
                     }
                 }
@@ -14746,6 +14773,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext_rel(1280, 65, GGML_TYPE_F16, true));
     test_cases.emplace_back(new test_flash_attn_ext_rel(3075, 65, GGML_TYPE_F16, false, false, 1024));
     test_cases.emplace_back(new test_flash_attn_ext_rel(3076, 65, GGML_TYPE_Q8_0, false, false, 1024));
+    for (int64_t nb : {1, 8, 64, 65, 512}) {
+        test_cases.emplace_back(new test_flash_attn_ext_rel(nb + 21, nb, GGML_TYPE_Q5_0, true, nb <= 64, 0, true));
+    }
     // MTP verify batch and a larger batch with a grouped f16 copy of the quantized cache.
     for (ggml_type tkv : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q5_0, GGML_TYPE_Q4_0}) {
         test_cases.emplace_back(new test_flash_attn_ext_rel(1280, 3, tkv, true));

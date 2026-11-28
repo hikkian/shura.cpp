@@ -1,0 +1,195 @@
+#version 450
+
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint mode = 0;
+const uint clip_norm = 0;
+const uint rms_norm_concat = 1;
+const uint loop_gate = 2;
+const uint situ = 3;
+const uint depth_mix = 4;
+
+layout(binding = 0) readonly buffer A { float a[]; };
+layout(binding = 1) readonly buffer B { float b[]; };
+layout(binding = 2) readonly buffer C { float c[]; };
+layout(binding = 3) readonly buffer E { float e[]; };
+layout(binding = 4) writeonly buffer D { float d[]; };
+
+layout(push_constant) uniform parameter {
+    uvec4 src[4]; // row strides and descriptor offset in floats
+    uint width;
+    uint ne1;
+    uint ne2;
+    uint rows;
+    uint dst_offset;
+    uint aux_width;
+    uint aux_ne1;
+    uint aux_ne2;
+    uint aux_ne3;
+    uint a_stride;
+    uint b_stride;
+    float param0;
+    float param1;
+} p;
+
+shared float partial[128];
+shared float scores[129]; // up to 128 stacked states plus the current state
+
+float sum_workgroup(float value) {
+    uint tid = gl_LocalInvocationIndex;
+    partial[tid] = value;
+    barrier();
+    for (uint step = 64; step > 0; step /= 2) {
+        if (tid < step) {
+            partial[tid] += partial[tid + step];
+        }
+        barrier();
+    }
+    float total = partial[0];
+    barrier();
+    return total;
+}
+
+uint row_offset(uint src, uvec3 row) {
+    uvec4 s = p.src[src];
+    return s.w + s.x*row.x + s.y*row.y + s.z*row.z;
+}
+
+float clip_input(uint ai, uint bi, uint col) {
+    float x = a[ai + col*p.a_stride];
+    if (p.aux_ne1 != 0) {
+        x *= b[bi + col*p.b_stride];
+    }
+    return x;
+}
+
+void mix_depth(uvec3 row, uint out_base) {
+    uint tid = gl_LocalInvocationIndex;
+    uint ai = row_offset(0, uvec3(row.y, 0, 0));
+    uint bi = row_offset(1, uvec3(row.x, 0, 0));
+    uint ci = row_offset(2, uvec3(0, row.y, 0));
+
+    float sum_sq = 0.0;
+    float dot_cur = 0.0;
+    for (uint i = tid; i < p.width; i += gl_WorkGroupSize.x) {
+        float x = a[ai + i];
+        sum_sq += x*x;
+        if (p.aux_width != 0) {
+            dot_cur += x*b[bi + i];
+        }
+    }
+    float rms_scale = inversesqrt(sum_workgroup(sum_sq)/float(p.width) + p.param0);
+    if (p.aux_width == 0) {
+        for (uint i = tid; i < p.width; i += gl_WorkGroupSize.x) {
+            d[out_base + i] = a[ai + i]*rms_scale;
+        }
+        return;
+    }
+
+    float score_scale = inversesqrt(float(p.width));
+    for (uint j = 0; j < p.aux_width; ++j) {
+        float dot_entry = 0.0;
+        uint entry = ci + j*p.src[2].x;
+        for (uint i = tid; i < p.width; i += gl_WorkGroupSize.x) {
+            dot_entry += c[entry + i]*b[bi + i];
+        }
+        float score = sum_workgroup(dot_entry)*score_scale;
+        if (tid == 0) {
+            scores[j] = score;
+        }
+    }
+    float score = sum_workgroup(dot_cur)*(rms_scale*score_scale);
+    if (tid == 0) {
+        scores[p.aux_width] = score;
+        float max_score = score;
+        for (uint j = 0; j < p.aux_width; ++j) {
+            max_score = max(max_score, scores[j]);
+        }
+        float sum = 0.0;
+        for (uint j = 0; j <= p.aux_width; ++j) {
+            scores[j] = exp(scores[j] - max_score);
+            sum += scores[j];
+        }
+        float inv_sum = 1.0/sum;
+        for (uint j = 0; j <= p.aux_width; ++j) {
+            scores[j] *= inv_sum;
+        }
+        scores[p.aux_width] *= rms_scale;
+    }
+    barrier();
+
+    for (uint i = tid; i < p.width; i += gl_WorkGroupSize.x) {
+        float result = 0.0;
+        for (uint j = 0; j < p.aux_width; ++j) {
+            result += c[ci + j*p.src[2].x + i]*scores[j];
+        }
+        d[out_base + i] = result + a[ai + i]*scores[p.aux_width];
+    }
+    barrier();
+}
+
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    for (uint r = gl_WorkGroupID.x; r < p.rows; r += gl_NumWorkGroups.x) {
+        uvec3 row = uvec3(r % p.ne1, r / p.ne1 % p.ne2, r / p.ne1 / p.ne2);
+        uint ai = row_offset(0, row);
+        uint bi = row_offset(1, row);
+        uint out_base = p.dst_offset + r*p.width;
+
+        if (mode == clip_norm) {
+            if (p.aux_ne1 != 0) {
+                bi = row_offset(1, row % uvec3(p.aux_ne1, p.aux_ne2, p.aux_ne3));
+            }
+            float sum_sq = 0.0;
+            for (uint i = tid; i < p.width; i += gl_WorkGroupSize.x) {
+                float v = clip_input(ai, bi, i);
+                sum_sq += v*v;
+            }
+            float factor = clamp(p.param0/(sqrt(sum_workgroup(sum_sq)) + 1e-6), 0.0, 1.0);
+            for (uint i = tid; i < p.width; i += gl_WorkGroupSize.x) {
+                d[out_base + i] = clip_input(ai, bi, i)*factor;
+            }
+        } else if (mode == rms_norm_concat) {
+            uint width_b = p.width - p.aux_width;
+            float sum_a = 0.0;
+            float sum_b = 0.0;
+            for (uint i = tid; i < p.aux_width; i += gl_WorkGroupSize.x) {
+                float x = a[ai + i];
+                sum_a += x*x;
+            }
+            for (uint i = tid; i < width_b; i += gl_WorkGroupSize.x) {
+                float x = b[bi + i];
+                sum_b += x*x;
+            }
+            float scale_a = inversesqrt(sum_workgroup(sum_a)/float(p.aux_width) + p.param0);
+            float scale_b = inversesqrt(sum_workgroup(sum_b)/float(width_b) + p.param0);
+            for (uint i = tid; i < p.aux_width; i += gl_WorkGroupSize.x) {
+                d[out_base + i] = a[ai + i]*scale_a;
+            }
+            for (uint i = tid; i < width_b; i += gl_WorkGroupSize.x) {
+                d[out_base + p.aux_width + i] = b[bi + i]*scale_b;
+            }
+        } else if (mode == loop_gate) {
+            uint ci = row_offset(2, row);
+            uint ei = row_offset(3, row);
+            for (uint i = tid; i < p.width; i += gl_WorkGroupSize.x) {
+                float cur = a[ai + i];
+                precise float result = (cur - tanh(e[ei + i])*cur) + tanh(c[ci + i])*b[bi + i];
+                d[out_base + i] = result;
+            }
+        } else if (mode == situ) {
+            float inv_beta = 1.0/p.param0;
+            float inv_linear_beta = p.param1 > 0.0 ? 1.0/p.param1 : 0.0;
+            for (uint i = tid; i < p.width; i += gl_WorkGroupSize.x) {
+                float g = a[ai + i];
+                float u = b[bi + i];
+                float act = (p.param0*tanh(g*inv_beta))*(1.0/(1.0 + exp(-g)));
+                if (p.param1 > 0.0) {
+                    u = p.param1*tanh(u*inv_linear_beta);
+                }
+                d[out_base + i] = act*u;
+            }
+        } else {
+            mix_depth(row, out_base);
+        }
+    }
+}

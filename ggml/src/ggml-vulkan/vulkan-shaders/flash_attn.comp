@@ -108,15 +108,24 @@ void main() {
 #define tile_row(r) (row_tid * rows_per_thread + (r))
 
     uint32_t q_offset = gqa_iq1*p.nb01 + (iq2*p.nb02 + iq3*p.nb03) / 4;
+#ifdef FLASH_ATTN_REL
+    q_offset += p.q_offset;
+#endif
 
     [[unroll]] for (uint32_t idx = 0; idx < Br * HSK / 4; idx += gl_WorkGroupSize.x) {
         uint32_t d = (idx + tid) % (HSK / 4);
         uint32_t r = (idx + tid) / (HSK / 4);
         const bool is_in_bounds = r < Br && d < HSK / 4 && i * Br + r < N;
 #ifndef MMQ
+#ifdef FLASH_ATTN_REL
+        if (r < Br) {
+            Qf[r * qf_stride + d] = is_in_bounds ? data_qv4[q_offset / 4 + (i * Br + r) * q_stride / 4 + d] : vec4(0.0);
+        }
+#else
         if (is_in_bounds) {
             Qf[r * qf_stride + d] = FLOAT_TYPEV4(data_qv4[q_offset / 4 + (i * Br + r) * q_stride / 4 + d] * p.scale);
         }
+#endif
 #else
         const uint buf_ib = r * qf_stride + d / 8;
         const uint buf_iqs = d % 8;
@@ -172,13 +181,21 @@ void main() {
         }
     }
 
+#ifndef FLASH_ATTN_REL
     const uint32_t mo_stride = CEIL_DIV(KV, 16 * Bc);
     // mo_offset will point to the tile starting at row i*Br and col 0
     uint32_t mo_offset = mo_stride * i;
+#endif
 
     // FaBlockBytesK/V == 2 for f16, 16 for f32, ggml block byte size for quants.
     uint32_t k_offset = (ik2*p.nb12 + ik3*p.nb13) / FaBlockBytesK;
     uint32_t v_offset = (iv2*p.nb22 + iv3*p.nb23) / FaBlockBytesV;
+#ifdef FLASH_ATTN_REL
+    k_offset += p.k_offset;
+    v_offset += p.v_offset;
+    uint32_t m_offset = p.m_offset + gqa_iq1*p.mask_stride + (iq3 % p.nem3)*p.mask_batch_stride;
+    uint32_t pk_offset = p.pk_offset + iq3*p.pos_k_batch_stride;
+#else
     uint32_t m_offset = gqa_iq1*KV;
     if (p.nem2 != 1 || p.nem3 != 1) {
         m_offset += ((iq3 % p.nem3) * p.nem2 + (iq2 % p.nem2)) * p.nem1 * KV;
@@ -187,11 +204,13 @@ void main() {
 
     uint32_t mask_opt = 0;
     uint32_t mask_opt_idx = ~0;
+#endif
     uint32_t mask_opt_bits = 0;
 
     [[dont_unroll]]
     for (uint32_t j = start_j; j < end_j; ++j) {
         if (MASK_ENABLE) {
+#ifndef FLASH_ATTN_REL
             if (USE_MASK_OPT && mask_opt_idx != j / 16) {
                 mask_opt_idx = j / 16;
                 mask_opt = data_mask_opt[mo_offset + mask_opt_idx];
@@ -201,9 +220,12 @@ void main() {
                 // skip this block
                 continue;
             }
+#endif
             // Only load if the block is not all zeros
             if (mask_opt_bits != MASK_OPT_ALL_ZERO) {
+#ifndef FLASH_ATTN_REL
                 bool nem1_bounds_check = !(p.gqa_ratio > 1) && (p.nem1 % Br) != 0;
+#endif
 
                 float max_mask = NEG_FLT_MAX_OVER_2;
                 barrier();
@@ -213,7 +235,11 @@ void main() {
                     if (idx + tid < Bc * Br) {
                         uint32_t kcol;
                         bool kv_active = fa_kv_index(j * Bc + c, kcol);
+#ifdef FLASH_ATTN_REL
+                        if (kv_active && i * Br + r < N) {
+#else
                         if (kv_active && (!nem1_bounds_check || i * Br + r < p.nem1)) {
+#endif
                             FLOAT_TYPE m = FLOAT_TYPE(data_m[m_offset + (i * Br + r) * m_stride + kcol]);
                             masksh[c * masksh_stride + r] = m;
                             max_mask = max(max_mask, float(m));
@@ -444,6 +470,14 @@ void main() {
             }
         }
 
+#ifdef FLASH_ATTN_REL
+        [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
+            [[unroll]] for (uint32_t c = 0; c < cols_per_thread; ++c) {
+                Sf[r][c] *= p.scale;
+            }
+        }
+#endif
+
         if (LOGIT_SOFTCAP) {
             [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
                 [[unroll]] for (uint32_t c = 0; c < cols_per_thread; ++c) {
@@ -452,6 +486,38 @@ void main() {
             }
         }
 
+#ifdef FLASH_ATTN_REL
+        [[unroll]] for (uint32_t c = 0; c < cols_per_thread; ++c) {
+            uint32_t col = c * cols_per_iter + col_tid;
+            uint32_t key = j * Bc + col;
+            if (key >= KV) {
+                continue;
+            }
+            int32_t pk = data_pk[pk_offset + key];
+            [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
+                uint32_t row = tile_row(r);
+                if (i * Br + row >= N) {
+                    continue;
+                }
+                if (MASK_ENABLE) {
+                    float mv = slope[r]*masksh[col * masksh_stride + row];
+                    if (isinf(mv) && mv < 0.0) {
+                        Sf[r][c] = mv;
+                        continue;
+                    }
+                    Sf[r][c] += mv;
+                }
+                uint32_t query = p.gqa_ratio > 1 ? gqa_iq1 : i * Br + row;
+                uint32_t head = iq2 + row % p.gqa_ratio;
+                uint32_t batch_query = iq3*p.ne2 + query;
+                int32_t pq = data_pq[p.pq_offset + batch_query];
+                uint32_t dist = uint32_t(pq) - uint32_t(pk);
+                uint32_t rel_row = pk >= 0 && pq >= pk ? min(dist, p.extent) : p.extent;
+                uint32_t rel_base = (batch_query*p.ne1 + head)*(p.extent + 1);
+                Sf[r][c] += data_rel[p.table_offset + rel_base + rel_row];
+            }
+        }
+#else
         if (MASK_ENABLE && mask_opt_bits != MASK_OPT_ALL_ZERO) {
             [[unroll]] for (uint32_t c = 0; c < cols_per_thread; ++c) {
                 [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
@@ -461,6 +527,7 @@ void main() {
                 }
             }
         }
+#endif
 
         float eMf[rows_per_thread];
         [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
@@ -665,6 +732,7 @@ void main() {
 
     // If there is split_k, then the split_k resolve shader does the final
     // division by L. Store the intermediate O value and per-row m and L values.
+#ifndef FLASH_ATTN_REL
     if (p.k_num > 1) {
         if (p.gqa_ratio > 1) {
             // note: O and Q have swapped coord 1,2.
@@ -710,6 +778,7 @@ void main() {
         return;
     }
 
+#endif
     if ((p.mask_n_head_log2 & SINK_ENABLE_BIT) != 0) {
         [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
             float sink = perElemOpGetSink(tile_row(r), 0u, ACC_TYPE(0), iq2);
@@ -746,6 +815,9 @@ void main() {
     }
 
     uint32_t o_offset = (gqa_iq1*p.ne1*HSV + iq3*p.ne2*p.ne1*HSV) / 4;
+#ifdef FLASH_ATTN_REL
+    o_offset += p.o_offset / 4;
+#endif
 
     if (p.gqa_ratio > 1) {
         [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {

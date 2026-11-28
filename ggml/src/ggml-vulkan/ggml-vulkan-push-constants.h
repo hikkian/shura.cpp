@@ -154,6 +154,21 @@ struct vk_flash_attn_push_constants {
 
 static_assert(sizeof(vk_flash_attn_push_constants) <= 128, "sizeof(vk_flash_attn_push_constants) must be <= 128");
 
+struct vk_flash_attn_rel_push_constants {
+    uint32_t ne1, ne2, KV;
+    uint32_t nek2, pos_k_batch_stride, nem3, gqa_ratio;
+    uint32_t nb01, nb02, nb03;
+    uint32_t nb11, nb12, nb13;
+    uint32_t nb21, nb22, nb23;
+    float scale, max_bias, logit_softcap;
+    uint32_t mask_n_head_log2;
+    uint32_t q_offset, k_offset, v_offset, m_offset, s_offset, o_offset;
+    uint32_t table_offset, pk_offset, pq_offset;
+    uint32_t extent, mask_stride, mask_batch_stride;
+};
+
+static_assert(sizeof(vk_flash_attn_rel_push_constants) == 128, "flash_attn_rel push constant layout");
+
 struct vk_xe_fa_push_constants {
     uint32_t neq1;
     uint32_t neq2;
@@ -804,6 +819,24 @@ struct vk_op_ssm_scan_push_constants {
     uint32_t n_head, d_head, n_group, n_tok;
     uint32_t n_seq, K;
 };
+
+struct vk_op_inkling_rows_push_constants {
+    uint32_t src[4][4];
+    uint32_t width, ne1, ne2, rows, dst_offset;
+    uint32_t aux_width, aux_ne1, aux_ne2, aux_ne3;
+    uint32_t a_stride, b_stride;
+    float param0, param1;
+};
+
+struct vk_op_ssm_conv_fused_push_constants {
+    uint32_t src[5][4];
+    uint32_t dst_offset, taps, channels, tokens, sequences;
+    uint32_t dynamic_heads, snapshots, has_residual;
+    float scale;
+};
+
+static_assert(sizeof(vk_op_inkling_rows_push_constants) == 116, "inkling_rows push constant layout");
+static_assert(sizeof(vk_op_ssm_conv_fused_push_constants) == 116, "ssm_conv_fused push constant layout");
 
 struct vk_op_ssm_conv_push_constants {
     uint32_t nb01, nb02;
