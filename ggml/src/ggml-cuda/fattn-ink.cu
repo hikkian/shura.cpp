@@ -25,6 +25,7 @@
 #include "fattn-common.cuh"
 #include "dequantize.cuh"
 
+#include <atomic>
 #include <climits>
 #include <type_traits>
 
@@ -62,6 +63,8 @@ struct ink_params {
     size_t mask_stride;
     bool edge;           // SHURA (KVREAD1): see "lonely" keys below
     bool far;            // SHURA (ATTN-LONG): tiles without a key within the extent read no bias table
+    const uint8_t * open; // SHURA (ATTN-CUT): [ntiles_q][n_key_tiles_all] 1 = every query of the tile has mask 0 on every key
+    int n_key_tiles_all;
     int n_q, n_kv, n_head, extent;
     float scale;
 };
@@ -142,7 +145,41 @@ static __device__ __forceinline__ void ink_load_kv(
 }
 #endif // defined(RDNA3_0)
 
-template <ggml_type type_k, ggml_type type_v>
+// SHURA (ATTN-CUT): one block per (query tile, key tile): 1 if the mask of every query of the tile is 0 on all tile_k keys.
+// Such a key tile far from the queries (no key within the relative extent) needs neither the mask nor the bias table.
+constexpr int open_threads = 2*queries_per_block;
+
+static __global__ __launch_bounds__(open_threads) void flash_attn_ink_open(
+        const half * mask, size_t mask_stride, int n_q, int n_kv, int n_key_tiles_all, uint8_t * open) {
+    const int query_tile = blockIdx.x;
+    const int key_tile = blockIdx.y;
+    const int qi = threadIdx.x % queries_per_block;
+    const int part = threadIdx.x / queries_per_block;   // which half of the tile_k keys
+    const int q = query_tile*queries_per_block + qi;
+    const int key0 = key_tile*tile_k;
+    __shared__ int closed;
+    if (threadIdx.x == 0) {
+        closed = key0 + tile_k > n_kv ? 1 : 0;
+    }
+    __syncthreads();
+    if (!closed && q < n_q) {
+        const half * row = mask + size_t(q)*mask_stride + key0 + part*(tile_k/2);
+        bool ok = true;
+#pragma unroll
+        for (int i = 0; i < tile_k/2; ++i) {
+            ok &= __half2float(row[i]) == 0.0f;
+        }
+        if (!ok) {
+            atomicOr(&closed, 1);
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        open[size_t(query_tile)*n_key_tiles_all + key_tile] = closed ? 0 : 1;
+    }
+}
+
+template <ggml_type type_k, ggml_type type_v, bool CUT>
 __launch_bounds__(threads, 1)
 static __global__ void flash_attn_ink(const ink_params p) {
 #if defined(RDNA3_0)
@@ -240,7 +277,13 @@ static __global__ void flash_attn_ink(const ink_params p) {
                 for (int r = 0; r < wmma_dim/2; ++r) {
                     const int j = slab*wmma_dim + 2*r + lh;
                     const int key = key0 + j;
-                    const float mask_val = valid_q && key < kv_end ? __half2float(mask[key]) : -INFINITY;
+                    float mask_val;
+                    if constexpr (CUT && !NEAR) {
+                        // an open tile: every key of it is visible to every query of this wave, so its mask is 0
+                        mask_val = valid_q ? 0.0f : -INFINITY;
+                    } else {
+                        mask_val = valid_q && key < kv_end ? __half2float(mask[key]) : -INFINITY;
+                    }
                     float score = -INFINITY;
                     if (mask_val != -INFINITY) {
                         const int pk = pos_lds[j];
@@ -254,7 +297,11 @@ static __global__ void flash_attn_ink(const ink_params p) {
             }
         };
         bool near = true;
-        if (p.far) {
+        bool open_tile = false;
+        if constexpr (CUT) {
+            open_tile = p.open[size_t(query_tile)*p.n_key_tiles_all + key0/tile_k] != 0;
+        }
+        if (CUT ? open_tile : p.far) {
             bool near_lane = false;
 #pragma unroll
             for (int slab = 0; slab < n_key_tiles; ++slab) {
@@ -379,17 +426,17 @@ static bool ink_kv_type_supported(ggml_type type) {
     return type == GGML_TYPE_F16 || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q5_0;
 }
 
-template <ggml_type type_k>
+template <ggml_type type_k, bool CUT>
 static void ink_launch(ggml_type type_v, const ggml_cuda_kernel_launch_params & lp, const ink_params & p) {
     switch (type_v) {
         case GGML_TYPE_F16:
-            ggml_cuda_kernel_launch(flash_attn_ink<type_k, GGML_TYPE_F16>, lp, p);
+            ggml_cuda_kernel_launch(flash_attn_ink<type_k, GGML_TYPE_F16, CUT>, lp, p);
             break;
         case GGML_TYPE_Q8_0:
-            ggml_cuda_kernel_launch(flash_attn_ink<type_k, GGML_TYPE_Q8_0>, lp, p);
+            ggml_cuda_kernel_launch(flash_attn_ink<type_k, GGML_TYPE_Q8_0, CUT>, lp, p);
             break;
         case GGML_TYPE_Q5_0:
-            ggml_cuda_kernel_launch(flash_attn_ink<type_k, GGML_TYPE_Q5_0>, lp, p);
+            ggml_cuda_kernel_launch(flash_attn_ink<type_k, GGML_TYPE_Q5_0, CUT>, lp, p);
             break;
         default:
             GGML_ABORT("unsupported INK V type");
@@ -485,16 +532,31 @@ void ggml_cuda_flash_attn_ext_ink(ggml_backend_cuda_context & ctx, ggml_tensor *
             p.mask, kv_max.ptr, p.n_kv, p.n_q, int64_t(p.mask_stride), int64_t(0), nullptr);
     }
 
+    static const bool cut = []() { const char * e = getenv("SHURA_INK_FA_CUTFAR"); return e && e[0] == '1'; }();
+    ggml_cuda_pool_alloc<uint8_t> open(ctx.pool());
+    if (cut) {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true)) {
+            GGML_LOG_WARN("%s: SHURA_INK_FA_CUTFAR active: far open key tiles read neither mask nor bias\n", __func__);
+        }
+        p.n_key_tiles_all = (p.n_kv + tile_k - 1)/tile_k;
+        open.alloc(size_t(ntiles_q)*p.n_key_tiles_all);
+        p.open = open.ptr;
+        const ggml_cuda_kernel_launch_params open_lp(dim3(ntiles_q, p.n_key_tiles_all), dim3(open_threads), 0, stream);
+        ggml_cuda_kernel_launch(flash_attn_ink_open, open_lp,
+            p.mask, p.mask_stride, p.n_q, p.n_kv, p.n_key_tiles_all, open.ptr);
+    }
+
     const ggml_cuda_kernel_launch_params lp(dim3(ntiles_q, k->ne[2]), dim3(threads), 0, stream);
     switch (k->type) {
         case GGML_TYPE_F16:
-            ink_launch<GGML_TYPE_F16>(v->type, lp, p);
+            cut ? ink_launch<GGML_TYPE_F16, true>(v->type, lp, p) : ink_launch<GGML_TYPE_F16, false>(v->type, lp, p);
             break;
         case GGML_TYPE_Q8_0:
-            ink_launch<GGML_TYPE_Q8_0>(v->type, lp, p);
+            cut ? ink_launch<GGML_TYPE_Q8_0, true>(v->type, lp, p) : ink_launch<GGML_TYPE_Q8_0, false>(v->type, lp, p);
             break;
         case GGML_TYPE_Q5_0:
-            ink_launch<GGML_TYPE_Q5_0>(v->type, lp, p);
+            cut ? ink_launch<GGML_TYPE_Q5_0, true>(v->type, lp, p) : ink_launch<GGML_TYPE_Q5_0, false>(v->type, lp, p);
             break;
         default:
             GGML_ABORT("unsupported INK K type");
