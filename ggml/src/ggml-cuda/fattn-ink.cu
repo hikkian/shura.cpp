@@ -532,7 +532,8 @@ void ggml_cuda_flash_attn_ext_ink(ggml_backend_cuda_context & ctx, ggml_tensor *
             p.mask, kv_max.ptr, p.n_kv, p.n_q, int64_t(p.mask_stride), int64_t(0), nullptr);
     }
 
-    static const bool cut = []() { const char * e = getenv("SHURA_INK_FA_CUTFAR"); return e && e[0] == '1'; }();
+    static const bool cutfar = []() { const char * e = getenv("SHURA_INK_FA_CUTFAR"); return e && e[0] == '1'; }();
+    const bool cut = cutfar && far; // part of the far-tile path: SHURA_INK_FA_FAR=0 brings the whole old path back
     ggml_cuda_pool_alloc<uint8_t> open(ctx.pool());
     if (cut) {
         static std::atomic<bool> logged{false};
