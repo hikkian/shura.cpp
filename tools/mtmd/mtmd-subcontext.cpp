@@ -261,7 +261,7 @@ mtmd_subcontext::support_info_graph mtmd_subcontext::reserve_compute_meta(const 
         res.ops.push_back({node, true});
         if (!ggml_backend_supports_op(backends.backend, node)) {
             res.ops.back().is_accel = false;
-            if (node->op == GGML_OP_FLASH_ATTN_EXT) {
+            if (node->op == GGML_OP_FLASH_ATTN_EXT || node->op == GGML_OP_FLASH_ATTN_EXT_REL) {
                 res.fattn    = false;
                 res.fattn_op = node;
             }

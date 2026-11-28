@@ -2,12 +2,14 @@
 // (shapes of Inkling 2 Mini: head 128, 24 query heads on 8 K/V heads, extent 1024), K/V of the closed cells filled with zeros
 // (reference), random values, huge values (K +-1e4, V +-5e3) and NaN rows. Closed kinds: empty cells, cells of another sequence, cells older than a
 // sliding window, and later cells of the batch itself (causality: only the queries before them are compared).
-// Usage: test-kvread [gpu|cpu] [verbose]   the attention kernel follows the SHURA_INK_FA_* variables; exit 1 on any difference
+// Usage: test-kvread [gpu|cpu|fallback] [verbose]   the attention kernel follows the SHURA_INK_FA_* variables; exit 1 on any difference
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
+#include "../ggml/src/ggml-backend-impl.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -29,7 +31,7 @@ static float rndf() { return ((float) (int) (rnd() % 2001) - 1000.0f)/1000.0f; }
 
 // runs the node once; out gets [n_q_head*head, nb] floats
 static bool run_once(ggml_backend_t backend, ggml_type type, shape sh, closed_kind ck, fill_kind fk, bool cells_mask, int64_t cut,
-                     std::vector<float> & out_data) {
+                     std::vector<float> & out_data, ggml_backend_sched_t sched = nullptr) {
     const int64_t kv = sh.kv, nb = sh.nb, used = sh.used;
     rs = 0x9E3779B97F4A7C15ull ^ (uint64_t) (used*1000003 + nb*10007 + kv*101 + ck);
 
@@ -52,7 +54,9 @@ static bool run_once(ggml_backend_t backend, ggml_type type, shape sh, closed_ki
 
     ggml_tensor * out = ggml_flash_attn_ext_rel(c, q, k, v, m, t, pk, pq, scale, 0.0f, 0.0f);
     ggml_flash_attn_ext_add_sinks(out, s);
-    ggml_prec_set_acc(out, GGML_PREC_F32);
+    if (out->op != GGML_OP_FLASH_ATTN_EXT_REL || !ggml_prec_set_acc(out, GGML_PREC_F32)) {
+        return false;
+    }
     GGML_UNUSED(cells_mask);   // this engine has no one-row mask (DMASK1)
     ggml_set_output(out);
     if (!ggml_backend_supports_op(backend, out)) {
@@ -60,7 +64,17 @@ static bool run_once(ggml_backend_t backend, ggml_type type, shape sh, closed_ki
     }
     ggml_cgraph * gf = ggml_new_graph(c);
     ggml_build_forward_expand(gf, out);
-    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(c, backend));
+    ggml_backend_buffer_ptr buf;
+    if (sched) {
+        if (!ggml_backend_sched_alloc_graph(sched, gf) || ggml_backend_sched_get_tensor_backend(sched, out) != backend) {
+            return false;
+        }
+    } else {
+        buf.reset(ggml_backend_alloc_ctx_tensors(c, backend));
+        if (!buf) {
+            return false;
+        }
+    }
 
     // cells [0, used) hold positions 0..used-1 of the sequence (the batch is the last nb of them), cells [used, kv) are empty
     std::vector<int32_t> vpk(kv, -1), vpq(nb);
@@ -125,7 +139,8 @@ static bool run_once(ggml_backend_t backend, ggml_type type, shape sh, closed_ki
         }
         ggml_backend_tensor_set(x, packed.data(), 0, packed.size());
     }
-    if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
+    const ggml_status status = sched ? ggml_backend_sched_graph_compute(sched, gf) : ggml_backend_graph_compute(backend, gf);
+    if (status != GGML_STATUS_SUCCESS) {
         printf("compute failed\n");
         exit(2);
     }
@@ -134,7 +149,44 @@ static bool run_once(ggml_backend_t backend, ggml_type type, shape sh, closed_ki
     return true;
 }
 
+static bool test_relative_attention_fallback() {
+    ggml_backend_ptr cpu(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
+    if (!cpu) {
+        ggml_backend_load_all();
+        cpu.reset(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
+        if (!cpu) {
+            return false;
+        }
+    }
+
+    const shape sh = { 3, 1, 8 };
+    std::vector<float> expected, actual;
+    if (!run_once(cpu.get(), GGML_TYPE_F16, sh, CK_EMPTY, F_ZERO, false, 0, expected) ||
+            !std::all_of(expected.begin(), expected.end(), [](float value) { return std::isfinite(value); })) {
+        return false;
+    }
+
+    ggml_backend_device device = *ggml_backend_get_device(cpu.get());
+    device.iface.supports_op = [](ggml_backend_dev_t, const ggml_tensor * op) {
+        return op->op != GGML_OP_FLASH_ATTN_EXT_REL;
+    };
+    ggml_backend first = *cpu;
+    first.device = &device;
+    first.iface.graph_compute = [](ggml_backend_t, ggml_cgraph *) { return GGML_STATUS_FAILED; };
+
+    ggml_backend_t backends[] = { &first, cpu.get() };
+    ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, false, false));
+    return sched && run_once(cpu.get(), GGML_TYPE_F16, sh, CK_EMPTY, F_ZERO, false, 0, actual, sched.get()) &&
+        actual.size() == expected.size() &&
+        memcmp(actual.data(), expected.data(), actual.size()*sizeof(float)) == 0;
+}
+
 int main(int argc, char ** argv) {
+    if (argc > 1 && std::string(argv[1]) == "fallback") {
+        const bool ok = test_relative_attention_fallback();
+        printf("relative attention scheduler fallback: %s\n", ok ? "PASS" : "FAIL");
+        return !ok;
+    }
     const bool gpu = argc <= 1 || std::string(argv[1]) != "cpu";
     const bool verbose = argc > 2;
     ggml_backend_ptr backend;

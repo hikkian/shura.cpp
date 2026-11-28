@@ -215,13 +215,13 @@ void llama_model_inkling2::load_arch_hparams(llama_model_loader & ml) {
 
 // SHURA (INK6b): one mul_mat for the projections that read the same input, from one stacked weight
 static bool ink_proj_fused() {
-    static const bool fused = []() { const char * e = getenv("SHURA_INK_PROJ_FUSED"); return !(e && e[0] == '0'); }();
+    static const bool fused = []() { const char * e = getenv("SHURA_INK_PROJ_FUSED"); return !ggml_shura_baseline() && !(e && e[0] == '0'); }();
     return fused;
 }
 
 // SHURA (INK6b C2): the Q, K and V controllers of a looped layer in one batch, from one stacked weight per kind
 bool ink_ctrl_group_enabled() {
-    static const bool group = []() { const char * e = getenv("SHURA_INK_CTRL_GROUP"); return !(e && e[0] == '0'); }();
+    static const bool group = []() { const char * e = getenv("SHURA_INK_CTRL_GROUP"); return !ggml_shura_baseline() && !(e && e[0] == '0'); }();
     return group;
 }
 
@@ -323,7 +323,7 @@ std::unique_ptr<llm_graph_context> llama_model_inkling2::build_arch_graph(const 
 
 // scale each row down to an L2 norm of at most threshold, after the optional per-channel scale
 ggml_tensor * llama_model_inkling2::graph::clip(ggml_tensor * cur, ggml_tensor * scale, float threshold) {
-    static const bool fused = []() { const char * e = getenv("SHURA_INK_CLIP_FUSED"); return !(e && e[0] == '0'); }();
+    static const bool fused = []() { const char * e = getenv("SHURA_INK_CLIP_FUSED"); return !ggml_shura_baseline() && !(e && e[0] == '0'); }();
     if (fused) {
         return ggml_clip_norm(ctx0, cur, scale, threshold);
     }
@@ -366,12 +366,12 @@ ggml_tensor * llama_model_inkling2::graph::stack_blocks(const std::vector<ggml_t
 
 // attention over the depth: mix the earlier block outputs and cur with learned queries
 ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query) {
-    static const bool fused = []() { const char * e = getenv("SHURA_INK_MIX_FUSED"); return !(e && e[0] == '0'); }();
+    static const bool fused = []() { const char * e = getenv("SHURA_INK_MIX_FUSED"); return !ggml_shura_baseline() && !(e && e[0] == '0'); }();
     if (fused) {
         return ggml_depth_mix(ctx0, stack_blocks(blocks), cur, query, 1e-6f);
     }
 
-    static const bool stack = []() { const char * e = getenv("SHURA_INK_MIX_STACK"); return !(e && e[0] == '0'); }();
+    static const bool stack = []() { const char * e = getenv("SHURA_INK_MIX_STACK"); return !ggml_shura_baseline() && !(e && e[0] == '0'); }();
     ggml_tensor * states;
     if (stack) {
         // the order of the entries does not matter (a softmax over them and a sum weighted by it): the blocks first, cur last
@@ -413,8 +413,8 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
 
     ggml_tensor * past = ggml_view_3d(ctx0, history, n_conv - 1, n_channels, n_seqs, history->nb[1], history->nb[2], offset*history->nb[1]);
 
-    static const bool fused = []() { const char * e = getenv("SHURA_INK_CONV_FUSED"); return !(e && e[0] == '0'); }();
-    static const bool fused_state = []() { const char * e = getenv("SHURA_INK_CONV_STATE"); return !(e && e[0] == '0'); }();
+    static const bool fused = []() { const char * e = getenv("SHURA_INK_CONV_FUSED"); return !ggml_shura_baseline() && !(e && e[0] == '0'); }();
+    static const bool fused_state = []() { const char * e = getenv("SHURA_INK_CONV_STATE"); return !ggml_shura_baseline() && !(e && e[0] == '0'); }();
     // SHURA (INK6b): the fused kernel reads the input with its strides, the other paths reshape it and need it contiguous
     // (a row slice of a stacked projection with more than one token is not)
     if (!(fused && fused_state && n_conv > 1 && state->type == GGML_TYPE_F32) && !ggml_is_contiguous(cur)) {
@@ -478,7 +478,7 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
 }
 
 static bool ink_ctrl_fused() {
-    static const bool fused = []() { const char * e = getenv("SHURA_INK_CTRL_FUSED"); return !(e && e[0] == '0'); }();
+    static const bool fused = []() { const char * e = getenv("SHURA_INK_CTRL_FUSED"); return !ggml_shura_baseline() && !(e && e[0] == '0'); }();
     return fused;
 }
 
@@ -601,7 +601,7 @@ ggml_tensor * llama_model_inkling2::graph::build_inputs() {
 void llama_model_inkling2::graph::build_last_layer_inputs(int il) {
     static const bool enabled = [] {
         const char * env = std::getenv("SHURA_INK_LAST_ROWS");
-        return !env || std::strcmp(env, "0") != 0;
+        return !ggml_shura_baseline() && (!env || std::strcmp(env, "0") != 0);
     }();
 
     if (!enabled || il < 0 || !inp_out_ids || n_tokens <= 16 || n_tokens > INT32_MAX || n_outputs == n_tokens || hparams.is_swa(il) ||
@@ -626,13 +626,13 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
     const auto & layer = model.layers[il];
 
-    static const bool dedupe = []() { const char * e = getenv("SHURA_INK_DEDUPE"); return !(e && e[0] == '0'); }();
+    static const bool dedupe = []() { const char * e = getenv("SHURA_INK_DEDUPE"); return !ggml_shura_baseline() && !(e && e[0] == '0'); }();
 
-    static const bool conv_res = []() { const char * e = getenv("SHURA_INK_CONV_RES"); return e && e[0] == '1'; }();
+    static const bool conv_res = []() { const char * e = getenv("SHURA_INK_CONV_RES"); return !ggml_shura_baseline() && e && e[0] == '1'; }();
 
     static const int lanes_mode = [] {
         const char * env = std::getenv("SHURA_INK_LANES");
-        if (!env || std::getenv("GGML_CUDA_DISABLE_GRAPHS")) {
+        if (ggml_shura_baseline() || !env || std::getenv("GGML_CUDA_DISABLE_GRAPHS")) {
             return 0;
         }
         return std::strcmp(env, "2") == 0 ? 2 : (std::strcmp(env, "1") == 0 ? 1 : 0);
@@ -686,7 +686,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             control_group_ok(*loop, il);
     ggml_tensor * inputs3 = nullptr;
     if (layer.attn_res_query) {
-        static const bool mix_slice = []() { const char * e = getenv("SHURA_INK_MIX_SLICE"); return e && e[0] == '1'; }();
+        static const bool mix_slice = []() { const char * e = getenv("SHURA_INK_MIX_SLICE"); return !ggml_shura_baseline() && e && e[0] == '1'; }();
         ggml_tensor * mixed = mix(blocks, cur, layer.attn_res_query);
         if (group) {
             GGML_ASSERT(mixed->ne[1] == (is_swa ? 1 : 3));
@@ -916,7 +916,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
                     std::vector<ggml_tensor *> queue = {cur};
                     for (size_t q = 0; q < queue.size() && q < 64 && !flash; ++q) {
                         ggml_tensor * t = queue[q];
-                        if (t->op == GGML_OP_FLASH_ATTN_EXT) {
+                        if (t->op == GGML_OP_FLASH_ATTN_EXT_REL) {
                             flash = t;
                             break;
                         }
@@ -927,7 +927,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
                         }
                     }
                 }
-                GGML_ASSERT(flash && flash->op == GGML_OP_FLASH_ATTN_EXT);
+                GGML_ASSERT(flash);
                 const int end = ggml_graph_n_nodes(gf);
                 int i = first;
                 while (i < end && ggml_graph_node(gf, i) != flash) {

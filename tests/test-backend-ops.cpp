@@ -10234,7 +10234,7 @@ struct test_flash_attn_ext_peaky : public test_flash_attn_ext {
     }
 };
 
-// SHURA (INK5) GGML_OP_FLASH_ATTN_EXT with the relative bias (ggml_flash_attn_ext_rel) in the shapes of Inkling 2 Mini: head 128, 24 query heads on 8 K/V heads, extent 1024.
+// GGML_OP_FLASH_ATTN_EXT_REL with the relative bias (ggml_flash_attn_ext_rel) in the shapes of Inkling 2 Mini: head 128, 24 query heads on 8 K/V heads, extent 1024.
 // score = scale*q.k + mask + table[row(t, j), h, t], row = distance pos_q - pos_k, or `extent` for a distance outside [0, extent) and for an empty cell (pos_k < 0).
 // With the dense check enabled, the graph stacks two outputs along dim 3: [0] the rel op, [1] the plain ggml_flash_attn_ext with a dense mask [n_kv, n_batch, n_head] = mask + table[rp[j, t], h, t], built in the graph
 // from the same table and the row indices `rp` (computed by initialize_tensors from pos_k/pos_q with the formula above). So the CPU backend is not trusted as the reference of the rel
@@ -10267,6 +10267,8 @@ struct test_flash_attn_ext_rel : public test_case {
     }
 
     bool run_whole_graph() override { return true; }   // compare only the final output
+
+    std::string op_desc(ggml_tensor *) override { return ggml_op_name(GGML_OP_FLASH_ATTN_EXT_REL); }
 
     test_flash_attn_ext_rel(int64_t kv, int64_t nb, ggml_type type_KV, bool shuffled, bool dense = true, int64_t window = 0)
         : kv(kv), nb(nb), type_KV(type_KV), shuffled(shuffled), dense(dense), window(window) {}

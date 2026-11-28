@@ -4446,23 +4446,27 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
     auto inp = std::make_unique<llm_graph_input_mem_hybrid_iswa_rel>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur, extent, extent_swa);
 
     // SHURA (INK5): the bias inside flash attention; SHURA_INK_FA=0 brings the dense per-head mask back
+    // SHURA_BASELINE keeps this on: the dense mask does not fit long contexts (>= 2^31 elements), the baseline only drops the tuned kernels
     static const bool rel_fa_env = []() { const char * e = getenv("SHURA_INK_FA"); return !(e && e[0] == '0'); }();
+    inp->rel_fa = rel_fa_env && cparams.flash_attn && inp->inp_attn->self_attn_mask.raw->ne[3] == 1 && inp->inp_attn->self_attn_mask_swa.raw->ne[3] == 1;
+
     {   // SHURA (INK5d review): one line with the attention path of Inkling, so every measurement can name it
         static bool logged = false;
         if (!logged) {
             logged = true;
             auto env = [](const char * name) { const char * e = getenv(name); return e ? e : "unset"; };
+            auto set = [](const char * name, const char * v) { const char * e = getenv(name); return e && strcmp(e, v) == 0; };
+            const bool base = ggml_shura_baseline();
             LLAMA_LOG_INFO("%s: Inkling attention: bias inside flash attention %s (SHURA_INK_FA=%s), batches >= 64: %s "
-                    "(SHURA_INK_FA_STRATA=%s, SHURA_INK_FA_MMA=%s), batches <= 8: %s (SHURA_INK_FA_GQA=%s)\n", __func__,
-                    rel_fa_env && cparams.flash_attn ? "on" : "off", env("SHURA_INK_FA"),
-                    (getenv("SHURA_INK_FA_STRATA") && strcmp(getenv("SHURA_INK_FA_STRATA"), "1") == 0) ? "Strata kernel" :
-                    ((getenv("SHURA_INK_FA_MMA") && strcmp(getenv("SHURA_INK_FA_MMA"), "0") == 0) ? "tile kernel" : "WMMA kernel"),
-                    env("SHURA_INK_FA_STRATA"), env("SHURA_INK_FA_MMA"),
-                    (getenv("SHURA_INK_FA_GQA") && strcmp(getenv("SHURA_INK_FA_GQA"), "0") == 0) ? "vec per head" : "vec, 3 heads per K/V head",
+                    "(SHURA_INK_FA_STRATA=%s, SHURA_INK_FA_MMA=%s, SHURA_INK_FA_EDGE=%s), batches <= 8: %s (SHURA_INK_FA_GQA=%s)\n", __func__,
+                    inp->rel_fa ? "on" : "off", env("SHURA_INK_FA"),
+                    (!base && set("SHURA_INK_FA_STRATA", "1")) ? "Strata kernel" :
+                    ((!base && set("SHURA_INK_FA_MMA", "1") && !set("SHURA_INK_FA_EDGE", "1")) ? "WMMA kernel" : "tile kernel"),
+                    env("SHURA_INK_FA_STRATA"), env("SHURA_INK_FA_MMA"), env("SHURA_INK_FA_EDGE"),
+                    (base || set("SHURA_INK_FA_GQA", "0")) ? "vec per head" : "vec, 3 heads per K/V head",
                     env("SHURA_INK_FA_GQA"));
         }
     }
-    inp->rel_fa = rel_fa_env && cparams.flash_attn && inp->inp_attn->self_attn_mask.raw->ne[3] == 1 && inp->inp_attn->self_attn_mask_swa.raw->ne[3] == 1;
 
     if (inp->rel_fa) {
         inp->self_pos_k = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_base()->get_n_kv(), 1);

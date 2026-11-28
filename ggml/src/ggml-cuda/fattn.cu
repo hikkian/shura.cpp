@@ -686,7 +686,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     // SHURA (INK5): select kernels that support relative bias
     if (ggml_cuda_fattn_has_rel(dst)) {
-        if (kv_rows || !mask) {
+        if (kv_rows || !mask || !dst->src[6] || !dst->src[7] || !dst->src[8]) {
             return BEST_FATTN_KERNEL_NONE;
         }
         // Keep vec for the same shapes when SHURA_INK_FA_GQA=0 so it can run one head at a time.
@@ -701,11 +701,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
             return BEST_FATTN_KERNEL_VEC;
         }
         static const bool rel_mma_enabled = []() {
-            const char * e = getenv("SHURA_INK_FA_MMA");   // INK5b: on by default, =0 switches back to the tile kernel
-            // SHURA (KVREAD1): this kernel lets closed keys reach the output (see fattn-ink.cu); with SHURA_INK_FA_EDGE=1 the
-            // shapes the INK kernel does not take go to the tile kernel
+            const char * e = getenv("SHURA_INK_FA_MMA");
             const char * edge = getenv("SHURA_INK_FA_EDGE");
-            return (!e || strcmp(e, "0") != 0) && !(edge && edge[0] == '1');
+            // The shifted MMA kernel can let closed keys affect the output (KVREAD1).
+            return !ggml_shura_baseline() && e && strcmp(e, "1") == 0 && !(edge && edge[0] == '1');
         }();
         if (rel_mma_enabled && (amd_wmma_available(cc) || turing_mma_available(cc)) &&
                 Q->ne[0] == 128 && Q->ne[1] >= 64 && K->ne[1] % FATTN_KQ_STRIDE == 0) {
@@ -849,7 +848,9 @@ static void fattn_need_f16(best_fattn_kernel kernel, const ggml_tensor * Q, cons
 
 // number of K/V heads per group, 0: no grouping
 static int fattn_rel_group_heads(best_fattn_kernel kernel, const ggml_tensor * dst) {
-    if (kernel == BEST_FATTN_KERNEL_INK || !ggml_cuda_fattn_has_rel(dst) || dst->src[0]->ne[3] != 1) {
+    // Group views renumber heads, which changes the ALiBi slopes.
+    if (kernel == BEST_FATTN_KERNEL_INK || !ggml_cuda_fattn_has_rel(dst) ||
+            dst->src[0]->ne[3] != 1 || ggml_get_op_params_f32(dst, 1) > 0.0f) {
         return 0;
     }
     const ggml_tensor * Q = dst->src[0];
@@ -902,7 +903,7 @@ static void fattn_make_group(const ggml_tensor * dst, int G, int g, fattn_group_
 }
 
 size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst) {
-    GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT || ggml_cuda_fattn_has_rel(dst));
 
     const ggml_tensor * Q = dst->src[0];
     const ggml_tensor * K = dst->src[1];
@@ -953,6 +954,7 @@ static void ggml_cuda_flash_attn_ext_run(ggml_backend_cuda_context & ctx, ggml_t
 }
 
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    GGML_ASSERT(ggml_cuda_fattn_has_rel(dst) || (!dst->src[6] && !dst->src[7] && !dst->src[8]));
     ggml_cuda_set_device(ctx.device);
     const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst);
 

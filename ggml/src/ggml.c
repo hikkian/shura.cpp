@@ -1124,9 +1124,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "RMS_NORM_CONCAT",
     "LOOP_GATE",
     "SITU",
+    "FLASH_ATTN_EXT_REL",
 };
 
-static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
+static_assert(GGML_OP_COUNT == 108, "GGML_OP_COUNT != 108");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1247,9 +1248,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "rms_norm_concat(x,y)",
     "loop_gate(x,m,g,f)",
     "situ(g,u)",
+    "flash_attn_ext_rel(x)",
 };
 
-static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
+static_assert(GGML_OP_COUNT == 108, "GGML_OP_COUNT != 108");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -3393,6 +3395,7 @@ bool ggml_prec_set_acc(
             }
             break;
         case GGML_OP_FLASH_ATTN_EXT:
+        case GGML_OP_FLASH_ATTN_EXT_REL:
             {
                 const int32_t prec_i32 = (int32_t) prec;
                 ggml_set_op_params_i32(a, 3, prec_i32);
@@ -3437,6 +3440,7 @@ enum ggml_prec ggml_prec_get_acc(
         case GGML_OP_MUL_MAT_ID:
             return (enum ggml_prec) ggml_get_op_params_i32(a, 0);
         case GGML_OP_FLASH_ATTN_EXT:
+        case GGML_OP_FLASH_ATTN_EXT_REL:
             return (enum ggml_prec) ggml_get_op_params_i32(a, 3);
         default:
             return GGML_PREC_UNDEFINED;
@@ -5621,7 +5625,7 @@ struct ggml_tensor * ggml_flash_attn_ext_rel(
         float                 max_bias,
         float                 logit_softcap) {
     GGML_ASSERT(table && pos_k && pos_q);
-    GGML_ASSERT(table->type == GGML_TYPE_F32 && ggml_is_contiguous(table));
+    GGML_ASSERT(table->type == GGML_TYPE_F32 && table->ne[0] > 0 && table->ne[0] <= INT32_MAX && ggml_is_contiguous(table));
     GGML_ASSERT(table->ne[1] == q->ne[2] && table->ne[2] == q->ne[1] && table->ne[3] == q->ne[3]);
     GGML_ASSERT(pos_k->type == GGML_TYPE_I32 && ggml_is_contiguous(pos_k));
     GGML_ASSERT(pos_k->ne[0] == k->ne[1] && (pos_k->ne[1] == 1 || pos_k->ne[1] == q->ne[3]));
@@ -5630,6 +5634,7 @@ struct ggml_tensor * ggml_flash_attn_ext_rel(
     GGML_ASSERT(!mask || mask->ne[2] == 1);
 
     struct ggml_tensor * result = ggml_flash_attn_ext_impl(ctx, q, k, v, mask, NULL, scale, max_bias, logit_softcap);
+    result->op = GGML_OP_FLASH_ATTN_EXT_REL;
     result->src[6] = table;
     result->src[7] = pos_k;
     result->src[8] = pos_q;
@@ -5638,7 +5643,7 @@ struct ggml_tensor * ggml_flash_attn_ext_rel(
 
 enum ggml_prec ggml_flash_attn_ext_get_prec(
         const struct ggml_tensor * a) {
-    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT || a->op == GGML_OP_FLASH_ATTN_EXT_REL);
 
     const int32_t prec_i32 = ggml_get_op_params_i32(a, 3);
 
@@ -5648,7 +5653,7 @@ enum ggml_prec ggml_flash_attn_ext_get_prec(
 void ggml_flash_attn_ext_set_n_kv_max(
         struct ggml_tensor * a,
         int32_t              n_kv_max) {
-    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT || a->op == GGML_OP_FLASH_ATTN_EXT_REL);
     GGML_ASSERT(n_kv_max >= 0);
 
     ggml_set_op_params_i32(a, 4, n_kv_max);
@@ -5662,7 +5667,7 @@ void ggml_flash_attn_ext_add_sinks(
         return;
     }
 
-    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT || a->op == GGML_OP_FLASH_ATTN_EXT_REL);
     GGML_ASSERT(a->src[4] == NULL);
     GGML_ASSERT(a->src[0]->ne[2] == sinks->ne[0]);
     GGML_ASSERT(sinks->type == GGML_TYPE_F32);

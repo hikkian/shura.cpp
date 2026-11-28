@@ -7685,7 +7685,7 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
         case GGML_OP_MEAN:
             return ggml_is_contiguous(op->src[0]);
         case GGML_OP_ARGSORT:
-            return true;
+            return op->op_params[1] == 0;
         case GGML_OP_TOP_K: {
             const ggml_tensor * src0 = op->src[0];
             const int k = op->ne[0];
@@ -8239,7 +8239,8 @@ ggml_backend_reg_t ggml_backend_sycl_reg() {
         if (!initialized) {
             ggml_check_sycl();
             ggml_backend_sycl_reg_context * ctx = new ggml_backend_sycl_reg_context;
-            const int min_batch_size = getenv("GGML_OP_OFFLOAD_MIN_BATCH") ? atoi(getenv("GGML_OP_OFFLOAD_MIN_BATCH")) : 32;
+            const char * offload_min_batch = ggml_shura_baseline() ? nullptr : getenv("GGML_OP_OFFLOAD_MIN_BATCH");
+            const int min_batch_size = offload_min_batch ? atoi(offload_min_batch) : 32;
 
             for (int i = 0; i < ggml_sycl_info().device_count; i++) {
                 ggml_backend_sycl_device_context * dev_ctx = new ggml_backend_sycl_device_context;

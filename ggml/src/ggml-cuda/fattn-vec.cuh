@@ -725,7 +725,7 @@ void ggml_cuda_flash_attn_ext_vec_case_impl(ggml_backend_cuda_context & ctx, ggm
 // GQA 8 it would otherwise pick the WMMA kernel on RDNA3, which converts the whole quantized KV to f16 at every step.
 static inline bool ggml_cuda_fattn_gqa_vec_applies(const ggml_tensor * dst) {
 #if defined(GGML_USE_HIP)
-    static const bool enabled = []() { const char * e = getenv("GGML_HIP_FA_GQA_VEC"); return e && e[0] == '1'; }();
+    static const bool enabled = []() { const char * e = getenv("GGML_HIP_FA_GQA_VEC"); return !ggml_shura_baseline() && e && e[0] == '1'; }();
     if (!enabled) {
         return false;
     }
@@ -777,7 +777,7 @@ void ggml_cuda_flash_attn_ext_vec_case(ggml_backend_cuda_context & ctx, ggml_ten
     if constexpr (D == 128 && fattn_vec_rel_gqa_type(type_K) && fattn_vec_rel_gqa_type(type_V)) {
         static const bool rel_gqa_enabled = []() {
             const char * e = getenv("SHURA_INK_FA_GQA");
-            return !e || strcmp(e, "0") != 0;
+            return !ggml_shura_baseline() && (!e || strcmp(e, "0") != 0);
         }();
         if (rel_gqa_enabled && ggml_cuda_fattn_rel_gqa_vec_applies(dst)) {
             ggml_cuda_flash_attn_ext_vec_case_impl<D, 1, 3, type_K, type_V, false>(ctx, dst);

@@ -701,6 +701,11 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
                 continue;
             }
 
+            // Relative attention has its own CPU implementation. Keep its scheduler fallback.
+            if (node.tensor->op == GGML_OP_FLASH_ATTN_EXT_REL) {
+                continue;
+            }
+
             GGML_ASSERT(node.il >= 0);
 
             ggml_backend_t backend_fused = ggml_backend_sched_get_tensor_backend(sched.get(), node.tensor);

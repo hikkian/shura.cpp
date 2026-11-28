@@ -1296,7 +1296,18 @@ void rpc_dispatcher::graph_compute(uint32_t device, const ggml_cgraph * cgraph) 
     }
 }
 
+static bool ggml_rpc_op_supported(const ggml_tensor * op) {
+    return op->op != GGML_OP_FLASH_ATTN_EXT_REL &&
+        !(op->op == GGML_OP_FLASH_ATTN_EXT && (op->src[6] || op->src[7] || op->src[8])) &&
+        !(op->op == GGML_OP_ARGSORT && op->op_params[1]);
+}
+
 static enum ggml_status ggml_backend_rpc_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        if (!ggml_rpc_op_supported(cgraph->nodes[i])) {
+            return GGML_STATUS_FAILED;
+        }
+    }
     ggml_backend_rpc_context * rpc_ctx = (ggml_backend_rpc_context *)backend->context;
     rpc_ctx->dispatcher->graph_compute(rpc_ctx->device, cgraph);
     return GGML_STATUS_SUCCESS;
@@ -1696,6 +1707,11 @@ bool rpc_server::memset_tensor(const rpc_msg_memset_tensor_req & request) {
 }
 
 ggml_tensor * rpc_server::deserialize_tensor(struct ggml_context * ctx, const rpc_tensor * tensor) {
+    if (tensor->op >= GGML_OP_COUNT) {
+        LOG_ERROR("[%s] invalid tensor op received: %u\n", __func__, (unsigned) tensor->op);
+        return nullptr;
+    }
+
     // Validate tensor type before using it
     if (tensor->type >= GGML_TYPE_COUNT) {
         LOG_ERROR("[%s] invalid tensor type received: %u\n", __func__, tensor->type);
@@ -2259,6 +2275,10 @@ bool rpc_server::graph_compute(const std::vector<uint8_t> & input) {
             return false;
         }
         if (graph->nodes[i] != nullptr) {
+            if (!ggml_rpc_op_supported(graph->nodes[i])) {
+                LOG_ERROR("[%s] unsupported RPC graph op: %s\n", __func__, ggml_op_name(graph->nodes[i]->op));
+                return false;
+            }
             LOG_DBG3("[%s] node %u: id=%" PRId64 ", %s\n", __func__, i, id, rpc_log_format_tensor(graph->nodes[i]).c_str());
             const size_t hash_pos = ggml_hash_insert(&graph->visited_hash_set, graph->nodes[i]);
             graph->use_counts[hash_pos] = tensor_ptrs.at(id)->use_count;
@@ -3113,9 +3133,8 @@ static ggml_backend_buffer_type_t ggml_backend_rpc_device_get_buffer_type(ggml_b
 
 static bool ggml_backend_rpc_device_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
     GGML_UNUSED(dev);
-    GGML_UNUSED(op);
-    //TODO: call the remote backend and cache the results
-    return true;
+    // TODO: call the remote backend and cache the results.
+    return ggml_rpc_op_supported(op);
 }
 
 static bool ggml_backend_rpc_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {

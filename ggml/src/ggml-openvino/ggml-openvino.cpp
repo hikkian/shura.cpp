@@ -2197,6 +2197,9 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
 
 static ggml_openvino_op_support ggml_backend_openvino_device_supports_op_impl(ggml_backend_dev_t dev, const ggml_tensor * op) {
     GGML_ASSERT(dev->reg != nullptr);
+    if (op->op == GGML_OP_ARGSORT && op->op_params[1]) {
+        return {false, "stable argsort is not supported"};
+    }
 
     ggml_backend_openvino_device_context * dev_ctx = (ggml_backend_openvino_device_context *) dev->context;
     if (!ggml_openvino_is_selected_device(dev_ctx->ov_name)) {

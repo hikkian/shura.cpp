@@ -17003,7 +17003,7 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 && op->type == GGML_TYPE_F32;
         case GGML_OP_ARGSORT:
             {
-                if (!ggml_is_contiguous(op) || !ggml_is_contiguous(op->src[0])) {
+                if (op->op_params[1] || !ggml_is_contiguous(op) || !ggml_is_contiguous(op->src[0])) {
                     return false;
                 }
                 // pipeline_argsort_large_f32 requires vulkan memory model.
@@ -17454,7 +17454,8 @@ static ggml_backend_dev_t ggml_backend_vk_reg_get_device(ggml_backend_reg_t reg,
         static std::mutex mutex;
         std::lock_guard<std::mutex> lock(mutex);
         if (!initialized) {
-            const int min_batch_size = getenv("GGML_OP_OFFLOAD_MIN_BATCH") ? atoi(getenv("GGML_OP_OFFLOAD_MIN_BATCH")) : 32;
+            const char * offload_min_batch = ggml_shura_baseline() ? nullptr : getenv("GGML_OP_OFFLOAD_MIN_BATCH");
+            const int min_batch_size = offload_min_batch ? atoi(offload_min_batch) : 32;
             for (int i = 0; i < ggml_backend_vk_get_device_count(); i++) {
                 ggml_backend_vk_device_context * ctx = new ggml_backend_vk_device_context;
                 char desc[256];

@@ -1028,8 +1028,27 @@ ggml_backend_buffer_t ggml_backend_dev_buffer_from_host_ptr(ggml_backend_dev_t d
     return device->iface.buffer_from_host_ptr(device, ptr, size, max_tensor_size);
 }
 
+bool ggml_shura_baseline(void) {
+    static const bool enabled = [] {
+        const char * value = getenv("SHURA_BASELINE");
+        if (!value || strcmp(value, "1") != 0) {
+            return false;
+        }
+        GGML_LOG_WARN("SHURA_BASELINE=1: disabled Inkling projection stacking, controller grouping and fusions, depth-mix stacking and slicing, "
+                      "last-row pruning, graph deduplication and lanes, the tuned relative-bias attention kernels (Strata, shifted MMA, GQA vec); "
+                      "disabled CUDA/HIP graph optimization and fusions, Q8 reuse, NVFP4 WMMA, HIP GQA vec and expert prefetch; "
+                      "unchanged: relative bias inside flash attention, KV VMM, the MTP draft window, the op-offload threshold\n");
+        return true;
+    }();
+    return enabled;
+}
+
 bool ggml_backend_dev_supports_op(ggml_backend_dev_t device, const struct ggml_tensor * op) {
     GGML_ASSERT(device);
+    // Old fork graphs used the plain op with relative-bias sources.
+    if (op->op == GGML_OP_FLASH_ATTN_EXT && (op->src[6] || op->src[7] || op->src[8])) {
+        return false;
+    }
     return device->iface.supports_op(device, op);
 }
 
@@ -1418,8 +1437,8 @@ static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, st
     // skip ROPE since the rope freqs tensor is too small to choose a backend based on it
     allow = allow && tensor->op != GGML_OP_ROPE;
 
-    // skip FLASH_ATTN_EXT since the sinks tensor is too small to choose a based based on it
-    allow = allow && tensor->op != GGML_OP_FLASH_ATTN_EXT;
+    // Sinks and the relative bias table should not determine where attention runs.
+    allow = allow && tensor->op != GGML_OP_FLASH_ATTN_EXT && tensor->op != GGML_OP_FLASH_ATTN_EXT_REL;
 
     if (allow) {
         for (int i = 0; i < GGML_MAX_SRC; i++) {
@@ -2585,7 +2604,7 @@ ggml_backend_sched_t ggml_backend_sched_new(
     // SHURA (f3ab23068): GGML_SCHED_PREFETCH_EXPERTS=1 enables the default slot count, higher values set it directly; more slots let
     // uploads run further ahead of compute at the cost of one max-sized expert tensor of device memory per slot
     {
-        const char * env = getenv("GGML_SCHED_PREFETCH_EXPERTS");
+        const char * env = ggml_shura_baseline() ? nullptr : getenv("GGML_SCHED_PREFETCH_EXPERTS");
         const int n = env ? atoi(env) : 0;
         sched->prefetch_experts = op_offload && n > 0;
         // default of 3 covers the gate/up/down expert tensors of one MoE layer
@@ -2820,6 +2839,7 @@ ggml_backend_t ggml_backend_sched_get_tensor_backend(ggml_backend_sched_t sched,
 bool ggml_op_alloc_size_may_expand(enum ggml_op op) {
     switch (op) {
         case GGML_OP_FLASH_ATTN_EXT:
+        case GGML_OP_FLASH_ATTN_EXT_REL:
         case GGML_OP_MUL_MAT:
         case GGML_OP_MUL_MAT_ID:
         case GGML_OP_CUMSUM:

@@ -9092,7 +9092,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
     const ggml_tensor * sinks = dst->src[4];
     const ggml_tensor * kv_rows = dst->src[5];
     // SHURA (INK5): relative bias read inside the kernel, see ggml_flash_attn_ext_rel
-    const ggml_tensor * rel_table = dst->src[6];
+    const ggml_tensor * rel_table = dst->op == GGML_OP_FLASH_ATTN_EXT_REL ? dst->src[6] : nullptr;
     const ggml_tensor * rel_pos_k = dst->src[7];
     const ggml_tensor * rel_pos_q = dst->src[8];
 
@@ -9212,8 +9212,8 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         }
         auto rel_row = [&](int64_t j) -> int32_t {
             const int32_t pk = rel_pk[j];
-            const int32_t d  = rel_pq - pk;
-            return (pk < 0 || d < 0 || d >= rel_ext) ? rel_ext : d;
+            const uint32_t d = uint32_t(rel_pq) - uint32_t(pk);
+            return pk >= 0 && rel_pq >= pk && d < uint32_t(rel_ext) ? int32_t(d) : rel_ext;
         };
 
         // online softmax / attention
@@ -9743,8 +9743,8 @@ static void ggml_compute_forward_flash_attn_ext_f16(
     const int64_t n_kv_cols = kv_rows ? kv_rows->ne[0] : nek1;
 
     const bool kv_is_f32_or_f16 = (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16);
-    // the relative bias (src[6]) is only implemented in the plain one-chunk path
-    const bool has_rel = dst->src[6] != nullptr;
+    // Relative bias is only implemented in the one-chunk path.
+    const bool has_rel = dst->op == GGML_OP_FLASH_ATTN_EXT_REL;
     const bool use_split_kv_path = !use_ref && !kv_rows && !has_rel && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
 
     if (use_split_kv_path) {
@@ -9835,6 +9835,8 @@ static void ggml_compute_forward_flash_attn_ext_f16(
 void ggml_compute_forward_flash_attn_ext(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
+    GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT_REL ? dst->src[6] && dst->src[7] && dst->src[8] :
+                !dst->src[6] && !dst->src[7] && !dst->src[8]);
     switch (ggml_prec_get_acc(dst)) {
         case GGML_PREC_UNDEFINED:
         case GGML_PREC_F32:

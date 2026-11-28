@@ -403,7 +403,7 @@ bool ggml_cuda_flash_attn_ext_ink_supported(int cc, const ggml_tensor * dst) {
 #if defined(GGML_USE_HIP) && defined(FLASH_ATTN_AVAILABLE)
     static const bool enabled = []() {
         const char * e = getenv("SHURA_INK_FA_STRATA");
-        return e && strcmp(e, "1") == 0;   // off by default until INK5e decides (long-context KL); SHURA_INK_FA_STRATA=1 enables
+        return !ggml_shura_baseline() && e && strcmp(e, "1") == 0;
     }();
     if (!enabled || !GGML_CUDA_CC_IS_RDNA3_0(cc)) {
         return false;
@@ -465,7 +465,7 @@ void ggml_cuda_flash_attn_ext_ink(ggml_backend_cuda_context & ctx, ggml_tensor *
     p.kv_max = kv_max.ptr;
     p.visibility = visibility.ptr;
     p.out = (float *) dst->data;
-    static const bool edge = []() { const char * e = getenv("SHURA_INK_FA_EDGE"); return e && e[0] == '1'; }();
+    static const bool edge = []() { const char * e = getenv("SHURA_INK_FA_EDGE"); return !e || e[0] != '0'; }();
     p.edge = edge;
     static const bool far = []() { const char * e = getenv("SHURA_INK_FA_FAR"); return e && e[0] == '1'; }();
     p.far = far;

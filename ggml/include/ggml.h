@@ -440,6 +440,7 @@ extern "C" {
         GGML_OP_RMS_NORM_CONCAT,
         GGML_OP_LOOP_GATE,
         GGML_OP_SITU,
+        GGML_OP_FLASH_ATTN_EXT_REL,
 
         GGML_OP_COUNT,
     };
@@ -610,6 +611,9 @@ extern "C" {
     GGML_API size_t  ggml_row_size (enum ggml_type type, int64_t ne); // size in bytes for all elements in a row
 
     GGML_API const char * ggml_type_name(enum ggml_type type);
+    // Process-wide reference mode for the fork's optional fast paths.
+    GGML_API bool ggml_shura_baseline(void);
+
     GGML_API const char * ggml_op_name  (enum ggml_op   op);
     GGML_API const char * ggml_op_symbol(enum ggml_op   op);
 
@@ -2332,7 +2336,7 @@ extern "C" {
             float                 max_bias,
             float                 logit_softcap);
 
-    // SHURA (INK5): same as ggml_flash_attn_ext, plus a relative bias of the Inkling kind that is read inside the kernel:
+    // GGML_OP_FLASH_ATTN_EXT_REL: flash attention with per-query relative bias:
     // score(h, t, j) = scale*(q . k) + mask + table[row(t, j), h, t], with
     //   row(t, j) = (pos_k[j] < 0 || pos_q[t] - pos_k[j] < 0 || pos_q[t] - pos_k[j] >= extent) ? extent : pos_q[t] - pos_k[j]
     // table: [extent + 1, n_head, n_batch, ne3] F32, contiguous (row `extent` is the bias of every distance beyond the table and of empty cells)

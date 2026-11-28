@@ -1282,7 +1282,8 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
 
                 dev->props.device_id = ggml_metal_device_id_parse([[dev->mtl_device name] UTF8String]);
 
-                dev->props.op_offload_min_batch_size  = getenv("GGML_OP_OFFLOAD_MIN_BATCH") ? atoi(getenv("GGML_OP_OFFLOAD_MIN_BATCH")) : 32;
+                const char * offload_min_batch = ggml_shura_baseline() ? NULL : getenv("GGML_OP_OFFLOAD_MIN_BATCH");
+                dev->props.op_offload_min_batch_size = offload_min_batch ? atoi(offload_min_batch) : 32;
 
                 dev->props.max_buffer_size            = dev->mtl_device.maxBufferLength;
                 dev->props.max_theadgroup_memory_size = dev->mtl_device.maxThreadgroupMemoryLength;
@@ -1738,6 +1739,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_LEAKY_RELU:
             return op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16;
         case GGML_OP_ARGSORT:
+            return op->op_params[1] == 0;
         case GGML_OP_TOP_K:
         case GGML_OP_ARANGE:
             return true;

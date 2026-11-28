@@ -117,12 +117,27 @@ restores the slot and sends the request again with `"resume": {"tokens_file": ..
 
 ## Inkling 2 Mini attention (INK5)
 
-The relative position bias of Inkling is read inside flash attention (`ggml_flash_attn_ext_rel`): the graph passes the per-token bias
-table, the cell positions and the query positions; no `[n_kv, n_batch, n_head]` mask and no distance input exist any more. Kernels: vec
-(batch 1-2) and tile (larger batches) on HIP/CUDA, plus the CPU reference. A quantized K/V is converted to f16 for the tile kernel one
-group of K/V heads at a time, so the temporary copy stays near 190 MiB at any context. `SHURA_INK_FA=0` brings the old dense-mask path
-back (it stops with a message when the mask would reach 2^31 elements). With several streams (`kv_unified` off and more than one
-sequence) the old path is used. Batches of 64 or more tokens use the MMA/WMMA kernel with the bias (RDNA3 `ncols2 == 1` instance added in INK5b; `SHURA_INK_FA_MMA=0` switches back to the tile kernel, 5-9 % slower on prefill at 28k-100k).
+`ggml_flash_attn_ext_rel` creates a `FLASH_ATTN_EXT_REL` node with a per-query F32 bias table and two position inputs. CPU and
+CUDA/HIP implement it. With Vulkan, Metal and other backends that decline this operation, the scheduler places the node on CPU.
+RPC, VirtGPU and tensor-parallel Meta also decline it. Stable `ARGSORT` ties are supported by CPU and CUDA/HIP.
+
+The CUDA/HIP relative attention path uses vector kernels for short batches and tile kernels for larger batches by default.
+`SHURA_INK_FA_STRATA=1` enables Strata on supported RDNA3 shapes with the KVREAD1 edge correction enabled by default.
+`SHURA_INK_FA_MMA=1` enables the experimental shifted MMA/WMMA path on supported shapes. An explicit `SHURA_INK_FA_EDGE=1`
+keeps the shifted path disabled and the Strata correction enabled. `SHURA_INK_FA_EDGE=0` disables the Strata correction for
+comparison. The default CUDA/HIP vector kernel list includes `q5_0-q5_0`. Tile still converts quantized K/V in groups of heads.
+
+`SHURA_INK_FA=0` selects a dense per-head mask. The graph also uses that form with multiple KV streams. The dense form casts the
+bias to F16 in flash attention and stops when the mask reaches 2^31 elements (long contexts do not fit it).
+
+`SHURA_BASELINE=1` is the comparison path: Inkling graph fusions, stacking, pruning, deduplication and lanes off, the tuned
+attention kernels (Strata, shifted MMA, GQA vec) off, CUDA/HIP graph optimization and fusions off, Q8 reuse, NVFP4 WMMA and
+expert prefetch off. It overrides the corresponding settings and logs them once. The bias stays inside flash attention, and
+memory settings (KV VMM, the MTP draft window, the op-offload threshold) and correctness settings (stable ties, KV cell
+handling) keep their own controls.
+
+The model-free `test-kvread fallback` test compares scheduled CPU fallback against a direct CPU run. The relative-vs-dense
+cases in `test-backend-ops` are selected with `-o FLASH_ATTN_EXT_REL`.
 
 ## Known limits
 

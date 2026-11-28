@@ -2630,11 +2630,12 @@ static bool ggml_backend_cann_supports_op(ggml_backend_dev_t dev, const ggml_ten
         case GGML_OP_SQRT:
         case GGML_OP_CLAMP:
         case GGML_OP_SUM_ROWS:
-        case GGML_OP_ARGSORT:
         case GGML_OP_ACC:
         case GGML_OP_SET:
         case GGML_OP_GROUP_NORM:
             return true;
+        case GGML_OP_ARGSORT:
+            return op->op_params[1] == 0;
         case GGML_OP_PAD:
             // TODO: add circular padding support for cann, see https://github.com/ggml-org/llama.cpp/pull/16985
             return ggml_get_op_params_i32(op, 8) == 0;
@@ -3025,7 +3026,8 @@ ggml_backend_reg_t ggml_backend_cann_reg() {
         if (!initialized) {
             aclInit(nullptr);
             ggml_backend_cann_reg_context * ctx = new ggml_backend_cann_reg_context;
-            const int min_batch_size = getenv("GGML_OP_OFFLOAD_MIN_BATCH") ? atoi(getenv("GGML_OP_OFFLOAD_MIN_BATCH")) : 32;
+            const char * offload_min_batch = ggml_shura_baseline() ? nullptr : getenv("GGML_OP_OFFLOAD_MIN_BATCH");
+            const int min_batch_size = offload_min_batch ? atoi(offload_min_batch) : 32;
 
             for (int i = 0; i < ggml_cann_info().device_count; i++) {
                 ggml_backend_cann_device_context * dev_ctx = new ggml_backend_cann_device_context();

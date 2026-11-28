@@ -171,7 +171,7 @@ static __global__ __launch_bounds__(nvfp4_nwaves*nvfp4_wave_size) void nvfp4_wmm
 bool ggml_cuda_mul_mat_id_nvfp4_wmma(ggml_backend_cuda_context & ctx, const ggml_tensor * src0,
         const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion) {
 #ifdef GGML_USE_HIP
-    static const bool enabled = [] { const char * s = getenv("SHURA_INK_NVFP4_WMMA"); return !s || atoi(s) != 0; }();
+    static const bool enabled = [] { const char * s = getenv("SHURA_INK_NVFP4_WMMA"); return !ggml_shura_baseline() && (!s || atoi(s) != 0); }();
     static const int min_tokens = [] { const char * s = getenv("SHURA_INK_NVFP4_WMMA_MIN"); return s ? atoi(s) : 256; }();
     if (!enabled || !GGML_CUDA_CC_IS_RDNA3(ggml_cuda_info().devices[ggml_cuda_get_device()].cc) ||
         !ids || src0->type != GGML_TYPE_NVFP4 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 ||

@@ -34,13 +34,13 @@ struct fattn_rel_t {
 static __device__ __forceinline__ float fattn_rel_bias(const fattn_rel_t & rel, const int seq, const int head, const int q, const int k) {
     const int pq = rel.pos_q[(int64_t) seq*rel.n_q + q];
     const int pk = rel.pos_k[(int64_t) (seq % rel.pos_k_streams)*rel.n_kv + k];
-    const int d  = pq - pk;
-    const int row = (pk < 0 || d < 0 || d >= rel.extent) ? rel.extent : d;
+    const uint32_t d = uint32_t(pq) - uint32_t(pk);
+    const int row = pk >= 0 && pq >= pk && d < uint32_t(rel.extent) ? int(d) : rel.extent;
     return rel.table[(int64_t) seq*rel.nb_s + (int64_t) q*rel.nb_q + (int64_t) head*(rel.extent + 1) + row];
 }
 
 static inline bool ggml_cuda_fattn_has_rel(const ggml_tensor * dst) {
-    return dst->src[6] != nullptr;
+    return dst->op == GGML_OP_FLASH_ATTN_EXT_REL;
 }
 
 typedef void (* fattn_kernel_t)(
@@ -79,7 +79,7 @@ struct ggml_cuda_flash_attn_ext_f16_extra_data {
 
 static inline ggml_cuda_flash_attn_ext_f16_extra_data ggml_cuda_flash_attn_ext_get_f16_extra_data(
         const ggml_tensor * dst, const bool need_f16_K, const bool need_f16_V) {
-    GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT || ggml_cuda_fattn_has_rel(dst));
 
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
@@ -91,7 +91,7 @@ static inline ggml_cuda_flash_attn_ext_f16_extra_data ggml_cuda_flash_attn_ext_g
 
     ggml_cuda_flash_attn_ext_f16_extra_data data = {};
     // INK5: a group view of the relative-bias path keeps its f16 copies right behind its own output scratch (dst->extra)
-    data.end = dst->src[6] && dst->extra ? (uintptr_t) dst->extra : (uintptr_t) dst->data + ggml_nbytes(dst);
+    data.end = ggml_cuda_fattn_has_rel(dst) && dst->extra ? (uintptr_t) dst->extra : (uintptr_t) dst->data + ggml_nbytes(dst);
 
     if (need_f16_K && K->type != GGML_TYPE_F16) {
         data.end = GGML_PAD(data.end, 128);
@@ -1408,7 +1408,7 @@ void launch_fattn(
     GGML_ASSERT(block_dim.x % warp_size == 0);
 
     fattn_rel_t rel = {};
-    if (dst->src[6]) {
+    if (ggml_cuda_fattn_has_rel(dst)) {
         const ggml_tensor * t = dst->src[6];
         rel.table = (const float *) t->data;
         rel.pos_k = (const int *) dst->src[7]->data;
