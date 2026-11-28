@@ -24,6 +24,18 @@ int main() {
 
     llama_backend_init();
 
+    // SHURA (PKG1b): cell indices go into a checkpoint only with the switch on and one sequence in the cache
+    {
+        const llama_state_seq_flags win = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
+        GGML_ASSERT( llama_kv_cache::shura_keep_cells_for(true,  0, win, LLAMA_SWA_TYPE_STANDARD, 1));
+        GGML_ASSERT(!llama_kv_cache::shura_keep_cells_for(false, 0, win, LLAMA_SWA_TYPE_STANDARD, 1));
+        GGML_ASSERT(!llama_kv_cache::shura_keep_cells_for(true,  0, win, LLAMA_SWA_TYPE_STANDARD, 2));
+        GGML_ASSERT(!llama_kv_cache::shura_keep_cells_for(true,  1, win, LLAMA_SWA_TYPE_STANDARD, 3));
+        GGML_ASSERT(!llama_kv_cache::shura_keep_cells_for(true, -1, win, LLAMA_SWA_TYPE_STANDARD, 1));
+        GGML_ASSERT(!llama_kv_cache::shura_keep_cells_for(true,  0, win, LLAMA_SWA_TYPE_NONE,     1));
+        GGML_ASSERT(!llama_kv_cache::shura_keep_cells_for(true,  0, LLAMA_STATE_SEQ_FLAGS_NONE, LLAMA_SWA_TYPE_STANDARD, 1));
+    }
+
     {
         std::string errors;
         llama_log_set([](ggml_log_level level, const char * text, void * user_data) {

@@ -86,6 +86,8 @@ struct common_reasoning_budget_ctx {
     int32_t gen_block     = -1;     // the block that was open when generation started (its prefill tokens are not reported)
     int32_t gen_offset    = 0;      // thinking tokens of that block that came from the prompt
     common_reasoning_budget_info info = {};
+    // SHURA (EFFORT-OFF): SHURA_THINK_ZERO_ONCE, read once per sampler (apply() runs for every token)
+    bool    zero_once     = [] { const char * value = std::getenv("SHURA_THINK_ZERO_ONCE"); return value != nullptr && value[0] == '1'; }();
 
     // the sequence FORCING walks through
     const llama_tokens & forcing_seq() const {
@@ -434,11 +436,7 @@ static bool common_reasoning_budget_brake_fires(const common_reasoning_budget_ct
 // start tag is banned. Without it a model that wants to think opens an empty block again and again until the output limit
 // (Inkling 2 Mini: 40 of 80 plain questions). Only for a start tag of a single token; anything longer is left as before.
 static bool common_reasoning_budget_off_once(const common_reasoning_budget_ctx * ctx) {
-    if (ctx->budget != 0 || ctx->opts.shadow || ctx->start_matcher.seqs.size() != 1 || ctx->start_matcher.seqs[0].size() != 1) {
-        return false;
-    }
-    const char * value = std::getenv("SHURA_THINK_ZERO_ONCE");
-    return value != nullptr && value[0] == '1';
+    return ctx->zero_once && ctx->budget == 0 && !ctx->opts.shadow && ctx->start_matcher.seqs.size() == 1 && ctx->start_matcher.seqs[0].size() == 1;
 }
 
 static void common_reasoning_budget_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) {

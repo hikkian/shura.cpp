@@ -2527,12 +2527,26 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
 // were, when those cells are free.
 static constexpr uint32_t SHURA_CELLS_MAGIC = 0x4c4c4543; // "CELL"
 
-static bool shura_keep_cells(llama_seq_id seq_id, llama_state_seq_flags flags, llama_swa_type swa_type) {
-    if (seq_id == -1 || swa_type == LLAMA_SWA_TYPE_NONE || !(flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
-        return false;
+//
+// Only with one sequence (SHURA PKG1b): in a ring shared by several sequences the saved cells (about twice the window) may be
+// taken by the others at restore time; the restore then lands elsewhere without a word, or finds no room and the server aborts.
+// With more sequences the checkpoint is written and read the old way.
+bool llama_kv_cache::shura_keep_cells_for(bool enabled, llama_seq_id seq_id, llama_state_seq_flags flags, llama_swa_type swa_type, uint32_t n_seq_max) {
+    return enabled && n_seq_max == 1 && seq_id != -1 && swa_type != LLAMA_SWA_TYPE_NONE && (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+}
+
+bool llama_kv_cache::shura_keep_cells(llama_seq_id seq_id, llama_state_seq_flags flags) const {
+    static const bool enabled = [] {
+        const char * value = std::getenv("SHURA_CKPT_KEEP_CELLS");
+        return value != nullptr && value[0] == '1';
+    }();
+    if (enabled && n_seq_max > 1 && seq_id != -1 && swa_type != LLAMA_SWA_TYPE_NONE) {
+        static std::atomic<bool> told { false };
+        if (!told.exchange(true)) {
+            LLAMA_LOG_WARN("%s: SHURA_CKPT_KEEP_CELLS needs one sequence (this cache has %u): window checkpoints are kept the old way\n", __func__, n_seq_max);
+        }
     }
-    const char * value = std::getenv("SHURA_CKPT_KEEP_CELLS");
-    return value != nullptr && value[0] == '1';
+    return shura_keep_cells_for(enabled, seq_id, flags, swa_type, n_seq_max);
 }
 
 void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
@@ -2567,7 +2581,7 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
             // check the cell is not SWA-masked
             // SHURA (CKPT1): with the cell indices kept, the cells that already left the window go too: a full read still holds them
             // until their cells are reused, and without them the answer differs (1202 tokens, window 1024)
-            if (add_cell && seq_id != -1 && !shura_keep_cells(seq_id, flags, swa_type)) {
+            if (add_cell && seq_id != -1 && !shura_keep_cells(seq_id, flags)) {
                 const bool is_masked = llama_hparams::is_masked_swa(n_swa, swa_type, cells.pos_get(i), cells.seq_pos_max(seq_id));
 
                 add_cell = !is_masked;
@@ -2604,7 +2618,7 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
             continue;
         }
 
-        if (shura_keep_cells(seq_id, flags, swa_type)) {
+        if (shura_keep_cells(seq_id, flags)) {
             io.write(&SHURA_CELLS_MAGIC, sizeof(SHURA_CELLS_MAGIC));
             for (const auto & range : cr.data) {
                 for (uint32_t i = range.first; i < range.second; ++i) {
@@ -2677,7 +2691,7 @@ const slot_info_vec_t *   sinfos_in) {
         slot_info sinfo;
 
         slot_info saved; // SHURA (CKPT1): the cells the state was taken from
-        const bool keep = shura_keep_cells(seq_id, flags, swa_type);
+        const bool keep = shura_keep_cells(seq_id, flags);
         if (keep) {
             uint32_t magic = 0;
             io.read(&magic, sizeof(magic));
