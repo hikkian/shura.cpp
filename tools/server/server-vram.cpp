@@ -234,7 +234,7 @@ void server_vram::warmup() {
     for (int i = 0; i < 100 && !stop_.load(); i++) {
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
         std::lock_guard<std::mutex> lk(mu_);
-        if (core_.state == vram_state::FULL) { break; }
+        if (vram_warmup_settled(core_.state)) { break; }
     }
     if (!skip_second) { warm_request(n_prompt, 48); }
     std::this_thread::sleep_for(std::chrono::milliseconds(2 * std::max(50, core_.policy.poll_ms)));
