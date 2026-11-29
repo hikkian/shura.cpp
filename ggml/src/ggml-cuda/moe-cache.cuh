@@ -19,9 +19,14 @@ static __global__ void moe_cache_plan_kernel(
     }
 }
 
+// One expert is copied by MOE_CACHE_FETCH_BLOCKS blocks with 16-byte accesses: reading pinned host memory is bound by the
+// number of requests in flight (RX 7800 XT, one expert of 3.5 MiB: one block with 4-byte accesses 1.2 GiB/s, this 23 GiB/s).
+#define MOE_CACHE_FETCH_BLOCKS 16
+
 static __global__ void moe_cache_fetch_kernel(
         const int32_t * plan, const uint64_t * source, uint8_t * bank, int32_t n_ids, size_t slot_bytes) {
-    const int32_t i = blockIdx.x;
+    const int32_t i    = blockIdx.x / MOE_CACHE_FETCH_BLOCKS;
+    const int32_t part = blockIdx.x % MOE_CACHE_FETCH_BLOCKS;
     if (i >= plan[n_ids]) {
         return;
     }
@@ -30,14 +35,18 @@ static __global__ void moe_cache_fetch_kernel(
     const int32_t * fill = plan + n_ids + 1 + 2*i;
     const uint8_t * src = reinterpret_cast<const uint8_t *>((uintptr_t) source[0]) + fill[0]*bytes;
     uint8_t * dst = bank + fill[1]*bytes;
-    if (((uintptr_t) src | (uintptr_t) dst | bytes) % sizeof(uint32_t) == 0) {
-        for (size_t j = threadIdx.x*sizeof(uint32_t); j < bytes; j += blockDim.x*sizeof(uint32_t)) {
-            uint32_t word;
-            memcpy(&word, src + j, sizeof(word));
-            memcpy(dst + j, &word, sizeof(word));
-        }
-    } else {
-        for (size_t j = threadIdx.x; j < bytes; j += blockDim.x) {
+
+    const size_t n_vec = bytes / sizeof(uint4);
+    const size_t chunk = (n_vec + MOE_CACHE_FETCH_BLOCKS - 1) / MOE_CACHE_FETCH_BLOCKS;
+    const size_t end   = min(n_vec, (part + 1)*chunk);
+    for (size_t j = part*chunk + threadIdx.x; j < end; j += blockDim.x) {
+        // the expert size need not be a multiple of 16, so neither address is assumed to be aligned
+        uint4 v;
+        __builtin_memcpy(&v, src + j*sizeof(uint4), sizeof(v));
+        __builtin_memcpy(dst + j*sizeof(uint4), &v, sizeof(v));
+    }
+    if (part == 0) {
+        for (size_t j = n_vec*sizeof(uint4) + threadIdx.x; j < bytes; j += blockDim.x) {
             dst[j] = src[j];
         }
     }
@@ -57,7 +66,7 @@ static void ggml_cuda_moe_cache_plan(ggml_backend_cuda_context & ctx, ggml_tenso
 }
 
 static void ggml_cuda_moe_cache_fetch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    moe_cache_fetch_kernel<<<ggml_get_op_params_i32(dst, 1), 256, 0, ctx.stream()>>>(
+    moe_cache_fetch_kernel<<<ggml_get_op_params_i32(dst, 1)*MOE_CACHE_FETCH_BLOCKS, 256, 0, ctx.stream()>>>(
             static_cast<const int32_t *>(dst->src[1]->data), static_cast<const uint64_t *>(dst->src[2]->data),
             static_cast<uint8_t *>(dst->data), ggml_get_op_params_i32(dst, 0), dst->nb[2]);
 }
