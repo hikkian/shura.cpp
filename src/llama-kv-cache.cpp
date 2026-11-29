@@ -2,6 +2,7 @@
 
 #include "llama-impl.h"
 #include "llama-io.h"
+#include "llama-kv-vmm.h"
 #include "llama-model.h"
 #include "llama-context.h"
 
@@ -84,7 +85,8 @@ llama_kv_cache::llama_kv_cache(
     const  layer_reuse_cb & reuse,
     const  layer_share_cb & share,
                const char * name_tag,
-                     bool   is_indexer) :
+                     bool   is_indexer,
+                     bool   allow_vmm) :
     model(model), hparams(hparams), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
@@ -223,20 +225,21 @@ llama_kv_cache::llama_kv_cache(
 
             // SHURA (PERF262): a long context on virtual memory: mapped as it grows (contiguous cell rows: no transposed V, one stream)
             static const bool vmm_wanted = []() { const char * e = getenv("SHURA_KV_VMM"); return e && e[0] == '1'; }();
-            if (vmm_wanted && (v_trans || n_stream != 1) && kv_size >= 65536 && !other) {
+            if (vmm_wanted && allow_vmm && (v_trans || n_stream != 1) && kv_size >= 65536 && !other) {
                 static bool warned = false;
                 if (!warned) {
                     warned = true;
                     LLAMA_LOG_WARN("%s: SHURA_KV_VMM needs flash attention (no transposed V) and one KV stream: KV stays in ordinary memory\n", __func__);
                 }
             }
-            if (vmm_wanted && !v_trans && n_stream == 1 && kv_size >= 65536 && !other) {
+            if (vmm_wanted && allow_vmm && !v_trans && n_stream == 1 && kv_size >= 65536 && !other) {
                 ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
                 auto vmm_buft = (ggml_backend_buffer_type_t (*)(ggml_backend_dev_t))
                     ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_vmm_buffer_type");
                 ggml_backend_buffer_type_t b = vmm_buft ? vmm_buft(dev) : nullptr;
                 if (b) {
                     buft = b;
+                    vmm_bufts.insert(b);
                     vmm_set_prefix  = ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_vmm_buffer_set_prefix");
                     vmm_mapped_size = ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_vmm_buffer_mapped_size");
                     vmm_rebase      = ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_vmm_buffer_rebase");
@@ -891,23 +894,8 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
         return {};
     }
 
-    // SHURA (PERF262): map every cell the whole batch will write before any ubatch is applied, so that a failure (no device
-    // memory) leaves the memory as it was for all of them (a hybrid model cannot roll its recurrent state back over ubatches)
-    if (vmm_set_prefix) {
-        uint32_t need = 0;
-        for (const auto & sinfo : res) {
-            for (const auto & idxs : sinfo.idxs) {
-                for (const auto i : idxs) {
-                    need = std::max<uint32_t>(need, i + 1);
-                }
-            }
-        }
-        for (const auto & cells : v_cells) {
-            need = std::max(need, cells.used_max_p1());
-        }
-        if (!vmm_ensure(need)) {
-            return {};
-        }
+    if (!vmm_prepare(res)) {
+        return {};
     }
 
     return res;
@@ -1427,8 +1415,7 @@ uint64_t llama_kv_vmm_generation() {
 }
 
 void llama_kv_cache::vmm_shrink_if_empty() {
-    constexpr uint32_t step = 8192;
-    if (!vmm_rebase || vmm_cells <= 2*step) {
+    if (!vmm_rebase || vmm_cells <= 2*llama_kv_vmm_step) {
         return;
     }
     for (const auto & cells : v_cells) {
@@ -1439,17 +1426,22 @@ void llama_kv_cache::vmm_shrink_if_empty() {
     auto rebase = (void * (*)(ggml_backend_buffer_t)) vmm_rebase;
     const uint32_t was = vmm_cells;
     bool moved = false;
+    bool kept = false;
     for (auto & [ctx, buf] : ctxs_bufs) {
+        if (!vmm_bufts.count(ggml_backend_buffer_get_type(buf.get()))) {
+            continue;
+        }
         char * old_base = (char *) ggml_backend_buffer_get_base(buf.get());
         char * new_base = (char *) rebase(buf.get());
         if (new_base == nullptr) {
-            continue;   // not a VMM buffer, or no new address range: keep the old one
+            kept = true;
+            continue;   // no new address range: keep the old one
         }
         moved = true;
-        const ptrdiff_t delta = new_base - old_base;
         for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr; t = ggml_get_next_tensor(ctx.get(), t)) {
             if (t->buffer == buf.get() && t->view_src == nullptr && t->data != nullptr) {
-                t->data = (char *) t->data + delta;
+                const size_t offset = (uintptr_t) t->data - (uintptr_t) old_base;
+                t->data = new_base + offset;
             }
         }
         for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr; t = ggml_get_next_tensor(ctx.get(), t)) {
@@ -1462,6 +1454,7 @@ void llama_kv_cache::vmm_shrink_if_empty() {
         return;
     }
     g_kv_vmm_generation++;
+    vmm_retired_end = kept ? std::max(vmm_retired_end, was) : 0;
     vmm_cells = 0;
     LLAMA_LOG_INFO("%s: empty KV moved to fresh addresses, %u mapped cells given back\n", __func__, was);
 }
@@ -1474,17 +1467,34 @@ uint32_t llama_kv_cache::vmm_used_max_p1() const {
     return n;
 }
 
-bool llama_kv_cache::vmm_ensure(uint32_t n_cells) {
+bool llama_kv_cache::vmm_prepare(const slot_info_vec_t & sinfos) {
     if (!vmm_set_prefix) {
         return true;
     }
-    constexpr uint32_t step = 8192;   // cells mapped at a time (q5_0, Tiel: ~56 MiB for K+V of all layers)
-    const uint32_t want = std::min(get_size(), GGML_PAD(std::max<uint32_t>(n_cells, 1), step));
+
+    // Map the whole batch before a microbatch can change the recurrent state.
+    vmm_shrink_if_empty();
+    uint32_t need = vmm_used_max_p1();
+    for (const auto & sinfo : sinfos) {
+        for (const auto & idxs : sinfo.idxs) {
+            for (const auto i : idxs) {
+                need = std::max(need, i + 1);
+            }
+        }
+    }
+    return vmm_ensure(need);
+}
+
+bool llama_kv_cache::vmm_ensure(uint32_t n_cells, bool allow_shrink) {
+    if (!vmm_set_prefix) {
+        return true;
+    }
+    const uint32_t want = llama_kv_vmm_prefix_size(get_size(), n_cells);
     const bool grow   = want > vmm_cells;
     // grow only by default: re-mapping addresses that kernels used before lost the writes in a HIP test on gfx1101/ROCm 10.1
     // (reports/perf262/vmm/vmm_test.hip; growing with work in between is clean: vmm_grow.hip). The memory comes back at a restart.
     static const bool shrink_ok = []() { const char * e = getenv("SHURA_KV_VMM_SHRINK"); return e && e[0] == '1'; }();
-    const bool shrink = shrink_ok && !grow && vmm_cells > want + 2*step;   // hysteresis: a conversation that shrinks a little keeps it
+    const bool shrink = allow_shrink && shrink_ok && !grow && vmm_cells - want > 2*llama_kv_vmm_step;
     if (!grow && !shrink) {
         return true;
     }
@@ -1515,6 +1525,9 @@ bool llama_kv_cache::vmm_ensure(uint32_t n_cells) {
         LLAMA_LOG_WARN("%s: SHURA_KV_VMM_TEST_FAIL: mapping %u cells fails on purpose\n", __func__, want);
     }
     for (const auto & [_, buf] : ctxs_bufs) {
+        if (!vmm_bufts.count(ggml_backend_buffer_get_type(buf.get()))) {
+            continue;
+        }
         std::vector<ggml_tensor *> ts;
         std::vector<size_t> bytes;
         for (const auto & layer : layers) {
@@ -1548,6 +1561,21 @@ bool llama_kv_cache::vmm_ensure(uint32_t n_cells) {
         g_kv_vmm_grow_failed.store(true);
         LLAMA_LOG_ERROR("%s: no device memory to map %u KV cells (mapped: %u)\n", __func__, want, vmm_cells);
         return false;
+    }
+    if (shrink) {
+        vmm_retired_end = std::max(vmm_retired_end, vmm_cells);
+    } else {
+        // New pages are already zero. Rows retired by shrink may still share a mapped page.
+        const uint32_t n_zero = llama_kv_vmm_prefix_count(vmm_cells, want, vmm_retired_end);
+        if (n_zero > 0) {
+            for (const auto & layer : layers) {
+                for (ggml_tensor * t : { layer.k, layer.v }) {
+                    if (t && vmm_bufts.count(ggml_backend_buffer_get_type(t->buffer))) {
+                        ggml_backend_tensor_memset(t, 0, size_t(vmm_cells) * t->nb[1], size_t(n_zero) * t->nb[1]);
+                    }
+                }
+            }
+        }
     }
     size_t mapped = 0;
     auto mapped_size = (size_t (*)(ggml_backend_buffer_t)) vmm_mapped_size;
@@ -2724,9 +2752,17 @@ const slot_info_vec_t *   sinfos_in) {
 
         slot_info sinfo;
 
-        bool res = true;
-        res = res && state_read_meta(io, strm, cell_count, sinfo, seq_id, sinfos_in ? &(*sinfos_in)[s] : nullptr);
-        res = res && vmm_ensure(v_cells[strm].used_max_p1());   // SHURA (PERF262): the restored cells are mapped before their data is read
+        bool res;
+        try {
+            res = state_read_meta(io, strm, cell_count, sinfo, seq_id, sinfos_in ? &(*sinfos_in)[s] : nullptr);
+            res = res && vmm_ensure(v_cells[strm].used_max_p1());   // SHURA (PERF262): the restored cells are mapped before their data is read
+        } catch (...) {
+            // A whole-cache restore can set cells before the state file is fully read.
+            if (vmm_set_prefix) {
+                state_clear(seq_id, strm, sinfo);
+            }
+            throw;
+        }
 
         try {
             res = res && state_read_data(io, strm, cell_count, sinfo);
@@ -3271,9 +3307,23 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
 
     const auto & cells = v_cells[strm];
 
+    const bool is_contiguous = sinfo.is_contiguous();
     const uint32_t cell_count = sinfo.size();
 
-    const bool is_contiguous = sinfo.is_contiguous();
+    auto clear_rows = [&](ggml_tensor * t, size_t row_size) {
+        const bool vmm = vmm_set_prefix && vmm_bufts.count(ggml_backend_buffer_get_type(t->buffer));
+        if (is_contiguous) {
+            const uint32_t first = sinfo.head();
+            const uint32_t count = vmm ? llama_kv_vmm_prefix_count(first, first + cell_count, vmm_cells) : cell_count;
+            ggml_backend_tensor_memset(t, 0, first * row_size, count * row_size);
+        } else {
+            for (const uint32_t idx : sinfo.idxs[0]) {
+                if (!vmm || idx < vmm_cells) {
+                    ggml_backend_tensor_memset(t, 0, idx * row_size, row_size);
+                }
+            }
+        }
+    };
 
     for (const auto & layer : layers) {
         const uint32_t il = layer.il;
@@ -3284,13 +3334,7 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
 
         const size_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
 
-        if (is_contiguous) {
-            ggml_backend_tensor_memset(k, 0, sinfo.head() * k_size_row, cell_count * k_size_row);
-        } else {
-            for (uint32_t i = 0; i < cell_count; ++i) {
-                ggml_backend_tensor_memset(k, 0, sinfo.idxs[0][i] * k_size_row, k_size_row);
-            }
-        }
+        clear_rows(k, k_size_row);
     }
 
     for (const auto & layer : layers) {
@@ -3306,13 +3350,7 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
         if (!v_trans) {
             const size_t v_size_row = ggml_row_size(v->type, n_embd_v_gqa);
 
-            if (is_contiguous) {
-                ggml_backend_tensor_memset(v, 0, sinfo.head() * v_size_row, cell_count * v_size_row);
-            } else {
-                for (uint32_t i = 0; i < cell_count; ++i) {
-                    ggml_backend_tensor_memset(v, 0, sinfo.idxs[0][i] * v_size_row, v_size_row);
-                }
-            }
+            clear_rows(v, v_size_row);
         } else {
             const size_t v_size_el = ggml_type_size(v->type);
 
@@ -3397,23 +3435,21 @@ bool llama_kv_cache_context::apply() {
         return true;
     }
 
-    kv->vmm_shrink_if_empty();   // SHURA (PERF262): a new conversation in an emptied cache gives the old mapping back
     {
-        // SHURA (PERF262): map the cells this ubatch writes before anything changes, so that a failure (no device memory) leaves
-        // the memory exactly as it was, like a ubatch that was never applied (the hybrid context skips its recurrent part then)
+        // Keep the cells prepared for the entire batch mapped while it is applied.
         uint32_t need = kv->vmm_used_max_p1();
         for (const auto & idxs : sinfos[i_cur].idxs) {
             for (const auto i : idxs) {
                 need = std::max<uint32_t>(need, i + 1);
             }
         }
-        if (!kv->vmm_ensure(need)) {
+        if (!kv->vmm_ensure(need, false)) {
             return false;
         }
     }
     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
     n_kv      = kv->get_n_kv(sinfos[i_cur]);
-    if (!kv->vmm_ensure(n_kv)) {   // SHURA (PERF262): the cells this graph reads are mapped (already, cells in use are mapped)
+    if (!kv->vmm_ensure(n_kv, false)) {   // keep the prefix prepared for later ubatches
         return false;
     }
     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);

@@ -1446,16 +1446,14 @@ struct ggml_backend_cuda_vmm_kv_context : public ggml_backend_cuda_buffer_contex
         hipMemAccessDesc acc = {};
         acc.location = prop.location;
         acc.flags    = hipMemAccessFlagsProtReadWrite;
-        if (hipMemMap(va, gran, 0, h, 0) != hipSuccess || hipMemSetAccess(va, gran, &acc, 1) != hipSuccess) {
+        const bool mapped = hipMemMap(va, gran, 0, h, 0) == hipSuccess;
+        if (!mapped || hipMemSetAccess(va, gran, &acc, 1) != hipSuccess ||
+                cudaMemsetAsync(va, 0, gran, cudaStreamPerThread) != cudaSuccess) {
             (void) hipGetLastError();
-            (void) hipMemUnmap(va, gran);
-            (void) hipMemRelease(h);
-            return false;
-        }
-        if (cudaMemsetAsync(va, 0, gran, cudaStreamPerThread) != cudaSuccess) {
-            (void) cudaGetLastError();
-            (void) hipMemUnmap(va, gran);
-            (void) hipMemRelease(h);
+            if (mapped) {
+                CUDA_CHECK(hipMemUnmap(va, gran));
+            }
+            CUDA_CHECK(hipMemRelease(h));
             return false;
         }
         handles[p] = h;
@@ -1585,7 +1583,10 @@ static bool ggml_backend_cuda_vmm_buffer_set_prefix(ggml_backend_buffer_t buffer
     std::vector<uint8_t> need(ctx->handles.size(), 0);
     for (int i = 0; i < n; ++i) {
         const size_t off = (const char *) tensors[i]->data - (const char *) ctx->dev_ptr;
-        const size_t end = std::min(off + std::min(prefix_bytes[i], ggml_backend_buffer_get_alloc_size(buffer, tensors[i])), ctx->reserved);
+        const size_t alloc = ggml_backend_buffer_get_alloc_size(buffer, tensors[i]);
+        // A full prefix includes the allocation padding used by quantized kernels.
+        const size_t size = prefix_bytes[i] >= ggml_nbytes(tensors[i]) ? alloc : prefix_bytes[i];
+        const size_t end = std::min(off + size, ctx->reserved);
         if (end <= off) {
             continue;
         }
@@ -1601,16 +1602,11 @@ static bool ggml_backend_cuda_vmm_buffer_set_prefix(ggml_backend_buffer_t buffer
         }
     }
     if (shrink) {
-        bool any = false;
+        // The retired rows may still be in use even if they share pages with the new prefix.
+        CUDA_CHECK(cudaDeviceSynchronize());
         for (size_t p = 0; p < need.size(); ++p) {
-            any = any || (!need[p] && ctx->handles[p] != nullptr);
-        }
-        if (any) {
-            CUDA_CHECK(cudaDeviceSynchronize());
-            for (size_t p = 0; p < need.size(); ++p) {
-                if (!need[p] && ctx->handles[p] != nullptr) {
-                    ctx->unmap(p);
-                }
+            if (!need[p] && ctx->handles[p] != nullptr) {
+                ctx->unmap(p);
             }
         }
     }
@@ -1628,12 +1624,12 @@ static void * ggml_backend_cuda_vmm_buffer_rebase(ggml_backend_buffer_t buffer) 
     }
     auto * ctx = (ggml_backend_cuda_vmm_kv_context *) buffer->context;
     ggml_cuda_set_device(ctx->device);
+    CUDA_CHECK(cudaDeviceSynchronize());
     void * base = nullptr;
     if (hipMemAddressReserve(&base, ctx->reserved, 0, nullptr, 0) != hipSuccess) {
         (void) hipGetLastError();
         return nullptr;
     }
-    CUDA_CHECK(cudaDeviceSynchronize());
     for (size_t p = 0; p < ctx->handles.size(); ++p) {
         if (ctx->handles[p] != nullptr) {
             ctx->unmap(p);

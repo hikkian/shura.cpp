@@ -2339,12 +2339,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     bool did_optimize = false;
 
+    (void) llama_kv_vmm_take_grow_failure();   // only a failure of this batch counts
+
     // handle any pending shifts/copies
     memory_update(false);
+    if (llama_kv_vmm_grow_failed()) {
+        return -3;   // K-shift still needs to run before decode
+    }
 
     llama_memory_context_ptr mctx;
-
-    (void) llama_kv_vmm_take_grow_failure();   // SHURA (PERF262): only a failure of this batch counts
 
     while (true) {
         mctx = memory->init_batch(*balloc, cparams.n_ubatch, embd_all);
@@ -3670,7 +3673,8 @@ public:
                         break;
                     }
 
-                    if (org0->view_src != org1->view_src || org0->view_offs != org1->view_offs) {
+                    // The source tensor keeps its identity when VMM moves its data.
+                    if (org0->view_src != org1->view_src || org0->view_offs != org1->view_offs || org0->data != org1->data) {
                         need_alloc = true;
                         break;
                     }
