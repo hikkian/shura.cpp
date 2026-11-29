@@ -83,6 +83,12 @@ inline int32_t vram_verify_tokens(bool drafting, int32_t n_max) {
 }
 static inline int32_t vram_size_mib(const vram_cache_geometry & g, int32_t chunks);
 
+// SHURA: whether the warm-up may go on to its second request: the cache has its size for now, full (FULL) or none because the card
+// has no room for a chunk (MIN, e.g. a video on the desk). Waiting for FULL alone cost its whole 20 s limit in the second case.
+inline bool vram_warmup_settled(vram_state s) {
+    return s == vram_state::FULL || s == vram_state::MIN;
+}
+
 struct vram_cache_geometry {
     int32_t chunks      = 0;  // current number of chunks
     int32_t chunk_slots = 4;

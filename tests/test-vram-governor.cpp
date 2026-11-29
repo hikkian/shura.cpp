@@ -45,6 +45,22 @@ int main() {
     CHECK(vram_verify_tokens(true, 0) == 1);
     CHECK(vram_verify_tokens(true, -1) == 1);
 
+    // SHURA: the warm-up goes on both when the cache is full and when the card has no room for any chunk
+    CHECK(vram_warmup_settled(vram_state::FULL));
+    CHECK(vram_warmup_settled(vram_state::MIN));
+    CHECK(!vram_warmup_settled(vram_state::WARMUP));
+    CHECK(!vram_warmup_settled(vram_state::GROW));
+    CHECK(!vram_warmup_settled(vram_state::TRIM));
+    CHECK(!vram_warmup_settled(vram_state::PAUSING));
+    {
+        sim s = make(10600);                  // free 1682: above the floor, below the floor plus the hysteresis, an empty cache
+        s.ready = false; s.tick();
+        CHECK(!vram_warmup_settled(s.gov.state));
+        s.ready = true; s.tick();
+        CHECK(s.g.chunks == 0 && s.gov.state == vram_state::MIN && s.gov.pauses == 0);
+        CHECK(vram_warmup_settled(s.gov.state));
+    }
+
     // 1. fills the room above reserve + hysteresis on the first poll after READY, then holds
     {
         sim s = make(9000);                   // free 3282 with an empty cache
