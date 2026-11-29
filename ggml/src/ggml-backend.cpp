@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <algorithm>
+#include <atomic>
 #include <unordered_map>
 #include <vector>
 
@@ -1279,6 +1280,7 @@ struct ggml_backend_sched {
     ggml_backend_event_t prefetch_free[GGML_SCHED_MAX_PREFETCH_SLOTS];
     bool prefetch_used[GGML_SCHED_MAX_PREFETCH_SLOTS];
     int prefetch_cur;
+    int prefetch_retry;   // SHURA (PKG1b): graph resets left until the prefetch is tried again after a failed slot allocation
 
     int debug;
 
@@ -2191,9 +2193,20 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
     return true;
 }
 
+// SHURA (PKG1b): a lost prefetch is silent for the answers (same logits) but costs 10-15 % of prompt reading: count it, so that a
+// server can report it, and try again later (the memory that was short may be free by then)
+#define GGML_SCHED_PREFETCH_RETRY_RESETS 256
+static std::atomic<uint64_t> g_shura_prefetch_failures { 0 };
+
+uint64_t ggml_shura_prefetch_failures(void) {
+    return g_shura_prefetch_failures.load();
+}
+
 static void ggml_backend_sched_prefetch_disable(ggml_backend_sched_t sched, ggml_backend_t split_backend) {
-    GGML_LOG_WARN("%s: expert prefetch disabled for this scheduler (slot allocation failed)\n", __func__);
+    g_shura_prefetch_failures++;
+    GGML_LOG_WARN("%s: expert prefetch off for the next %d graphs (slot allocation failed)\n", __func__, GGML_SCHED_PREFETCH_RETRY_RESETS);
     sched->prefetch_experts = false;
+    sched->prefetch_retry   = GGML_SCHED_PREFETCH_RETRY_RESETS;
     if (sched->prefetch_backend) {
         ggml_backend_synchronize(split_backend);
         ggml_backend_synchronize(sched->prefetch_backend);
@@ -2609,6 +2622,19 @@ ggml_backend_sched_t ggml_backend_sched_new(
         sched->prefetch_experts = op_offload && n > 0;
         // default of 3 covers the gate/up/down expert tensors of one MoE layer
         sched->prefetch_n_slots = n <= 1 ? 3 : std::min(n, GGML_SCHED_MAX_PREFETCH_SLOTS);
+        // SHURA (PKG1b): the helper backend and the slots belong to one device; with a second GPU a slot could end up on the
+        // wrong card. Off until slots are kept per device.
+        int n_gpu = 0;
+        for (int b = 0; b < n_backends; b++) {
+            ggml_backend_dev_t dev = backends[b]->device;
+            if (dev != NULL && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                n_gpu++;
+            }
+        }
+        if (sched->prefetch_experts && n_gpu > 1) {
+            GGML_LOG_WARN("%s: expert prefetch off: %d GPUs in one scheduler\n", __func__, n_gpu);
+            sched->prefetch_experts = false;
+        }
     }
 
     ggml_backend_sched_reset(sched);
@@ -2671,6 +2697,9 @@ void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
         sched->is_reset = true;
     }
     sched->is_alloc = false;
+    if (sched->prefetch_retry > 0 && --sched->prefetch_retry == 0) {
+        sched->prefetch_experts = true;
+    }
 }
 
 void ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph, size_t * sizes) {

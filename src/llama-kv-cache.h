@@ -162,6 +162,10 @@ public:
 
     uint32_t get_size()     const;
     uint32_t get_n_seq_max() const;
+
+    // SHURA (CKPT1, PKG1b): does a checkpoint carry the cell indices? (SHURA_CKPT_KEEP_CELLS, one sequence only)
+    static bool shura_keep_cells_for(bool enabled, llama_seq_id seq_id, llama_state_seq_flags flags, llama_swa_type swa_type, uint32_t n_seq_max);
+    bool shura_keep_cells(llama_seq_id seq_id, llama_state_seq_flags flags) const;
     uint32_t get_n_stream() const;
 
     bool get_has_shift() const;
