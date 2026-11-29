@@ -5,6 +5,7 @@
 #include "llama-kv-cells.h"
 #include "llama-memory.h"
 
+#include <set>
 #include <unordered_map>
 #include <vector>
 
@@ -116,7 +117,8 @@ public:
         // a model can hold more than one cache, so the tensor names have to stay unique
                  const char *   name_tag = "",
         // lightning indexer keys are rotated with the indexer RoPE parameters
-                       bool   is_indexer = false);
+                       bool   is_indexer = false,
+                       bool   allow_vmm = true);
 
     ~llama_kv_cache() = default;
 
@@ -205,7 +207,8 @@ public:
     // is mapped for the first n_cells cells (in steps) and given back when the conversation shrinks. Returns false when the card has
     // no memory for the next step.
     uint32_t vmm_used_max_p1() const;
-    bool vmm_ensure(uint32_t n_cells);
+    bool vmm_prepare(const slot_info_vec_t & sinfos);
+    bool vmm_ensure(uint32_t n_cells, bool allow_shrink = true);
 
     // SHURA (PERF262): an empty KV that holds far more mapped memory than it needs moves to a fresh address range and maps only the
     // first step again: after a long conversation the next one gets its memory back (to the expert cache) without a server restart
@@ -341,6 +344,8 @@ private:
 
     // SHURA (PERF262): see vmm_ensure()
     uint32_t vmm_cells       = 0;
+    uint32_t vmm_retired_end = 0;         // rows below this bound may still hold data after shrink
+    std::set<ggml_backend_buffer_type_t> vmm_bufts;
     void *   vmm_set_prefix  = nullptr;   // ggml_backend_cuda_vmm_buffer_set_prefix
     void *   vmm_mapped_size = nullptr;   // ggml_backend_cuda_vmm_buffer_mapped_size
     void *   vmm_rebase      = nullptr;   // ggml_backend_cuda_vmm_buffer_rebase
