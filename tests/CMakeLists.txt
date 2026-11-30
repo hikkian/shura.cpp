@@ -390,6 +390,7 @@ llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
 llama_build(test-kvread.cpp LINK ggml)
 llama_test(test-kvread NAME test-flash-attn-ext-rel-fallback ARGS fallback)
 llama_build(test-sched-loop-experts.cpp LINK ggml)
+llama_build(test-dmask.cpp LINK ggml)
 
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)
 llama_build_and_test(test-sleep.cpp LINK ggml)

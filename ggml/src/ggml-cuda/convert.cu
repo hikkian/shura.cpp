@@ -5,7 +5,7 @@
 
 #define CUDA_Q8_0_NE_ALIGN 2048
 
-template <int qk, int qr, dequantize_kernel_t dequantize_kernel, typename dst_t>
+template <int qk, int qr, dequantize_kernel_t dequantize_kernel, typename dst_t, int head_size = 0>
 static __global__ void dequantize_block(const void * __restrict__ vx, dst_t * __restrict__ y,
         const int64_t ne00, const int64_t ne01,
         const int64_t ne0203, const uint3 ne02,
@@ -24,7 +24,10 @@ static __global__ void dequantize_block(const void * __restrict__ vx, dst_t * __
 
             const int64_t ibx0 = i03*s03 + i02*s02 + i01*s01;
 
-            const int64_t ib = ibx0 + i00/qk; // block index
+            int64_t ib = ibx0 + i00/qk;
+            if constexpr (head_size != 0) {
+                ib = ibx0 + (i00/head_size)*s01 + (i00%head_size)/qk;
+            }
             const int64_t iqs = (i00%qk)/qr; // quant index
             const int64_t iybs = i00 - i00%qk; // y block start index
             const int64_t y_offset = qr == 1 ? 1 : qk/2;
@@ -40,13 +43,14 @@ static __global__ void dequantize_block(const void * __restrict__ vx, dst_t * __
     }
 }
 
-template <bool need_check>
-static __global__ void dequantize_block_q8_0_f16(const void * __restrict__ vx, half * __restrict__ y, const int64_t k) {
+template <bool need_check, int head_size = 0>
+static __global__ void dequantize_block_q8_0_f16(const void * __restrict__ vx, half * __restrict__ y, const int64_t k,
+                                               const int64_t row_stride) {
 #if __CUDA_ARCH__ >= GGML_CUDA_CC_PASCAL
     constexpr int nint = CUDA_Q8_0_NE_ALIGN/sizeof(int) + WARP_SIZE;
 
     const int64_t   i0 = CUDA_Q8_0_NE_ALIGN*blockIdx.x;
-    const int * x0 = ((int *) vx) + blockIdx.x * nint;
+    const int * x = (const int *) vx;
     half2 * y2 = (half2 *) (y + i0);
 
     __shared__ int vals[nint];
@@ -58,7 +62,13 @@ static __global__ void dequantize_block_q8_0_f16(const void * __restrict__ vx, h
         }
 
         const int ix = ix0 + threadIdx.x;
-        vals[ix] = x0[ix];
+        if constexpr (head_size != 0) {
+            constexpr int ints_per_row = (head_size/QK8_0)*sizeof(block_q8_0)/sizeof(int);
+            const int64_t j = int64_t(blockIdx.x)*nint + ix;
+            vals[ix] = x[(j / ints_per_row)*row_stride + j % ints_per_row];
+        } else {
+            vals[ix] = x[blockIdx.x*nint + ix];
+        }
     }
 
     __syncthreads();
@@ -76,13 +86,14 @@ static __global__ void dequantize_block_q8_0_f16(const void * __restrict__ vx, h
         y2[iy/2 + threadIdx.x] = __hmul2(make_half2(qs.x, qs.y), __half2half2(d));
     }
 #else
-    GGML_UNUSED_VARS(vx, y, k);
+    GGML_UNUSED_VARS(vx, y, k, row_stride);
     NO_DEVICE_CODE;
 #endif // __CUDA_ARCH__ >= GGML_CUDA_CC_PASCAL
 }
 
-template<typename dst_t>
-static __global__ void dequantize_block_q4_0(const void * __restrict__ vx, dst_t * __restrict__ yy, int nb32) {
+template<typename dst_t, int head_size = 0>
+static __global__ void dequantize_block_q4_0(const void * __restrict__ vx, dst_t * __restrict__ yy, int nb32,
+                                           const int64_t row_stride) {
 
     const int64_t i = blockIdx.x;
 
@@ -98,6 +109,10 @@ static __global__ void dequantize_block_q4_0(const void * __restrict__ vx, dst_t
     dst_t * y = yy + 256*i + 32*ir + 4*il;
 
     const block_q4_0 * x = (const block_q4_0 *)vx + ib;
+    if constexpr (head_size != 0) {
+        constexpr int blocks_per_row = head_size/QK4_0;
+        x = (const block_q4_0 *)vx + (ib / blocks_per_row)*row_stride + ib % blocks_per_row;
+    }
     const float d = __half2float(x->d);
     const float dm = -8*d;
 
@@ -268,10 +283,10 @@ static void dequantize_block_q8_0_f16_cuda(const void * __restrict__ vx, half * 
     const int num_blocks = (k + CUDA_Q8_0_NE_ALIGN - 1) / CUDA_Q8_0_NE_ALIGN;
     if (k % CUDA_Q8_0_NE_ALIGN == 0) {
         const bool need_check = false;
-        dequantize_block_q8_0_f16<need_check><<<num_blocks, WARP_SIZE, 0, stream>>>(vx, y, k);
+        dequantize_block_q8_0_f16<need_check><<<num_blocks, WARP_SIZE, 0, stream>>>(vx, y, k, 0);
     } else {
         const bool need_check = true;
-        dequantize_block_q8_0_f16<need_check><<<num_blocks, WARP_SIZE, 0, stream>>>(vx, y, k);
+        dequantize_block_q8_0_f16<need_check><<<num_blocks, WARP_SIZE, 0, stream>>>(vx, y, k, 0);
     }
 }
 
@@ -291,7 +306,7 @@ template<typename dst_t>
 static void dequantize_row_q4_0_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
     const int nb32 = k / 32;
     const int nb = (k + 255) / 256;
-    dequantize_block_q4_0<<<nb, 32, 0, stream>>>(vx, y, nb32);
+    dequantize_block_q4_0<<<nb, 32, 0, stream>>>(vx, y, nb32, 0);
 }
 
 template<typename dst_t>
@@ -699,6 +714,39 @@ to_fp16_nc_cuda_t ggml_get_to_fp16_nc_cuda(ggml_type type) {
             return nullptr;
     }
 }
+
+#ifdef GGML_USE_HIP
+void ggml_cuda_dequantize_fattn_kv_head(const ggml_tensor * kv, int seq, int head, half * dst, cudaStream_t stream) {
+    constexpr int head_size = 128;
+    const char * src = (const char *) kv->data + seq*kv->nb[3] + head*kv->nb[2];
+    const int64_t n = head_size*kv->ne[1];
+    const size_t stride = kv->nb[1];
+
+    if (kv->type == GGML_TYPE_Q5_0) {
+        constexpr int elements_per_block = 2*CUDA_DEQUANTIZE_BLOCK_SIZE;
+        dequantize_block<QK5_0, QR5_0, dequantize_q5_0, half, head_size>
+            <<<(n + elements_per_block - 1)/elements_per_block, CUDA_DEQUANTIZE_BLOCK_SIZE, 0, stream>>>(
+                src, dst, n, 1, 1, init_fastdiv_values(1), stride/sizeof(block_q5_0), 0, 0);
+        return;
+    }
+    // Match the original contiguous conversion, including its rounding and signed zeros.
+    if (ggml_is_contiguously_allocated(kv)) {
+        if (kv->type == GGML_TYPE_Q4_0) {
+            dequantize_block_q4_0<half, head_size><<<(n + 255)/256, 32, 0, stream>>>(
+                src, dst, n/QK4_0, stride/sizeof(block_q4_0));
+            return;
+        }
+        if (kv->type == GGML_TYPE_Q8_0) {
+            GGML_ASSERT(n % CUDA_Q8_0_NE_ALIGN == 0);
+            dequantize_block_q8_0_f16<false, head_size><<<n/CUDA_Q8_0_NE_ALIGN, WARP_SIZE, 0, stream>>>(
+                src, dst, n, stride/sizeof(int));
+            return;
+        }
+    }
+    const size_t ts = ggml_type_size(kv->type);
+    ggml_get_to_fp16_nc_cuda(kv->type)(src, dst, head_size, kv->ne[1], 1, 1, stride/ts, 0, 0, stream);
+}
+#endif
 
 to_bf16_nc_cuda_t ggml_get_to_bf16_nc_cuda(ggml_type type) {
     switch (type) {

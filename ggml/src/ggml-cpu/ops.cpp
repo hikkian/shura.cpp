@@ -9095,6 +9095,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
     const ggml_tensor * rel_table = dst->op == GGML_OP_FLASH_ATTN_EXT_REL ? dst->src[6] : nullptr;
     const ggml_tensor * rel_pos_k = dst->src[7];
     const ggml_tensor * rel_pos_q = dst->src[8];
+    const bool causal_pos = ggml_flash_attn_ext_get_causal_pos(dst); // SHURA (DMASK1)
 
     GGML_TENSOR_LOCALS(int64_t, neq, q,   ne)
     GGML_TENSOR_LOCALS(size_t,  nbq, q,   nb)
@@ -9184,7 +9185,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
 
         memset(VKQ32, 0, DV*sizeof(float));
 
-        const ggml_fp16_t * mp = mask ? (ggml_fp16_t *)((char *) mask->data + iq1*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]) : NULL;
+        const ggml_fp16_t * mp = mask ? (ggml_fp16_t *)((char *) mask->data + (causal_pos ? 0 : iq1)*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]) : NULL;
 
         // k indices
         const int ik3 = iq3 / rk3;
@@ -9224,6 +9225,9 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
             const float mv = mp ? slope*GGML_CPU_FP16_TO_FP32(mp[ic]) : 0.0f;
             if (mv == -INFINITY) {
                 continue;
+            }
+            if (causal_pos && rel_pk[ic] > rel_pq) {
+                continue; // SHURA (DMASK1): a key of the future
             }
 
             const int64_t ik1 = rows ? rows[ic] : ic;

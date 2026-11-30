@@ -2345,6 +2345,13 @@ extern "C" {
     // pos_k: [n_kv, ne3] I32, position of every K/V cell, negative for an empty cell
     // pos_q: [n_batch, ne3] I32
     // mask:  [n_kv, n_batch, 1, ne3] as usual; the head dimension of the mask is not needed any more
+    // For single-stream ggml_flash_attn_ext_rel, use one mask row [n_kv, 1] and mask keys with pos_k > pos_q.
+    GGML_API void ggml_flash_attn_ext_set_causal_pos(struct ggml_tensor * a);
+    GGML_API bool ggml_flash_attn_ext_get_causal_pos(const struct ggml_tensor * a);
+
+    // Mark ordinary DSpark attention for the backend's optional KV scratch.
+    GGML_API void ggml_flash_attn_ext_set_draft_kv(struct ggml_tensor * a);
+
     GGML_API struct ggml_tensor * ggml_flash_attn_ext_rel(
             struct ggml_context * ctx,
             struct ggml_tensor  * q,

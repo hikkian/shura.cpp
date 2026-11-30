@@ -2229,6 +2229,24 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
         cells.get_seq_cells(get_kv_rows_slices(*ubatch, n_slices, n_swa, swa_type), data, n_rows);
     }
 
+    // SHURA (DMASK1): one row of cells, the kernel masks the keys after each query
+    if (attn_mask.causal_pos && attn_mask.raw && attn_mask.raw->buffer) {
+        ggml_tensor * dst = attn_mask.raw;
+        GGML_ASSERT(causal_attn && dst->type == GGML_TYPE_F16 && dst->ne[1] == 1 && !hparams.use_alibi);
+        GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
+
+        const llama_seq_id seq_id = ubatch->seq_id[0][0];
+        const auto & cells = v_cells.at(seq_to_stream.at(seq_id));
+        const ggml_fp16_t keep = ggml_fp32_to_fp16(0.0f);
+        const ggml_fp16_t drop = ggml_fp32_to_fp16(-INFINITY);
+
+        ggml_fp16_t * data = (ggml_fp16_t *) dst->data;
+        for (int64_t j = 0; j < dst->ne[0]; ++j) {
+            data[j] = j < (int64_t) cells.size() && !cells.is_empty(j) && cells.seq_has(j, seq_id) ? keep : drop;
+        }
+        return;
+    }
+
     // the mask is left unallocated when the graph only stores K/V without attending
     if (attn_mask.raw && attn_mask.raw->buffer) {
         ggml_tensor * dst = attn_mask.raw;

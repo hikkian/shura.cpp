@@ -639,11 +639,17 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
             }
 
             if (!oob_check || i_KQ < k_VKQ_sup) {
-                KQ_acc[(i_KQ_0/(np*warp_size))*cpw + jc0] += (ncols2 > 1 || mask) ?
-                    slope*__half2float(mask[j*stride_mask + k_VKQ_0 + i_KQ]) : 0.0f;
+                const int k = k_VKQ_0 + i_KQ;
+                float mask_bias = 0.0f;
+                if (ncols2 > 1 || mask) {
+                    const float mask_val = fattn_rel_key_after_query(rel, rel_seq, j, k) ?
+                        -INFINITY : __half2float(mask[j*stride_mask + k]);
+                    mask_bias = slope*mask_val;
+                }
+                KQ_acc[(i_KQ_0/(np*warp_size))*cpw + jc0] += mask_bias;
                 if (ncols2 == 1 && rel.table) {
                     // SHURA (INK5): the relative bias of the query j on the cell k_VKQ_0 + i_KQ, from the table of this head
-                    KQ_acc[(i_KQ_0/(np*warp_size))*cpw + jc0] += fattn_rel_bias(rel, rel_seq, rel_head, j, k_VKQ_0 + i_KQ);
+                    KQ_acc[(i_KQ_0/(np*warp_size))*cpw + jc0] += fattn_rel_bias(rel, rel_seq, rel_head, j, k);
                 }
 
                 KQ_max_new[jc0] = fmaxf(KQ_max_new[jc0], KQ_acc[(i_KQ_0/(np*warp_size))*cpw + jc0] + FATTN_KQ_MAX_OFFSET);
@@ -820,7 +826,7 @@ static __global__ void flash_attn_tile(
                             const int32_t nb21, const int32_t nb22, const int64_t nb23,
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
                             const int32_t nb31, const int64_t nb32, const int64_t nb33,
-        const fattn_rel_t rel) {
+        const fattn_rel_t rel, const fattn_kv_slice_t kv_slice) {
 #ifdef FLASH_ATTN_AVAILABLE
     const char * GGML_CUDA_RESTRICT Q        = Q_ptr;
     const char * GGML_CUDA_RESTRICT K        = K_ptr;
@@ -860,8 +866,9 @@ static __global__ void flash_attn_tile(
 
     const int col_Q_0 = blockIdx.x * ncols1; // Index of the first Q column for this CUDA block to work on.
 
-    const int sequence = blockIdx.z / (ne02/ncols2);
-    const int head0 = blockIdx.z*ncols2 - sequence*ne02; // == blockIdx.z % (ne02/ncols2)
+    const int block_z = blockIdx.z + kv_slice.block_z;
+    const int sequence = block_z / (ne02/ncols2);
+    const int head0 = block_z*ncols2 - sequence*ne02;
     const int gqa_ratio = ne02 / ne12; // With grouped query attention there are > 1 Q matrices per K, V matrix.
     const float * Q_f  = (const float *) (Q + nb03*sequence + nb02* head0);
     const half2 * K_h2 = (const half2 *) (K + nb13*sequence + nb12*(head0 / gqa_ratio));
@@ -1150,7 +1157,7 @@ static __global__ void flash_attn_tile(
               nb11, nb12, nb13,
               nb21, nb22, nb23,
               ne31, ne32, ne33,
-              nb31, nb32, nb33);
+              nb31, nb32, nb33, kv_slice);
     NO_DEVICE_CODE;
 #endif // FLASH_ATTN_AVAILABLE
 }

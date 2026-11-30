@@ -4,6 +4,7 @@
 #include "convert.cuh"
 #include "vecdotq.cuh"
 
+#include <climits>
 #include <cstdint>
 
 #define FATTN_KQ_STRIDE       256
@@ -29,7 +30,12 @@ struct fattn_rel_t {
     int32_t n_q;
     int32_t n_kv;
     int32_t pos_k_streams;
+    bool causal_pos;      // The mask has one row. Positions mask future keys.
 };
+
+static __device__ __forceinline__ bool fattn_rel_key_after_query(const fattn_rel_t & rel, const int seq, const int q, const int k) {
+    return rel.causal_pos && rel.pos_k[(int64_t) (seq % rel.pos_k_streams)*rel.n_kv + k] > rel.pos_q[(int64_t) seq*rel.n_q + q];
+}
 
 static __device__ __forceinline__ float fattn_rel_bias(const fattn_rel_t & rel, const int seq, const int head, const int q, const int k) {
     const int pq = rel.pos_q[(int64_t) seq*rel.n_q + q];
@@ -61,7 +67,7 @@ static __global__ void flash_attn_vec_prepare_dfar(const char * mask, int64_t nb
     const int key0 = tile*FATTN_VEC_DFAR_TILE;
     const int pq = rel.pos_q[row];
     const int * pos_k = rel.pos_k + int64_t(seq % rel.pos_k_streams)*rel.n_kv + key0;
-    const uint16_t * mask_row = (const uint16_t *) (mask + int64_t(seq % mask_streams)*nb33 + int64_t(q)*nb31) + key0;
+    const uint16_t * mask_row = (const uint16_t *) (mask + int64_t(seq % mask_streams)*nb33 + (rel.causal_pos ? 0 : int64_t(q)*nb31)) + key0;
 
     constexpr int wave_size = ggml_cuda_get_physical_warp_size();
     bool near = false;
@@ -72,7 +78,7 @@ static __global__ void flash_attn_vec_prepare_dfar(const char * mask, int64_t nb
         const int pk = pos_k[k];
         // Match the row selection in fattn_rel_bias.
         near |= pk >= 0 && pq >= pk && uint32_t(pq) - uint32_t(pk) < uint32_t(rel.extent);
-        masked |= mask_row[k] != 0x0000;
+        masked |= mask_row[k] != 0x0000 || (rel.causal_pos && pk > pq);
     }
     const bool far = !warp_reduce_any<wave_size>(near);
     const bool open = !warp_reduce_any<wave_size>(masked);
@@ -81,6 +87,14 @@ static __global__ void flash_attn_vec_prepare_dfar(const char * mask, int64_t nb
     }
 }
 #endif // GGML_USE_HIP
+
+struct fattn_kv_slice_t {
+    int work_begin;
+    int work_end;
+    int block_x;
+    int grid_x;
+    int block_z;
+};
 
 typedef void (* fattn_kernel_t)(
         const char * __restrict__ Q,
@@ -105,7 +119,7 @@ typedef void (* fattn_kernel_t)(
                             const int32_t nb21, const int32_t nb22, const int64_t nb23,
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
                             const int32_t nb31, const int64_t nb32, const int64_t nb33,
-        const fattn_rel_t rel);
+        const fattn_rel_t rel, const fattn_kv_slice_t kv_slice);
 
 typedef float (*vec_dot_KQ_t)(
     const char * __restrict__ K_c, const void * __restrict__ Q_v, const int * __restrict__ Q_q8 , const void * __restrict__ Q_ds);
@@ -116,8 +130,58 @@ struct ggml_cuda_flash_attn_ext_f16_extra_data {
     uintptr_t end;
 };
 
+inline bool ggml_cuda_fattn_use_kv_scratch(int cc, const ggml_tensor * dst, bool need_f16_K, bool need_f16_V) {
+#ifdef GGML_USE_HIP
+    static const bool enabled = [] {
+        const char * env = getenv("SHURA_DRAFT_KV_SCRATCH");
+        return !ggml_shura_baseline() && env && strcmp(env, "1") == 0;
+    }();
+    if (!enabled || cc != GGML_CUDA_CC_GFX1101 || !need_f16_K || !need_f16_V ||
+            dst->op != GGML_OP_FLASH_ATTN_EXT || ggml_get_op_params_i32(dst, 6) != 1 || dst->src[5]) {
+        return false;
+    }
+
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+    if (!Q || !K || !V || !mask || K == V ||
+            (V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs))) ||
+            Q->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) ||
+            Q->ne[0] != 128 || Q->ne[1] <= 0 || Q->ne[1] > 4096 || Q->ne[2] != 24 ||
+            Q->ne[3] <= 0 || Q->ne[3] > 16 || Q->nb[0] != sizeof(float) ||
+            Q->nb[1] > INT32_MAX || Q->nb[2] > INT32_MAX || Q->nb[3] > INT32_MAX ||
+            K->ne[1] <= 0 || K->ne[1] > (1 << 20) || K->ne[1] % FATTN_KQ_STRIDE != 0 ||
+            mask->type != GGML_TYPE_F16 || mask->ne[0] != K->ne[1] || mask->ne[1] != Q->ne[1] ||
+            mask->ne[2] != 1 || mask->ne[3] != Q->ne[3] || !ggml_is_contiguous(mask)) {
+        return false;
+    }
+    if (dst->ne[0] != 128 || dst->ne[1] != Q->ne[2] || dst->ne[2] != Q->ne[1] || dst->ne[3] != Q->ne[3]) {
+        return false;
+    }
+    if ((K->ne[1]/32)*ggml_nrows(dst) > INT32_MAX) {
+        return false;
+    }
+    for (const ggml_tensor * kv : { K, V }) {
+        if ((kv->type != GGML_TYPE_Q4_0 && kv->type != GGML_TYPE_Q5_0 && kv->type != GGML_TYPE_Q8_0) ||
+                kv->ne[0] != 128 || kv->ne[1] != K->ne[1] || kv->ne[2] != 8 || kv->ne[3] != Q->ne[3]) {
+            return false;
+        }
+        const size_t row = ggml_row_size(kv->type, kv->ne[0]);
+        if (kv->nb[0] != ggml_type_size(kv->type) || kv->nb[2] != row || kv->nb[1] != row*kv->ne[2] ||
+                kv->nb[3] < kv->nb[1]*kv->ne[1] || kv->nb[3] % kv->nb[1] != 0 || kv->nb[3] > INT32_MAX) {
+            return false;
+        }
+    }
+    return true;
+#else
+    GGML_UNUSED_VARS(cc, dst, need_f16_K, need_f16_V);
+    return false;
+#endif
+}
+
 static inline ggml_cuda_flash_attn_ext_f16_extra_data ggml_cuda_flash_attn_ext_get_f16_extra_data(
-        const ggml_tensor * dst, const bool need_f16_K, const bool need_f16_V) {
+        const ggml_tensor * dst, const bool need_f16_K, const bool need_f16_V, const bool kv_scratch = false) {
     GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT || ggml_cuda_fattn_has_rel(dst));
 
     const ggml_tensor * K = dst->src[1];
@@ -131,6 +195,14 @@ static inline ggml_cuda_flash_attn_ext_f16_extra_data ggml_cuda_flash_attn_ext_g
     ggml_cuda_flash_attn_ext_f16_extra_data data = {};
     // INK5: a group view of the relative-bias path keeps its f16 copies right behind its own output scratch (dst->extra)
     data.end = ggml_cuda_fattn_has_rel(dst) && dst->extra ? (uintptr_t) dst->extra : (uintptr_t) dst->data + ggml_nbytes(dst);
+
+    if (kv_scratch) {
+        const size_t head_bytes = K->ne[0]*K->ne[1]*sizeof(half);
+        data.K = GGML_PAD(data.end, 128);
+        data.V = data.K + head_bytes;
+        data.end = data.V + head_bytes;
+        return data;
+    }
 
     if (need_f16_K && K->type != GGML_TYPE_F16) {
         data.end = GGML_PAD(data.end, 128);
@@ -812,7 +884,7 @@ template <int ncols1, bool check_bounds = false, int visibility_tile_k = 0>
 __launch_bounds__(FATTN_KQ_STRIDE/2, 1)
 static __global__ void flash_attn_mask_to_KV_max(
         const half * mask_ptr, int * KV_max_ptr, const int n_kv, const int n_queries, const int64_t s31, const int64_t s33,
-        uint8_t * visibility) {
+        uint8_t * visibility, const int * pos_k, const int * pos_q) {
     const half  * GGML_CUDA_RESTRICT mask   = mask_ptr;
     int         * GGML_CUDA_RESTRICT KV_max = KV_max_ptr;
 
@@ -835,6 +907,14 @@ static __global__ void flash_attn_mask_to_KV_max(
         __syncthreads();
     }
 
+    // With one mask row, a key is visible to the tile iff it is visible to its latest query.
+    int pq_max = INT_MIN;
+    if (pos_q) {
+        for (int j = 0; j < n_q; ++j) {
+            pq_max = max(pq_max, pos_q[int64_t(sequence)*n_queries + q0 + j]);
+        }
+    }
+
     int KV_max_sj = n_kv > 0 ? ((n_kv - 1) / FATTN_KQ_STRIDE) * FATTN_KQ_STRIDE : -FATTN_KQ_STRIDE;
     int kv_end = 0;
     if constexpr (visibility_tile_k > 0) {
@@ -846,12 +926,15 @@ static __global__ void flash_attn_mask_to_KV_max(
         const int k = KV_max_sj + 2*tid;
 
 #pragma unroll
-        for (int j = 0; j < ncols1; ++j) {
+        for (int j = 0; j < (pos_k ? 1 : ncols1); ++j) {
             if ((check_bounds && j >= n_q) || (visibility_tile_k > 0 && !all_inf)) {
                 break;
             }
             const half * row = mask + j*s31;
-            if (check_bounds && (!aligned_rows || n_kv - KV_max_sj < FATTN_KQ_STRIDE)) {
+            if (pos_k) {
+                all_inf = (k     >= n_kv || __half2float(row[k    ]) == -INFINITY || pos_k[k    ] > pq_max) &&
+                          (k + 1 >= n_kv || __half2float(row[k + 1]) == -INFINITY || pos_k[k + 1] > pq_max);
+            } else if (check_bounds && (!aligned_rows || n_kv - KV_max_sj < FATTN_KQ_STRIDE)) {
                 all_inf = all_inf && (k >= n_kv || __half2float(row[k]) == -INFINITY) &&
                                      (k + 1 >= n_kv || __half2float(row[k + 1]) == -INFINITY);
             } else {
@@ -1182,6 +1265,7 @@ void launch_fattn(
     const ggml_tensor * mask    = dst->src[3];
     const ggml_tensor * sinks   = dst->src[4];
     const ggml_tensor * kv_rows = dst->src[5];
+    const bool causal_pos = ggml_flash_attn_ext_get_causal_pos(dst);
 
     // with kv_rows the kernel iterates over the mask columns and reads K/V rows through kv_rows
     const int64_t n_kv_cols = kv_rows ? kv_rows->ne[0] : K->ne[1];
@@ -1204,8 +1288,9 @@ void launch_fattn(
     const int cc  = ggml_cuda_info().devices[id].cc;
     const int nsm = ggml_cuda_info().devices[id].nsm;
 
+    const bool kv_scratch = ggml_cuda_fattn_use_kv_scratch(cc, KQV, need_f16_K, need_f16_V);
     const ggml_cuda_flash_attn_ext_f16_extra_data f16_extra =
-        ggml_cuda_flash_attn_ext_get_f16_extra_data(KQV, need_f16_K, need_f16_V);
+        ggml_cuda_flash_attn_ext_get_f16_extra_data(KQV, need_f16_K, need_f16_V, kv_scratch);
 
     ggml_cuda_pool_alloc<int>    KV_max(pool);
     ggml_cuda_pool_alloc<float>  dst_tmp(pool);
@@ -1221,7 +1306,21 @@ void launch_fattn(
     size_t nb22 = V->nb[2];
     size_t nb23 = V->nb[3];
 
-    if (need_f16_K && K->type != GGML_TYPE_F16) {
+    if (kv_scratch) {
+        const uintptr_t start = (uintptr_t) KQV->data;
+        GGML_ASSERT(KQV->buffer && KQV->view_src == nullptr && start != 0);
+        const uintptr_t base = (uintptr_t) ggml_backend_buffer_get_base(KQV->buffer);
+        const size_t buffer_size = ggml_backend_buffer_get_size(KQV->buffer);
+        const size_t alloc_size = ggml_backend_buffer_get_alloc_size(KQV->buffer, KQV);
+        GGML_ASSERT(base != 0 && start >= base && start - base <= buffer_size);
+        GGML_ASSERT(alloc_size <= buffer_size - (start - base));
+        GGML_ASSERT(f16_extra.K >= start && f16_extra.K - start >= ggml_nbytes(KQV) &&
+                    f16_extra.K < f16_extra.V && f16_extra.V < f16_extra.end && f16_extra.end - start == alloc_size);
+        K_data = (const char *) f16_extra.K;
+        V_data = (const char *) f16_extra.V;
+        nb11 = nb21 = K->ne[0]*sizeof(half);
+        nb12 = nb22 = nb13 = nb23 = 0;
+    } else if (need_f16_K && K->type != GGML_TYPE_F16) {
         const size_t bs = ggml_blck_size(K->type);
         const size_t ts = ggml_type_size(K->type);
 
@@ -1249,7 +1348,7 @@ void launch_fattn(
         K_data = (char *) K_f16;
     }
 
-    if (need_f16_V && V->type != GGML_TYPE_F16) {
+    if (!kv_scratch && need_f16_V && V->type != GGML_TYPE_F16) {
         if (V_is_K_view) {
             V_data = K_data;
             nb21   = nb11;
@@ -1311,7 +1410,7 @@ void launch_fattn(
         n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows);
     if (scan_mask) {
         // Keep the half2 strides used by the unbounded scan.
-        const int64_t s31 = 2*(mask->nb[1] / sizeof(half2));
+        const int64_t s31 = causal_pos ? 0 : 2*(mask->nb[1] / sizeof(half2));
         const int64_t s33 = 2*(mask->nb[3] / sizeof(half2));
 
         const dim3 blocks_num_KV_max(ntiles_x, Q->ne[3], 1);
@@ -1321,8 +1420,14 @@ void launch_fattn(
 
         KV_max.alloc(ne_KV_max);
         ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_KV_max, block_dim_KV_max, 0, main_stream);
-        ggml_cuda_kernel_launch(flash_attn_mask_to_KV_max<ncols1>, launch_params,
-            (const half *) mask->data, KV_max.ptr, int(n_kv_cols), 0, s31, s33, nullptr);
+        if (causal_pos || mask->ne[1] < int64_t(ntiles_x)*ncols1) {
+            ggml_cuda_kernel_launch(flash_attn_mask_to_KV_max<ncols1, true>, launch_params,
+                (const half *) mask->data, KV_max.ptr, int(n_kv_cols), int(Q->ne[1]), s31, s33, nullptr,
+                causal_pos ? (const int *) dst->src[7]->data : nullptr, causal_pos ? (const int *) dst->src[8]->data : nullptr);
+        } else {
+            ggml_cuda_kernel_launch(flash_attn_mask_to_KV_max<ncols1>, launch_params,
+                (const half *) mask->data, KV_max.ptr, int(n_kv_cols), 0, s31, s33, nullptr, nullptr, nullptr);
+        }
         CUDA_CHECK(cudaGetLastError());
     }
 
@@ -1460,6 +1565,7 @@ void launch_fattn(
         rel.n_q    = (int32_t) t->ne[2];
         rel.n_kv   = (int32_t) dst->src[7]->ne[0];
         rel.pos_k_streams = (int32_t) dst->src[7]->ne[1];
+        rel.causal_pos = causal_pos;
         GGML_ASSERT(!kv_rows && !use_sparse);
     }
 
@@ -1482,25 +1588,65 @@ void launch_fattn(
     }
 #endif // GGML_USE_HIP
 
-    ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num, block_dim, nbytes_shared, main_stream);
-    ggml_cuda_kernel_launch(fattn_kernel_dfar ? fattn_kernel_dfar : fattn_kernel, launch_params,
-        (const char *) Q->data,
-        K_data,
-        V_data,
-        mask ? ((const char *) mask->data) : nullptr,
-        sinks ? ((const char *) sinks->data) : nullptr,
-        KV_max.ptr,
-        kv_rows_data,
-        !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, dst_tmp_meta.ptr,
-        scale, max_bias, m0, m1, n_head_log2, logit_softcap,
-        Q->ne[0], ne01,     Q->ne[2], Q->ne[3], Q->nb[1], Q->nb[2], Q->nb[3],
-        K->ne[0], n_kv, K->ne[2], K->ne[3], nb11, nb12, nb13,
-        nb21, nb22, nb23,
-        mask ? mask->ne[1] : 0, mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0,
-        mask ? mask->nb[1] : 0, mask ? mask->nb[2] : 0, mask ? mask->nb[3] : 0,
-        rel
-    );
-    CUDA_CHECK(cudaGetLastError());
+    const auto launch = [&](dim3 grid, fattn_kv_slice_t kv_slice) {
+        const ggml_cuda_kernel_launch_params launch_params(grid, block_dim, nbytes_shared, main_stream);
+        ggml_cuda_kernel_launch(fattn_kernel_dfar ? fattn_kernel_dfar : fattn_kernel, launch_params,
+            (const char *) Q->data,
+            K_data,
+            V_data,
+            mask ? ((const char *) mask->data) : nullptr,
+            sinks ? ((const char *) sinks->data) : nullptr,
+            KV_max.ptr,
+            kv_rows_data,
+            !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, dst_tmp_meta.ptr,
+            scale, max_bias, m0, m1, n_head_log2, logit_softcap,
+            Q->ne[0], ne01,     Q->ne[2], Q->ne[3], Q->nb[1], Q->nb[2], Q->nb[3],
+            K->ne[0], n_kv, K->ne[2], K->ne[3], nb11, nb12, nb13,
+            nb21, nb22, nb23,
+            mask ? mask->ne[1] : 0, mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0,
+            mask && !rel.causal_pos ? mask->nb[1] : 0, mask ? mask->nb[2] : 0, mask ? mask->nb[3] : 0,
+            rel, kv_slice);
+    };
+
+#ifdef GGML_USE_HIP
+    if (kv_scratch) {
+        GGML_ASSERT(!use_sparse && !kv_rows && !fattn_kernel_dfar);
+        GGML_ASSERT(stream_k || gqa_ratio % ncols2 == 0);
+        const int work_per_head = ntiles_KV*ntiles_x*ntiles_z_gqa;
+        const int64_t work_total = int64_t(ntiles_KV)*ntiles_dst;
+        const int n_heads = K->ne[2];
+
+        // Each conversion and all its readers are ordered on the same stream, including during graph capture.
+        for (int seq = 0; seq < K->ne[3]; ++seq) {
+            for (int head = 0; head < n_heads; ++head) {
+                ggml_cuda_dequantize_fattn_kv_head(K, seq, head, (half *) f16_extra.K, main_stream);
+                ggml_cuda_dequantize_fattn_kv_head(V, seq, head, (half *) f16_extra.V, main_stream);
+                CUDA_CHECK(cudaGetLastError());
+
+                const int slice = seq*n_heads + head;
+                fattn_kv_slice_t kv_slice = {};
+                dim3 grid = blocks_num;
+                if (stream_k) {
+                    // Launch just the original blocks that intersect this slice. Tile boundaries preserve K splits.
+                    kv_slice.grid_x = blocks_num.x;
+                    kv_slice.work_begin = slice*work_per_head;
+                    kv_slice.work_end   = kv_slice.work_begin + work_per_head;
+                    kv_slice.block_x    = ((int64_t(kv_slice.work_begin) + 1)*blocks_num.x - 1)/work_total;
+                    const int block_end = (int64_t(kv_slice.work_end)*blocks_num.x + work_total - 1)/work_total;
+                    GGML_ASSERT(kv_slice.block_x < block_end && block_end <= kv_slice.grid_x);
+                    grid.x = block_end - kv_slice.block_x;
+                } else {
+                    kv_slice.block_z = slice*ntiles_z_gqa;
+                    grid.z = ntiles_z_gqa;
+                }
+                launch(grid, kv_slice);
+            }
+        }
+    } else
+#endif
+    {
+        launch(blocks_num, {});
+    }
 
     if (stream_k) {
         if ((int)blocks_num.x % ntiles_dst == 0 && (int)blocks_num.x > ntiles_dst) {

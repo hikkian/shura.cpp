@@ -63,7 +63,7 @@ static __global__ void flash_attn_ext_vec(
                             const int32_t nb21, const int32_t nb22, const int64_t nb23,
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
                             const int32_t nb31, const int64_t nb32, const int64_t nb33,
-        const fattn_rel_t rel) {
+        const fattn_rel_t rel, const fattn_kv_slice_t kv_slice) {
     ggml_cuda_pdl_lc();
 #ifdef FLASH_ATTN_AVAILABLE
     const char * GGML_CUDA_RESTRICT Q        = Q_ptr;
@@ -147,9 +147,10 @@ static __global__ void flash_attn_ext_vec(
 
     const int gqa_ratio = ne02 / ne12; // With grouped query attention there are > 1 Q matrices per K, V matrix.
     // ncols2 == 1: blockIdx.z runs over Q heads. ncols2 > 1: blockIdx.z runs over KV heads, the block handles all gqa_ratio (== ncols2) Q heads of the group.
-    const int sequence = blockIdx.z / (ncols2 > 1 ? ne12 : ne02);
-    const int kvhead   = ncols2 > 1 ? blockIdx.z - sequence*ne12 : (blockIdx.z - sequence*ne02) / gqa_ratio;
-    const int head     = ncols2 > 1 ? kvhead*gqa_ratio : blockIdx.z - sequence*ne02; // first Q head of this block
+    const int block_z  = blockIdx.z + kv_slice.block_z;
+    const int sequence = block_z / (ncols2 > 1 ? ne12 : ne02);
+    const int kvhead   = ncols2 > 1 ? block_z - sequence*ne12 : (block_z - sequence*ne02) / gqa_ratio;
+    const int head     = ncols2 > 1 ? kvhead*gqa_ratio : block_z - sequence*ne02; // first Q head of this block
     Q += int64_t(nb03)*sequence + int64_t(nb02)*head + int64_t(nb01)*ic0;
     K += nb13*sequence + int64_t(nb12)*kvhead;
     V += nb23*sequence + int64_t(nb22)*kvhead;
@@ -470,7 +471,10 @@ static __global__ void flash_attn_ext_vec(
                     if constexpr (open) {
                         sum += 0.0f; // Keep the addition for signed zero.
                     } else if (mask && (ncols1 == 1 || ic0 + j/ncols2 < int(ne01.z))) {
-                        sum += slope*__half2float(maskh[(j/ncols2)*(nb31/sizeof(half)) + k_VKQ_0 + i_KQ]);
+                        const int k = k_VKQ_0 + i_KQ;
+                        const float mask_val = fattn_rel_key_after_query(rel, sequence, ic0 + j/ncols2, k) ?
+                            -INFINITY : __half2float(maskh[(j/ncols2)*(nb31/sizeof(half)) + k]);
+                        sum += slope*mask_val;
                     }
                     if constexpr (far) {
                         sum += far_bias[j];
@@ -742,7 +746,7 @@ static __global__ void flash_attn_ext_vec(
               nb11, nb12, nb13,
               nb21, nb22, nb23,
               ne31, ne32, ne33,
-              nb31, nb32, nb33);
+              nb31, nb32, nb33, kv_slice);
     NO_DEVICE_CODE;
 #endif // FLASH_ATTN_AVAILABLE
 }
@@ -763,7 +767,9 @@ void ggml_cuda_flash_attn_ext_vec_case_impl(ggml_backend_cuda_context & ctx, ggm
     const ggml_tensor * Q = dst->src[0];
     const ggml_tensor * mask = dst->src[3];
     // The mask scan reads whole query tiles and expects one mask per sequence.
-    const bool allow_mask_scan = mask && mask->ne[1] >= GGML_PAD(Q->ne[1], cols_per_block) &&
+    const bool allow_mask_scan = mask &&
+        (mask->ne[1] >= GGML_PAD(Q->ne[1], cols_per_block) ||
+         (ggml_flash_attn_ext_get_causal_pos(dst) && Q->ne[1] % cols_per_block == 0)) &&
         mask->ne[3] == Q->ne[3] && mask->nb[1] % sizeof(half2) == 0;
     fattn_kernel_t fattn_kernel_dfar = nullptr;
 #ifdef GGML_USE_HIP
@@ -826,7 +832,7 @@ static inline bool ggml_cuda_fattn_rel_gqa_vec_applies(const ggml_tensor * dst) 
     if (!ggml_cuda_fattn_has_rel(dst) || dst->src[5] || !mask || mask->ne[2] != 1 ||
             Q->ne[0] != 128 || K->ne[0] != 128 || V->ne[0] != 128 || Q->ne[1] > 8 ||
             Q->ne[2] != 3*K->ne[2] || V->ne[2] != K->ne[2] || V->ne[1] != K->ne[1] ||
-            K->ne[1] % FATTN_KQ_STRIDE != 0 || mask->ne[0] < K->ne[1] || mask->ne[1] < Q->ne[1] ||
+            K->ne[1] % FATTN_KQ_STRIDE != 0 || mask->ne[0] < K->ne[1] || (mask->ne[1] < Q->ne[1] && !ggml_flash_attn_ext_get_causal_pos(dst)) ||
             !fattn_vec_rel_gqa_type(K->type) || !fattn_vec_rel_gqa_type(V->type)) {
         return false;
     }

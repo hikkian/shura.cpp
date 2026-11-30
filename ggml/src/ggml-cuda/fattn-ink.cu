@@ -61,6 +61,7 @@ struct ink_params {
     const uint8_t * visibility;
     float * out;
     size_t mask_stride;
+    bool causal_pos;
     bool edge;           // SHURA (KVREAD1): see "lonely" keys below
     bool far;            // SHURA (ATTN-LONG): tiles without a key within the extent read no bias table
     const uint8_t * open; // SHURA (ATTN-CUT): [ntiles_q][n_key_tiles_all] 1 = every query of the tile has mask 0 on every key
@@ -150,7 +151,8 @@ static __device__ __forceinline__ void ink_load_kv(
 constexpr int open_threads = 2*queries_per_block;
 
 static __global__ __launch_bounds__(open_threads) void flash_attn_ink_open(
-        const half * mask, size_t mask_stride, int n_q, int n_kv, int n_key_tiles_all, uint8_t * open) {
+        const half * mask, size_t mask_stride, int n_q, int n_kv, int n_key_tiles_all, uint8_t * open,
+        const int32_t * pos_k, const int32_t * pos_q) {
     const int query_tile = blockIdx.x;
     const int key_tile = blockIdx.y;
     const int qi = threadIdx.x % queries_per_block;
@@ -163,11 +165,13 @@ static __global__ __launch_bounds__(open_threads) void flash_attn_ink_open(
     }
     __syncthreads();
     if (!closed && q < n_q) {
-        const half * row = mask + size_t(q)*mask_stride + key0 + part*(tile_k/2);
+        const int k = key0 + part*(tile_k/2);
+        const uint16_t * row = reinterpret_cast<const uint16_t *>(mask + size_t(q)*mask_stride + k);
+        const int pq = pos_q ? pos_q[q] : 0;
         bool ok = true;
 #pragma unroll
         for (int i = 0; i < tile_k/2; ++i) {
-            ok &= __half2float(row[i]) == 0.0f;
+            ok &= row[i] == 0x0000 && (!pos_k || pos_k[k + i] <= pq);
         }
         if (!ok) {
             atomicOr(&closed, 1);
@@ -282,7 +286,8 @@ static __global__ void flash_attn_ink(const ink_params p) {
                         // an open tile: every key of it is visible to every query of this wave, so its mask is 0
                         mask_val = valid_q ? 0.0f : -INFINITY;
                     } else {
-                        mask_val = valid_q && key < kv_end ? __half2float(mask[key]) : -INFINITY;
+                        mask_val = valid_q && key < kv_end && (!p.causal_pos || pos_lds[j] <= qpos) ?
+                            __half2float(mask[key]) : -INFINITY;
                     }
                     float score = -INFINITY;
                     if (mask_val != -INFINITY) {
@@ -475,7 +480,8 @@ bool ggml_cuda_flash_attn_ext_ink_supported(int cc, const ggml_tensor * dst) {
         ink_kv_type_supported(k->type) && k->nb[0] == ggml_type_size(k->type) &&
         ink_kv_type_supported(v->type) && v->nb[0] == ggml_type_size(v->type) &&
         mask && mask->type == GGML_TYPE_F16 && mask->nb[0] == sizeof(half) && mask->nb[1] % sizeof(half) == 0 &&
-        mask->ne[0] >= k->ne[1] && mask->ne[1] >= q->ne[1] && mask->ne[2] == 1 && mask->ne[3] == 1;
+        mask->ne[0] >= k->ne[1] && (mask->ne[1] >= q->ne[1] || ggml_flash_attn_ext_get_causal_pos(dst)) &&
+        mask->ne[2] == 1 && mask->ne[3] == 1;
 #else
     GGML_UNUSED_VARS(cc, dst);
     return false;
@@ -516,7 +522,8 @@ void ggml_cuda_flash_attn_ext_ink(ggml_backend_cuda_context & ctx, ggml_tensor *
     p.edge = edge;
     static const bool far = []() { const char * e = getenv("SHURA_INK_FA_FAR"); return e && e[0] == '1'; }();
     p.far = far;
-    p.mask_stride = mask->nb[1] / sizeof(half);
+    p.causal_pos = ggml_flash_attn_ext_get_causal_pos(dst);
+    p.mask_stride = p.causal_pos ? 0 : mask->nb[1] / sizeof(half);
     p.n_q = q->ne[1];
     p.n_kv = k->ne[1];
     p.n_head = q->ne[2];
@@ -524,12 +531,14 @@ void ggml_cuda_flash_attn_ext_ink(ggml_backend_cuda_context & ctx, ggml_tensor *
     memcpy(&p.scale, dst->op_params, sizeof(float));
 
     const ggml_cuda_kernel_launch_params mask_lp(dim3(ntiles_q), dim3(FATTN_KQ_STRIDE/2), 0, stream);
+    const int32_t * mask_pos_k = p.causal_pos ? p.pos_k : nullptr;
+    const int32_t * mask_pos_q = p.causal_pos ? p.pos_q : nullptr;
     if (skip) {
         ggml_cuda_kernel_launch(flash_attn_mask_to_KV_max<queries_per_block, true, tile_k>, mask_lp,
-            p.mask, kv_max.ptr, p.n_kv, p.n_q, int64_t(p.mask_stride), int64_t(0), visibility.ptr);
+            p.mask, kv_max.ptr, p.n_kv, p.n_q, int64_t(p.mask_stride), int64_t(0), visibility.ptr, mask_pos_k, mask_pos_q);
     } else {
         ggml_cuda_kernel_launch(flash_attn_mask_to_KV_max<queries_per_block, true>, mask_lp,
-            p.mask, kv_max.ptr, p.n_kv, p.n_q, int64_t(p.mask_stride), int64_t(0), nullptr);
+            p.mask, kv_max.ptr, p.n_kv, p.n_q, int64_t(p.mask_stride), int64_t(0), nullptr, mask_pos_k, mask_pos_q);
     }
 
     static const bool cutfar = []() { const char * e = getenv("SHURA_INK_FA_CUTFAR"); return e && e[0] == '1'; }();
@@ -545,7 +554,7 @@ void ggml_cuda_flash_attn_ext_ink(ggml_backend_cuda_context & ctx, ggml_tensor *
         p.open = open.ptr;
         const ggml_cuda_kernel_launch_params open_lp(dim3(ntiles_q, p.n_key_tiles_all), dim3(open_threads), 0, stream);
         ggml_cuda_kernel_launch(flash_attn_ink_open, open_lp,
-            p.mask, p.mask_stride, p.n_q, p.n_kv, p.n_key_tiles_all, open.ptr);
+            p.mask, p.mask_stride, p.n_q, p.n_kv, p.n_key_tiles_all, open.ptr, mask_pos_k, mask_pos_q);
     }
 
     const ggml_cuda_kernel_launch_params lp(dim3(ntiles_q, k->ne[2]), dim3(threads), 0, stream);

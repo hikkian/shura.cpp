@@ -706,7 +706,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
             // The shifted MMA kernel can let closed keys affect the output (KVREAD1).
             return !ggml_shura_baseline() && e && strcmp(e, "1") == 0 && !(edge && edge[0] == '1');
         }();
-        if (rel_mma_enabled && (amd_wmma_available(cc) || turing_mma_available(cc)) &&
+        if (rel_mma_enabled && !ggml_flash_attn_ext_get_causal_pos(dst) && (amd_wmma_available(cc) || turing_mma_available(cc)) &&
                 Q->ne[0] == 128 && Q->ne[1] >= 64 && K->ne[1] % FATTN_KQ_STRIDE == 0) {
             return BEST_FATTN_KERNEL_MMA_F16;
         }
@@ -928,8 +928,10 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
         return f16_extra.end - (uintptr_t) dst->data;
     }
 
+    const bool kv_scratch = ggml_cuda_fattn_use_kv_scratch(
+        ggml_cuda_info().devices[device].cc, dst, need_f16_K, need_f16_V);
     const ggml_cuda_flash_attn_ext_f16_extra_data f16_extra =
-        ggml_cuda_flash_attn_ext_get_f16_extra_data(dst, need_f16_K, need_f16_V);
+        ggml_cuda_flash_attn_ext_get_f16_extra_data(dst, need_f16_K, need_f16_V, kv_scratch);
 
     return f16_extra.end - (uintptr_t) dst->data;
 }

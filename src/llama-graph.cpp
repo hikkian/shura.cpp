@@ -70,6 +70,27 @@ static bool can_reuse_kq_mask(
     return res;
 }
 
+static bool ink_dmask_eligible(const llama_ubatch & ubatch, const llama_cparams & cparams, const llama_hparams & hparams) {
+    static const bool env = []() {
+        const char * e = getenv("SHURA_INK_DMASK");
+        if (ggml_shura_baseline() || !e || strcmp(e, "1") != 0) {
+            return false;
+        }
+        const char * s = getenv("SHURA_INK_FA_STRATA");
+        if (!s || strcmp(s, "1") != 0) {
+            LLAMA_LOG_WARN("SHURA_INK_DMASK: needs SHURA_INK_FA_STRATA=1, the dense attention mask is used\n");
+            return false;
+        }
+        // The optional relative MMA kernel only accepts the dense mask.
+        const char * mma  = getenv("SHURA_INK_FA_MMA");
+        const char * edge = getenv("SHURA_INK_FA_EDGE");
+        return !(mma && strcmp(mma, "1") == 0 && !(edge && edge[0] == '1'));
+    }();
+    return env && cparams.causal_attn && cparams.flash_attn && !cparams.fused_kv_rows && !hparams.use_alibi &&
+        (cparams.kv_unified || cparams.n_seq_max == 1) &&
+        !ubatch.is_pos_2d() && ubatch.n_tokens >= 64 && ubatch.n_seqs_unq == 1;
+}
+
 static bool can_reuse_attn_mask(
         const llm_attn_mask & attn_mask,
         const llama_kv_cache_context * mctx,
@@ -1471,14 +1492,20 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
 
     const auto * attn_ctx = mctx->get_attn();
 
-    // the masks are always dense, see build_inp_mem_hybrid_iswa_rel()
-
     // base tensors may not be allocated if there are no non-SWA attention layers
     if (inp_attn->self_k_idxs && inp_attn->self_k_idxs->buffer) {
         res &= inp_attn->self_k_idxs->ne[0] == params.ubatch.n_tokens;
     }
 
-    res &= can_reuse_kq_mask(inp_attn->self_attn_mask.raw, attn_ctx->get_base(), params.ubatch, params.cparams);
+    // SHURA (DMASK1): a graph is reused only for a ubatch that takes the same kind of mask
+    if (inp_attn->self_attn_mask.causal_pos != (rel_fa && ink_dmask_eligible(params.ubatch, params.cparams, inp_attn->hparams))) {
+        return false;
+    }
+    if (inp_attn->self_attn_mask.causal_pos) {
+        res &= inp_attn->self_attn_mask.raw->ne[0] == attn_ctx->get_base()->get_n_kv();
+    } else {
+        res &= can_reuse_kq_mask(inp_attn->self_attn_mask.raw, attn_ctx->get_base(), params.ubatch, params.cparams);
+    }
 
     if (self_rel_pos) {
         res &= self_rel_pos->ne[0] == attn_ctx->get_base()->get_n_kv();
@@ -3215,6 +3242,10 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                     ggml_reshape_4d(ctx0, rel_table, rel_table->ne[0], rel_table->ne[1], rel_table->ne[2]/n_stream, n_stream),
                     rel_pos_k, rel_pos_q, kq_scale, hparams.f_max_alibi_bias,
                     hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
+            if (rel_causal_pos) {
+                ggml_flash_attn_ext_set_causal_pos(cur);
+                rel_causal_pos = false;
+            }
             rel_table = rel_pos_k = rel_pos_q = nullptr;
         } else if (kv_rows) {
             cur = ggml_flash_attn_ext_rows(ctx0, q, k, v, kq_mask, kv_rows, kq_scale, hparams.f_max_alibi_bias,
@@ -3222,6 +3253,9 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         } else {
             cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, hparams.f_max_alibi_bias,
                                       hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
+            if (model.dspark_markov_w1) {
+                ggml_flash_attn_ext_set_draft_kv(cur);
+            }
         }
         res->add_fused_node({kv_rows ? LLM_FUSED_OP_FLASH_ATTN_KV_ROWS : LLM_FUSED_OP_FLASH_ATTN, cur, il});
 
@@ -4475,6 +4509,17 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
         }
     }
 
+    // SHURA (DMASK1): the full-attention mask becomes one row of cells; the dense tensor made above is left out of the graph and
+    // is never allocated. The sliding-window mask is small and stays dense.
+    if (inp->rel_fa && ink_dmask_eligible(ubatch, cparams, hparams)) {
+        auto & mask = inp->inp_attn->self_attn_mask;
+        mask.raw = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, attn_ctx->get_base()->get_n_kv(), 1);
+        ggml_set_input(mask.raw);
+        ggml_set_name(mask.raw, "attn_inp_kq_mask_cells");
+        mask.n_kv       = attn_ctx->get_base()->get_n_kv();
+        mask.causal_pos = true;
+    }
+
     if (inp->rel_fa) {
         inp->self_pos_k = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_base()->get_n_kv(), 1);
         ggml_set_input(inp->self_pos_k);
@@ -4521,7 +4566,9 @@ ggml_tensor * llm_graph_context::build_attn_rel(
     ggml_tensor * kq_mask = attn_mask.raw;
     ggml_tensor * pos_q   = inp->inp_pos_q;
     if (query_rows) {
-        kq_mask = ggml_get_rows(ctx0, kq_mask, query_rows);
+        if (!attn_mask.causal_pos) { // SHURA (DMASK1): one row serves any set of queries
+            kq_mask = ggml_get_rows(ctx0, kq_mask, query_rows);
+        }
         pos_q = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, pos_q, 1, pos_q->ne[0]), query_rows);
         pos_q = ggml_reshape_1d(ctx0, pos_q, query_rows->ne[0]);
     }
@@ -4532,6 +4579,7 @@ ggml_tensor * llm_graph_context::build_attn_rel(
     rel_table = table;
     rel_pos_k = is_swa ? inp->self_pos_k_swa : inp->self_pos_k;
     rel_pos_q = pos_q;
+    rel_causal_pos = attn_mask.causal_pos;
 
     return build_attn_iswa_impl(*this, inp_attn, nullptr, nullptr, nullptr, q_cur, k_cur, v_cur, nullptr, kq_mask, nullptr, sinks, nullptr, kq_scale, il, graph_lanes);
 }

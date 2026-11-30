@@ -355,6 +355,10 @@ struct llm_attn_mask {
 
     // fill every token of a sequence with the mask row of its first token (dspark draft blocks)
     bool block_uniform = false;
+
+    // SHURA (DMASK1): raw is [n_kv, 1], 0 = the cell belongs to the sequence of the ubatch; flash attention masks the keys
+    // after each query from the positions (ggml_flash_attn_ext_set_causal_pos)
+    bool causal_pos = false;
 };
 
 class llm_graph_input_attn_no_cache : public llm_graph_input_i {
@@ -1359,6 +1363,7 @@ struct llm_graph_context {
     // SHURA (INK5): set by build_attn_rel() for the one build_attn_mha() call that follows
     mutable ggml_tensor * rel_table = nullptr;
     mutable ggml_tensor * rel_pos_k = nullptr;
+    mutable bool          rel_causal_pos = false; // SHURA (DMASK1): set with them when the mask is the one-row cell mask
     mutable ggml_tensor * rel_pos_q = nullptr;
 
     ggml_tensor * build_attn_mha(
