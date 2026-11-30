@@ -5,6 +5,8 @@
 #include "ggml-backend.h"
 #include "llama.h"
 #include "log.h"
+#include "../../src/llama-ext.h"
+#include "../../src/llama-kv-vmm.h"
 
 #include <algorithm>
 #include <chrono>
@@ -14,6 +16,18 @@
 #include <fstream>
 #include <set>
 #include <sstream>
+
+static constexpr size_t mib = 1024 * 1024;
+
+struct vram_release_observation {
+    int32_t baseline;
+    int32_t seen = 0;
+    double wait_ms = 0;
+    bool governor_resize;
+};
+
+// The release callback runs on the resizing thread. A KV reclaim can run while a governor trim waits for the cache lock.
+static thread_local vram_release_observation * current_release = nullptr;
 
 static double mono_s() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -159,8 +173,8 @@ void server_vram::apply_share_table(size_t bytes) {
     for (const auto & [size_mib, s] : share_table_) {
         if (mib >= size_mib) { share = s; }
     }
-    if (share != share_now_ && llama_moe_cache_set_cpu_share(ctx_, share)) {
-        share_now_ = share;
+    if (share != share_now_.load() && llama_moe_cache_set_cpu_share(ctx_, share)) {
+        share_now_.store(share);
         LOG_INF("vram governor: CPU share of the cache misses %.2f at %d MiB\n", share, mib);
     }
 }
@@ -182,6 +196,7 @@ void server_vram::start() {
         break;
     }
     llama_moe_cache_set_release_wait(ctx_, &server_vram::release_wait_cb, this);   // VRAMLOGIC3
+    publish_vmm_floor();
     thread_ = std::thread([this] { loop(); });
     if (warmup_enabled_) {
         warm_thread_ = std::thread([this] { warmup(); });
@@ -248,6 +263,11 @@ void server_vram::stop() {
     stop_.store(true);
     if (warm_thread_.joinable()) { warm_thread_.join(); }
     if (thread_.joinable()) { thread_.join(); }
+    std::unique_lock<std::recursive_mutex> vmm_lock;
+    if (auto * mutex = llama_kv_vmm_mutex(); mutex && available()) {
+        vmm_lock = std::unique_lock<std::recursive_mutex>(*mutex);
+        llama_kv_vmm_set_vram_floor(0, nullptr, nullptr, nullptr);
+    }
     llama_moe_cache_set_release_wait(ctx_, nullptr, nullptr);   // VRAMLOGIC3: no hook into a governor that is gone
 }
 
@@ -262,7 +282,7 @@ void server_vram::refresh_geometry(vram_cache_geometry & g) {
     cache_bytes_  = info.size;
 }
 
-bool server_vram::read_card(int32_t & free_mib, int32_t & total_mib, int32_t & used_mib) {
+bool server_vram::read_card(int32_t & free_mib, int32_t & total_mib, int32_t & used_mib, size_t * free_bytes) const {
     int64_t used = 0, total = 0;
     if (!read_int64_file(mem_used_path_, used) || !read_int64_file(mem_total_path_, total)) {
         return false;
@@ -270,7 +290,23 @@ bool server_vram::read_card(int32_t & free_mib, int32_t & total_mib, int32_t & u
     total_mib = (int32_t) (total / (1024 * 1024));
     used_mib  = (int32_t) (used / (1024 * 1024));
     free_mib  = total_mib - used_mib;
+    if (free_bytes) {
+        *free_bytes = (size_t) std::max<int64_t>(0, total - used);
+    }
     return true;
+}
+
+size_t server_vram::read_free_bytes() const {
+    int32_t f = 0, t = 0, u = 0;
+    size_t bytes = 0;
+    return read_card(f, t, u, &bytes) ? bytes : llama_kv_vmm_unknown_free;
+}
+
+void server_vram::publish_vmm_floor() {
+    llama_kv_vmm_set_vram_floor((size_t) std::max(0, core_.policy.target_mib()) * mib,
+            [](void * data) { return static_cast<server_vram *>(data)->read_free_bytes(); },
+            [](size_t bytes, void * data) { return static_cast<server_vram *>(data)->reclaim_for_kv(bytes); },
+            this);
 }
 
 // VRAM of this process: sum of drm-memory-vram over distinct drm clients in /proc/self/fdinfo
@@ -309,15 +345,8 @@ bool server_vram::apply_chunks(int32_t chunks, const std::string & why, double n
     // again before the retry can start computing, because the retry waits for this very lock.
     const bool interrupt = urgent && chunks < before && core_.policy.trim_abort;
     if (interrupt) { abort_wanted_.store(true, std::memory_order_relaxed); }
-    {
-        int32_t f = 0, t = 0, u = 0;
-        release_baseline_free_ = read_card(f, t, u) ? f : -1;   // VRAMLOGIC3: wait_released() measures against this
-        last_release_wait_ms_ = 0;
-        last_release_seen_mib_ = 0;
-    }
-    const size_t got = llama_moe_cache_resize(ctx_, bytes);
+    const size_t got = resize_cache(bytes, true);
     const bool ok = bytes == 0 ? got == 0 : chunks_of_bytes(got) == chunks;   // else rolled back to the old size or to empty
-    release_baseline_free_ = -1;
     apply_share_table(got);
     if (interrupt) { abort_wanted_.store(false, std::memory_order_relaxed); }
     const double ms = (mono_s() - t0) * 1000.0;
@@ -332,25 +361,72 @@ bool server_vram::apply_chunks(int32_t chunks, const std::string & why, double n
     return ok;
 }
 
+size_t server_vram::resize_cache(size_t bytes, bool governor_resize) {
+    int32_t f = 0, t = 0, u = 0;
+    vram_release_observation observation = { read_card(f, t, u) ? f : -1, 0, 0, governor_resize };
+    struct reset_observation {
+        ~reset_observation() { current_release = nullptr; }
+    } reset;
+    current_release = &observation;
+    const size_t got = llama_moe_cache_resize(ctx_, bytes);
+    if (governor_resize) {
+        last_release_seen_mib_ = observation.seen;
+        last_release_wait_ms_ = observation.wait_ms;
+    }
+    return got;
+}
+
+bool server_vram::reclaim_for_kv(size_t bytes) {
+    // The VMM lock is already held. This callback must never take mu_.
+    llama_moe_cache_info info = {};
+    if (!llama_moe_cache_get_info(ctx_, &info) || info.size == 0) {
+        return false;
+    }
+    const size_t free_before = read_free_bytes();
+    const size_t target = info.size - std::min(info.size, bytes);
+    size_t after = resize_cache(target, false);
+    if (target > 0 && after >= info.size) {
+        after = resize_cache(0, false);
+    }
+    if (after >= info.size) {
+        return false;
+    }
+    apply_share_table(after);
+    // The smaller replacement can already exist while the old bank is still counted.
+    if (free_before != llama_kv_vmm_unknown_free) {
+        const size_t expected = free_before + std::min(bytes, info.size - after);
+        const double deadline = mono_s() + release_wait_ms_ / 1000.0;
+        for (size_t free = read_free_bytes(); free < expected && mono_s() < deadline; free = read_free_bytes()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    }
+    LOG_INF("vram governor: KV growth reclaimed %.1f MiB from the expert cache (asked %.1f MiB)\n",
+            (info.size - after) / double(mib), bytes / double(mib));
+    return true;
+}
+
 void server_vram::wait_released(size_t released_bytes) {
-    // the old bank is freed; the card may count it a little later (the driver's delayed release). Wait until free VRAM rose by
-    // most of it, so that the new bank is never allocated on top of the old one. A desk that takes VRAM at the same moment can
-    // keep the rise short: the wait is bounded and the resize goes on.
-    abort_wanted_.store(false, std::memory_order_relaxed);   // the lock is ours now: the retry must not be cut again
-    const int32_t baseline = release_baseline_free_.load();
+    // The driver may still count the old bank after freeing it. Bound the wait in case the desktop takes the memory.
+    auto * observation = current_release;
+    if (!observation || observation->governor_resize) {
+        abort_wanted_.store(false, std::memory_order_relaxed);   // the lock is ours now: the retry must not be cut again
+    }
+    if (!observation) { return; }
+    const int32_t baseline = observation->baseline;
     if (baseline < 0 || released_bytes == 0) { return; }
-    const int32_t want = (int32_t) (released_bytes / (1024 * 1024) * 8 / 10);
+    const int32_t released_mib = (int32_t) (released_bytes / mib);
+    const int32_t want = llama_kv_vmm_mutex() ? released_mib : released_mib * 8 / 10;
     const double t0 = mono_s();
     int32_t f = 0, t = 0, u = 0;
     while (true) {
         if (read_card(f, t, u)) {
-            last_release_seen_mib_ = f - baseline;
-            if (last_release_seen_mib_ >= want) { break; }
+            observation->seen = f - baseline;
+            if (observation->seen >= want) { break; }
         }
         if ((mono_s() - t0) * 1000.0 >= release_wait_ms_) { break; }
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
-    last_release_wait_ms_ = (mono_s() - t0) * 1000.0;
+    observation->wait_ms = (mono_s() - t0) * 1000.0;
 }
 
 void server_vram::loop() {
@@ -363,10 +439,26 @@ void server_vram::loop() {
         std::this_thread::sleep_for(std::chrono::milliseconds(poll_ms));
         int32_t free_mib = 0, total_mib = 0, used_mib = 0;
         if (!read_card(free_mib, total_mib, used_mib)) { continue; }
-        const double now = mono_s();
+        double now = mono_s();
         std::string pause_why;
         {
         std::lock_guard<std::mutex> lk(mu_);
+        std::unique_lock<std::recursive_mutex> vmm_lock;
+        if (auto * mutex = llama_kv_vmm_mutex()) {
+            vmm_lock = std::unique_lock<std::recursive_mutex>(*mutex, std::defer_lock);
+            if (!vmm_lock.try_lock()) {
+                // Let an urgent trim cut an interruptible ubatch before waiting for the shared lock.
+                llama_moe_cache_info info = {};
+                const bool urgent = core_ready_.load() && core_.policy.trim_abort && free_mib < core_.policy.reserve_mib &&
+                        llama_moe_cache_get_info(ctx_, &info) && chunks_of_bytes(info.size) > core_.policy.min_chunks;
+                if (urgent) { abort_wanted_.store(true, std::memory_order_relaxed); }
+                vmm_lock.lock();
+                if (urgent) { abort_wanted_.store(false, std::memory_order_relaxed); }
+            }
+            // An earlier sample could precede the restore or include a partly mapped prefix.
+            if (!read_card(free_mib, total_mib, used_mib)) { continue; }
+            now = mono_s();
+        }
         if (sim_until_s_ > now) { free_mib += sim_delta_mib_; }
         last_free_mib_ = free_mib;
         window_min_free_ = std::min(window_min_free_, free_mib);
@@ -505,6 +597,7 @@ bool server_vram::set_policy(const json & body, std::string & err) {
     std::lock_guard<std::mutex> lk(mu_);
     core_.note_policy(core_.policy, p, note, mono_s());
     core_.policy = p;
+    publish_vmm_floor();
     if (human_need > -1) { human_need_ = human_need; }
     return true;
 }
@@ -531,6 +624,10 @@ server_vram::json server_vram::journal_json(uint64_t since_id, size_t limit) {
 
 server_vram::json server_vram::set_chunks_manual(int32_t chunks, std::string & err) {
     std::lock_guard<std::mutex> lk(mu_);
+    std::unique_lock<std::recursive_mutex> vmm_lock;
+    if (auto * mutex = llama_kv_vmm_mutex()) {
+        vmm_lock = std::unique_lock<std::recursive_mutex>(*mutex);
+    }
     refresh_geometry(geom_);
     if (chunks < 0 || chunks > geom_.max_chunks) { err = "chunks out of range"; return json::object(); }
     const bool ok = chunks == geom_.chunks || apply_chunks(chunks, "manual", mono_s());
@@ -594,6 +691,7 @@ server_vram::json server_vram::status() {
     // "pool" is the measured remainder: the process's VRAM minus the cache and the sized parts
     const int32_t pool = std::max(0, proc - cache_mib - known);
     const int32_t fixed_total = std::max(0, proc - cache_mib);
+    const float cpu_share = share_now_.load();
     return {
         {"state", vram_state_name(core_.state)},
         {"reason", core_.last_reason},
@@ -605,7 +703,7 @@ server_vram::json server_vram::status() {
         {"cache", {{"enabled", geom_.chunks > 0}, {"chunk_slots", geom_.chunk_slots}, {"chunk_mib", geom_.chunk_mib},
                    {"chunks", geom_.chunks}, {"slots", geom_.chunk_slots}, {"mib", cache_mib},
                    {"min_mib", (int64_t) (min_bytes_ / (1024 * 1024))}, {"max_mib", (int64_t) (max_bytes_ / (1024 * 1024))},
-                   {"cpu_share", share_now_ < 0 ? json(nullptr) : json(share_now_)},
+                   {"cpu_share", cpu_share < 0 ? json(nullptr) : json(cpu_share)},
                    {"target_chunks", geom_.chunks}, {"max_chunks", core_.policy.max_chunks < 0 ? json(nullptr) : json(core_.policy.max_chunks)},
                    {"last_resize_ms", last_resize_ms_}, {"ubatch_interrupts", ubatch_interrupts_.load()}, {"pause_cuts", pause_cuts_.load()},
                    {"last_release_wait_ms", std::round(last_release_wait_ms_)}, {"last_release_seen_mib", last_release_seen_mib_}}},

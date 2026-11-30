@@ -81,13 +81,17 @@ private:
     void loop();
     void warmup();
     void warm_request(int n_prompt, int n_predict);
-    bool read_card(int32_t & free_mib, int32_t & total_mib, int32_t & used_mib);
+    bool read_card(int32_t & free_mib, int32_t & total_mib, int32_t & used_mib, size_t * free_bytes = nullptr) const;
+    size_t read_free_bytes() const;
+    void publish_vmm_floor();
+    bool reclaim_for_kv(size_t bytes);
     int32_t read_proc_vram_mib();
     void refresh_geometry(vram_cache_geometry & g);
     bool apply_chunks(int32_t chunks, const std::string & why, double now_s, bool urgent = false);
     // VRAMLOGIC3: inside a resize, after the old bank is freed: wait until the card shows the VRAM back (sysfs), at most release_wait_ms
     static void release_wait_cb(size_t released_bytes, void * data) { static_cast<server_vram *>(data)->wait_released(released_bytes); }
     void wait_released(size_t released_bytes);
+    size_t resize_cache(size_t bytes, bool governor_resize);
     json policy_locked() const;
 
     llama_context * ctx_;
@@ -100,7 +104,7 @@ private:
     size_t  cache_bytes_ = 0; // the cache size after the last resize
     // design §3.4: CPU share of the cache misses by cache size ("size_mib:share,..."), switched after every resize
     std::vector<std::pair<int32_t, float>> share_table_;
-    float   share_now_ = -1.0f;
+    std::atomic<float> share_now_{-1.0f};
     void    apply_share_table(size_t bytes);
     std::function<bool()> busy_;
     std::function<bool()> big_prefill_;
@@ -147,8 +151,6 @@ private:
     std::atomic<bool> pause_pending_{false};       // VRAMLOGIC3: a pause task is posted and has not run yet
     std::atomic<bool> prefill_in_flight_{false};   // VRAMLOGIC3: the running llama_process is a prompt-only slice
     std::atomic<uint64_t> pause_cuts_{0};          // prefill slices cut short for a pause
-    std::atomic<int32_t> release_baseline_free_{-1};   // VRAMLOGIC3: card free VRAM just before a governor resize (-1 = no wait:
-                                                       // a resize outside apply_chunks, e.g. the legacy slots endpoint)
     int32_t release_wait_ms_ = 250;                // the longest wait for a released bank to show on the card
     double  last_release_wait_ms_ = 0;             // the last wait and how much came back in it (for the log and /vram)
     int32_t last_release_seen_mib_ = 0;

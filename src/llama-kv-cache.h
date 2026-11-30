@@ -347,6 +347,7 @@ private:
     uint32_t vmm_retired_end = 0;         // rows below this bound may still hold data after shrink
     std::set<ggml_backend_buffer_type_t> vmm_bufts;
     void *   vmm_set_prefix  = nullptr;   // ggml_backend_cuda_vmm_buffer_set_prefix
+    void *   vmm_prefix_growth = nullptr; // ggml_backend_cuda_vmm_buffer_prefix_growth
     void *   vmm_mapped_size = nullptr;   // ggml_backend_cuda_vmm_buffer_mapped_size
     void *   vmm_rebase      = nullptr;   // ggml_backend_cuda_vmm_buffer_rebase
 

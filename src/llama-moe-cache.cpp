@@ -4,6 +4,7 @@
 #include "llama-cparams.h"
 #include "llama-graph.h"
 #include "llama-impl.h"
+#include "llama-kv-vmm.h"
 #include "llama-memory.h"
 #include "llama-model.h"
 
@@ -452,7 +453,7 @@ struct llama_moe_cache::impl {
         ggml_backend_tensor_get(g.gpu.times, lru.clock.data(), last_use_bytes, lru.clock.size()*sizeof(lru.clock[0]));
     }
 
-    void init_ingraph(group & g) {
+    void init_ingraph(group & g, bool check_vram) {
         auto & d = devices[g.id];
         auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(d.backend));
         using mapped_ptr_t = void * (*)(ggml_backend_t, const ggml_tensor *);
@@ -488,7 +489,11 @@ struct llama_moe_cache::impl {
         for (size_t i = 0; i < descriptors.size(); ++i) {
             gpu.sources.push_back(ggml_new_tensor_1d(gpu.ctx.get(), GGML_TYPE_I64, 2));
         }
-        gpu.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(gpu.ctx.get(), ggml_backend_get_default_buffer_type(d.backend)));
+        auto * buft = ggml_backend_get_default_buffer_type(d.backend);
+        if (check_vram && !llama_kv_vmm_cache_fits(ggml_backend_alloc_ctx_tensors_from_buft_size(gpu.ctx.get(), buft))) {
+            throw std::runtime_error("in-graph MoE cache state would cross the VRAM floor");
+        }
+        gpu.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(gpu.ctx.get(), buft));
         if (!gpu.buf) {
             LLAMA_LOG_WARN("%s: could not allocate in-graph MoE cache state for layer %d's group\n", __func__, g.layers[0]);
             return;
@@ -582,7 +587,7 @@ struct llama_moe_cache::impl {
 
     // SHURA: create the banks and the bindings for the slots of each group (n_slots from layout()), with the device buffers unallocated
     // before the call (at creation, or after release_banks()). A group with 0 slots is off: its layers read the host experts.
-    void apply_layout(const std::vector<int32_t> & n_slots) {
+    void apply_layout(const std::vector<int32_t> & n_slots, bool check_vram = false) {
         GGML_ASSERT(n_slots.size() == groups.size());
         bindings.clear();
         for (device & d : devices) {
@@ -650,6 +655,9 @@ struct llama_moe_cache::impl {
             if (!d.ctx) {
                 continue;
             }
+            if (check_vram && !llama_kv_vmm_cache_fits(ggml_backend_alloc_ctx_tensors_from_buft_size(d.ctx.get(), d.buft))) {
+                throw std::runtime_error("MoE cache bank would cross the VRAM floor");
+            }
             d.buf = llama_memory_bufs::alloc_buf(d.ctx.get(), d.buft, no_alloc, "MoE cache");
             if (!no_alloc) {
                 // the zero slots and the extra slot at the end must hold zeros
@@ -674,7 +682,7 @@ struct llama_moe_cache::impl {
         if (ingraph) {
             for (group & g : groups) {
                 if (g.n_slots > 0) {
-                    init_ingraph(g);
+                    init_ingraph(g, check_vram);
                 }
             }
         }
@@ -1079,7 +1087,7 @@ struct llama_moe_cache::impl {
             throw std::runtime_error("test hook: forced MoE cache allocation failure");
         }
         try {
-            apply_layout(n_slots);
+            apply_layout(n_slots, !no_alloc && llama_kv_vmm_floor_active());
         } catch (...) {
             release_banks();
             throw;

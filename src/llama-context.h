@@ -370,7 +370,8 @@ private:
     llama_moe_cache_ptr moe_cache;
 
     // SHURA (design §3.3 Д): the micro-batch lock of a resizable expert cache (recursive: sched_reserve takes it too)
-    mutable std::recursive_mutex moe_mu;
+    mutable std::recursive_mutex moe_mu_local;
+    std::recursive_mutex & moe_mu;
     std::atomic<int32_t> moe_waiters{0};
     uint64_t moe_gen_reserved = 0; // the cache generation the scheduler was last reserved for (decoding thread, under the lock)
     size_t   moe_size_before  = 0; // the size before the last resize: the rollback target if the lazy reserve fails

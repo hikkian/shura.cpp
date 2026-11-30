@@ -1,5 +1,6 @@
 #include "llama-kv-cache.h"
 
+#include "llama-ext.h"
 #include "llama-impl.h"
 #include "llama-io.h"
 #include "llama-kv-vmm.h"
@@ -225,7 +226,7 @@ llama_kv_cache::llama_kv_cache(
             buft = ggml_backend_dev_buffer_type(dev);
 
             // SHURA (PERF262): a long context on virtual memory: mapped as it grows (contiguous cell rows: no transposed V, one stream)
-            static const bool vmm_wanted = []() { const char * e = getenv("SHURA_KV_VMM"); return e && e[0] == '1'; }();
+            const bool vmm_wanted = llama_kv_vmm_mutex() != nullptr;
             if (vmm_wanted && allow_vmm && (v_trans || n_stream != 1) && kv_size >= 65536 && !other) {
                 static bool warned = false;
                 if (!warned) {
@@ -242,6 +243,7 @@ llama_kv_cache::llama_kv_cache(
                     buft = b;
                     vmm_bufts.insert(b);
                     vmm_set_prefix  = ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_vmm_buffer_set_prefix");
+                    vmm_prefix_growth = ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_vmm_buffer_prefix_growth");
                     vmm_mapped_size = ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_vmm_buffer_mapped_size");
                     vmm_rebase      = ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_vmm_buffer_rebase");
                 }
@@ -1427,7 +1429,43 @@ static std::atomic<bool>     g_kv_vmm_grow_failed{false};
 static bool               (* g_kv_vmm_reclaim)(size_t, void *) = nullptr;
 static void *                g_kv_vmm_reclaim_data = nullptr;
 
+static struct {
+    size_t floor = 0;
+    size_t (*read_free)(void *) = nullptr;
+    bool (*reclaim)(size_t, void *) = nullptr;
+    void * data = nullptr;
+} g_kv_vmm_policy;
+
+std::recursive_mutex * llama_kv_vmm_mutex() {
+    static const bool enabled = []() { const char * e = getenv("SHURA_KV_VMM"); return e && e[0] == '1'; }();
+    static std::recursive_mutex mutex;
+    return enabled ? &mutex : nullptr;
+}
+
+void llama_kv_vmm_set_vram_floor(size_t bytes, size_t (*read_free)(void *), bool (*reclaim)(size_t, void *), void * data) {
+    if (auto * mu = llama_kv_vmm_mutex()) {
+        std::lock_guard<std::recursive_mutex> lock(*mu);
+        g_kv_vmm_policy = { bytes, read_free, reclaim, data };
+    }
+}
+
+// Cache resizes already hold the same lock as KV placement.
+bool llama_kv_vmm_floor_active() {
+    return g_kv_vmm_policy.floor && g_kv_vmm_policy.read_free;
+}
+
+bool llama_kv_vmm_cache_fits(size_t bytes) {
+    const auto & policy = g_kv_vmm_policy;
+    return !policy.floor || !policy.read_free || bytes == 0 ||
+            llama_kv_vmm_deficit(policy.floor, bytes, policy.read_free(policy.data)) == 0;
+}
+
 void llama_kv_vmm_set_reclaim(bool (*fn)(size_t bytes, void * data), void * data) {
+    auto * mu = llama_kv_vmm_mutex();
+    if (!mu) {
+        return;
+    }
+    std::lock_guard<std::recursive_mutex> lock(*mu);
     if (fn == nullptr && data != g_kv_vmm_reclaim_data) {
         return;   // a context unregisters only its own callback (another context may have registered after it)
     }
@@ -1505,6 +1543,7 @@ bool llama_kv_cache::vmm_prepare(const slot_info_vec_t & sinfos) {
         return true;
     }
 
+    std::lock_guard<std::recursive_mutex> lock(*llama_kv_vmm_mutex());
     // Map the whole batch before a microbatch can change the recurrent state.
     vmm_shrink_if_empty();
     uint32_t need = vmm_used_max_p1();
@@ -1522,6 +1561,7 @@ bool llama_kv_cache::vmm_ensure(uint32_t n_cells, bool allow_shrink) {
     if (!vmm_set_prefix) {
         return true;
     }
+    std::lock_guard<std::recursive_mutex> lock(*llama_kv_vmm_mutex());
     const uint32_t want = llama_kv_vmm_prefix_size(get_size(), n_cells);
     const bool grow   = want > vmm_cells;
     // grow only by default: re-mapping addresses that kernels used before lost the writes in a HIP test on gfx1101/ROCm 10.1
@@ -1531,9 +1571,39 @@ bool llama_kv_cache::vmm_ensure(uint32_t n_cells, bool allow_shrink) {
     if (!grow && !shrink) {
         return true;
     }
+    struct buffer_prefix {
+        ggml_backend_buffer_t buffer;
+        std::vector<ggml_tensor *> tensors;
+        std::vector<size_t> bytes;
+    };
+    std::vector<buffer_prefix> prefixes;
+    size_t step_bytes = 0;
+    for (const auto & [_, buf] : ctxs_bufs) {
+        if (!vmm_bufts.count(ggml_backend_buffer_get_type(buf.get()))) {
+            continue;
+        }
+        buffer_prefix prefix = { buf.get(), {}, {} };
+        for (const auto & layer : layers) {
+            for (ggml_tensor * t : { layer.k, layer.v }) {
+                if (t && t->buffer == buf.get()) {
+                    prefix.tensors.push_back(t);
+                    prefix.bytes.push_back(size_t(want) * t->nb[1]);
+                    step_bytes += size_t(grow ? want - vmm_cells : 0) * t->nb[1];
+                }
+            }
+        }
+        if (!prefix.tensors.empty()) {
+            prefixes.push_back(std::move(prefix));
+        }
+    }
     auto set_prefix = (bool (*)(ggml_backend_buffer_t, ggml_tensor **, const size_t *, int, bool)) vmm_set_prefix;
-    bool ok = true;
-    size_t step_bytes = 0;   // what the growth asks for, to know how much to reclaim
+    auto prefix_growth = (size_t (*)(ggml_backend_buffer_t, ggml_tensor **, const size_t *, int)) vmm_prefix_growth;
+    const auto & policy = g_kv_vmm_policy;
+    const bool guarded = grow && policy.floor && policy.read_free && policy.reclaim;
+    const auto reclaim = [&](size_t bytes) {
+        return guarded ? policy.reclaim(bytes, policy.data)
+                       : g_kv_vmm_reclaim && g_kv_vmm_reclaim(bytes, g_kv_vmm_reclaim_data);
+    };
     // test hook (stand only): SHURA_KV_VMM_TEST_FAIL=<cells>:<n> makes the next n mapping attempts that reach <cells> fail, as if
     // the desktop held the card (n=1: the expert cache gives memory back and the retry passes; n=2: the request pauses)
     static uint32_t test_fail_at = 0;
@@ -1545,50 +1615,43 @@ bool llama_kv_cache::vmm_ensure(uint32_t n_cells, bool allow_shrink) {
         }
         return n;
     }();
+    bool ok = false;
     for (int attempt = 0; attempt < 4; ++attempt) {
-    if (attempt > 1) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(25*attempt));   // the driver gives a freed bank back late
-    }
-    ok = true;
-    step_bytes = 0;
-    const bool test_fail = grow && test_fail_n > 0 && test_fail_at > 0 && want >= test_fail_at;
-    if (test_fail) {
-        --test_fail_n;
-        ok = false;
-        LLAMA_LOG_WARN("%s: SHURA_KV_VMM_TEST_FAIL: mapping %u cells fails on purpose\n", __func__, want);
-    }
-    for (const auto & [_, buf] : ctxs_bufs) {
-        if (!vmm_bufts.count(ggml_backend_buffer_get_type(buf.get()))) {
-            continue;
+        if (attempt > 1) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(25*attempt));   // the driver gives a freed bank back late
         }
-        std::vector<ggml_tensor *> ts;
-        std::vector<size_t> bytes;
-        for (const auto & layer : layers) {
-            for (ggml_tensor * t : { layer.k, layer.v }) {
-                if (t && t->buffer == buf.get()) {
-                    ts.push_back(t);
-                    bytes.push_back(size_t(want) * t->nb[1]);
+        size_t pending_bytes = 0;
+        if (guarded) {
+            if (prefix_growth) {
+                for (auto & prefix : prefixes) {
+                    pending_bytes += prefix_growth(prefix.buffer, prefix.tensors.data(), prefix.bytes.data(), (int) prefix.tensors.size());
                 }
+            } else {
+                pending_bytes = step_bytes + (size_t(32) << 20);
             }
         }
-        if (!ts.empty()) {
-            ok = (!test_fail && set_prefix(buf.get(), ts.data(), bytes.data(), (int) ts.size(), shrink)) && ok;
-            for (size_t i = 0; i < ts.size(); ++i) {
-                step_bytes += size_t(want > vmm_cells ? want - vmm_cells : 0) * ts[i]->nb[1];
+        ok = llama_kv_vmm_map(policy.floor, pending_bytes, [&] { return policy.read_free(policy.data); }, reclaim, [&] {
+            if (grow && test_fail_n > 0 && test_fail_at > 0 && want >= test_fail_at) {
+                --test_fail_n;
+                LLAMA_LOG_WARN("%s: SHURA_KV_VMM_TEST_FAIL: mapping %u cells fails on purpose\n", __func__, want);
+                return false;
             }
-        }
-    }
-    // the card had no memory for the step (the desktop took it): shrink the expert cache by the step at once and try once more
-    if (ok || !grow) {
-        break;
-    }
-    if (attempt == 0) {
-        if (g_kv_vmm_reclaim == nullptr || !g_kv_vmm_reclaim(step_bytes + (size_t(32) << 20), g_kv_vmm_reclaim_data)) {
+            bool mapped = true;
+            for (auto & prefix : prefixes) {
+                mapped = set_prefix(prefix.buffer, prefix.tensors.data(), prefix.bytes.data(), (int) prefix.tensors.size(), shrink) && mapped;
+            }
+            return mapped;
+        });
+        if (ok || !grow) {
             break;
         }
-        LLAMA_LOG_WARN("%s: no memory for %u KV cells: the expert cache gave back %.0f MiB, retrying\n", __func__, want,
-                step_bytes/1048576.0);
-    }
+        // The desktop can take memory after the free VRAM sample.
+        if (attempt == 0) {
+            if (!reclaim(step_bytes + (size_t(32) << 20))) {
+                break;
+            }
+            LLAMA_LOG_WARN("%s: no memory for %u KV cells: the expert cache shrank, retrying\n", __func__, want);
+        }
     }
     if (!ok) {
         g_kv_vmm_grow_failed.store(true);

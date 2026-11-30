@@ -173,6 +173,7 @@ llama_context::llama_context(
     model(model),
     cvec(std::make_unique<llama_adapter_cvec>()),
     loras(std::make_unique<llama_adapter_loras>()),
+    moe_mu(llama_kv_vmm_mutex() ? *llama_kv_vmm_mutex() : moe_mu_local),
     // MTP uses the embd input for the hidden state
     balloc(std::make_unique<llama_batch_allocr>(model.hparams.n_pos_per_embd(),
                 llm_arch_supports_mixed_batch(model.arch) && params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT)) {
@@ -4198,6 +4199,10 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
     if (memory) {
         LLAMA_LOG_DEBUG("%s: - reading memory module\n", __func__);
 
+        std::unique_lock<std::recursive_mutex> lock(moe_mu, std::defer_lock);
+        if (llama_kv_vmm_mutex()) {
+            lock.lock();
+        }
         memory->state_read(io);
     }
 
@@ -4214,6 +4219,10 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
 
 size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     if (memory) {
+        std::unique_lock<std::recursive_mutex> lock(moe_mu, std::defer_lock);
+        if (llama_kv_vmm_mutex()) {
+            lock.lock();
+        }
         memory->state_read(io, seq_id, flags);
     }
 
