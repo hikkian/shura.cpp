@@ -229,6 +229,50 @@ static void test_reasoning_budget_zero_once() {
 #endif
 }
 
+static void set_total_budget(bool on) {
+#ifdef _WIN32
+    _putenv_s("SHURA_THINK_BUDGET_TOTAL", on ? "1" : "");
+#else
+    if (on) {
+        setenv("SHURA_THINK_BUDGET_TOTAL", "1", 1);
+    } else {
+        unsetenv("SHURA_THINK_BUDGET_TOTAL");
+    }
+#endif
+}
+
+// SHURA (THINK-BUDGET): two thinking blocks under a ceiling of 3: block one spends 2 tokens and ends by itself
+static void check_second_block(bool shared) {
+    set_total_budget(shared);
+    const std::vector<llama_token> start  = {100};
+    const std::vector<llama_token> end    = {101};
+    const std::vector<llama_token> forced = {102, 101};
+
+    auto * sampler = common_reasoning_budget_init(nullptr, {start}, {end}, forced, 3, REASONING_BUDGET_IDLE);
+    for (llama_token token : {100, 50, 51, 101, 60, 100, 52}) {
+        llama_sampler_accept(sampler, token);
+    }
+    // one token into block two: a shared budget is spent now (2 + 1), a fresh one is not
+    GGML_ASSERT((common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_FORCING) == shared);
+    if (shared) {
+        llama_sampler_accept(sampler, 102);
+        llama_sampler_accept(sampler, 101);
+        GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_DONE);
+    }
+
+    std::vector<llama_token_data> data = { {100, 5.0f, 0.0f}, {101, 1.0f, 0.0f}, {102, 2.0f, 0.0f} };
+    llama_token_data_array cur_p = { data.data(), data.size(), -1, false };
+    llama_sampler_apply(sampler, &cur_p);
+    GGML_ASSERT((!std::isfinite(data[0].logit)) == shared && "a spent shared budget opens no further block");
+
+    llama_sampler_reset(sampler); // the next response starts with the whole budget again
+    llama_sampler_accept(sampler, 100);
+    llama_sampler_accept(sampler, 50);
+    GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_COUNTING);
+    llama_sampler_free(sampler);
+    set_total_budget(false);
+}
+
 static void test_reasoning_budget_force_manual() {
     const std::vector<llama_token> start  = {100};
     const std::vector<llama_token> end    = {101};
@@ -419,6 +463,9 @@ static void test_utf8_boundary_detection() {
 int main(void) {
     // Reasoning budget sampler tests
     printf("Testing reasoning budget sampler... ");
+
+    check_second_block(false);
+    check_second_block(true);
 
     // Test 1: Basic budget with start/end tokens - no forcing (natural end before budget exhausted)
     {

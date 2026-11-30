@@ -89,6 +89,9 @@ struct common_reasoning_budget_ctx {
     // SHURA (EFFORT-OFF): SHURA_THINK_ZERO_ONCE, read once per sampler (apply() runs for every token)
     bool    zero_once     = [] { const char * value = std::getenv("SHURA_THINK_ZERO_ONCE"); return value != nullptr && value[0] == '1'; }();
 
+    // SHURA (THINK-BUDGET): SHURA_THINK_BUDGET_TOTAL=1, read once per sampler
+    bool    total_budget  = [] { const char * value = std::getenv("SHURA_THINK_BUDGET_TOTAL"); return value != nullptr && value[0] == '1'; }();
+
     // the sequence FORCING walks through
     const llama_tokens & forcing_seq() const {
         return brake_forcing ? end_matcher.seqs[brake_seq] : forced_tokens;
@@ -188,6 +191,8 @@ static llama_token common_reasoning_budget_brake_token(const common_reasoning_bu
 static const char * common_reasoning_budget_name(const struct llama_sampler * /*smpl*/) {
     return "reasoning-budget";
 }
+
+static bool common_reasoning_budget_shared(const common_reasoning_budget_ctx * ctx);
 
 static void common_reasoning_budget_block_start(common_reasoning_budget_ctx * ctx) {
     ctx->used          = 0;
@@ -388,11 +393,18 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
             // per response, and each should get a fresh budget window.
             if (ctx->start_matcher.advance(token) >= 0) {
                 ctx->state = REASONING_BUDGET_COUNTING;
-                ctx->remaining = ctx->budget;
+                const bool    shared = common_reasoning_budget_shared(ctx);
+                const int32_t spent  = ctx->used;
+                if (!shared) {
+                    ctx->remaining = ctx->budget;
+                }
                 ctx->end_matcher.reset();
                 ctx->end_match = -1;
                 common_reasoning_budget_block_start(ctx);
-                COM_TRC("re-activated on new start tag, budget=%d tokens\n", ctx->budget);
+                if (shared) {
+                    ctx->used = spent; // the soft target counts the whole response as well
+                }
+                COM_TRC("re-activated on new start tag, budget=%d tokens\n", ctx->remaining);
 
                 if (ctx->remaining <= 0) {
                     if (ctx->opts.shadow) {
@@ -439,6 +451,13 @@ static bool common_reasoning_budget_off_once(const common_reasoning_budget_ctx *
     return ctx->zero_once && ctx->budget == 0 && !ctx->opts.shadow && ctx->start_matcher.seqs.size() == 1 && ctx->start_matcher.seqs[0].size() == 1;
 }
 
+// SHURA (THINK-BUDGET): does one budget cover the whole response? Without it every new thinking block starts a fresh one, so a
+// chain of blocks never meets the ceiling. Once a shared budget is spent, the start tag is banned (as for a zero budget): no row
+// of empty blocks, one wrap-up line. Only for a start tag of a single token and outside shadow mode.
+static bool common_reasoning_budget_shared(const common_reasoning_budget_ctx * ctx) {
+    return ctx->total_budget && ctx->budget > 0 && !ctx->opts.shadow && ctx->start_matcher.seqs.size() == 1 && ctx->start_matcher.seqs[0].size() == 1;
+}
+
 static void common_reasoning_budget_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) {
     auto * ctx = (common_reasoning_budget_ctx *) smpl->ctx;
 
@@ -469,8 +488,9 @@ static void common_reasoning_budget_apply(struct llama_sampler * smpl, llama_tok
         return;
     }
 
-    if (ctx->state == REASONING_BUDGET_DONE && common_reasoning_budget_off_once(ctx)) {
-        // SHURA (EFFORT-OFF): the block of a zero budget has been closed; a second one is not opened
+    if (ctx->state == REASONING_BUDGET_DONE && (common_reasoning_budget_off_once(ctx) ||
+                                                (common_reasoning_budget_shared(ctx) && ctx->remaining <= 0))) {
+        // SHURA (EFFORT-OFF, THINK-BUDGET): the block of a zero or spent budget has been closed; another one is not opened
         const llama_token start = ctx->start_matcher.seqs[0][0];
         for (size_t i = 0; i < cur_p->size; i++) {
             if (cur_p->data[i].id == start) {
