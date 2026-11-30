@@ -919,18 +919,19 @@ static __device__ __forceinline__ float ggml_cuda_ue4m3_to_fp32(uint8_t x) {
     const __nv_fp8_e4m3 xf = *reinterpret_cast<const __nv_fp8_e4m3 *>(&bits);
     return static_cast<float>(xf) / 2;
 #else
-    if (x == 0 || (x == 0x7F && x != 0xFF)) { // Convert NaN to 0.0f
-        return 0.0f;
-    }
-    const int exp = (x >> 3) & 0xF;
-    const int man = x & 0x7;
-    float raw;
-    if (exp == 0) {
-        raw = ldexpf((float) man, -9);
-    } else {
-        raw = ldexpf(1.0f + (float) man / 8.0f, exp - 7);
-    }
-    return static_cast<float>(raw / 2);
+    // SHURA: without branches and ldexpf; the same bits for all 256 codes as the CPU's ggml_ue4m3_to_fp32 (0x7F is 0, bit 7 is
+    // ignored). The result is half of the E4M3 value: a normal code is its 7 bits moved into the fp32 exponent (bias 127 - 7 - 1)
+    // and mantissa, a subnormal one is man * 2^-10.
+    const uint32_t mag    = x & 0x7Fu;
+    const uint32_t normal = (mag << 20) + (119u << 23);
+    const float    sub    = (float) mag * 0.0009765625f; // used only for mag < 8, where mag is the mantissa
+    uint32_t sub_bits;
+    memcpy(&sub_bits, &sub, sizeof(sub_bits));
+    uint32_t bits = mag < 8u ? sub_bits : normal;
+    bits = x == 0x7F ? 0u : bits;                        // Convert NaN to 0.0f to match CPU implementation.
+    float result;
+    memcpy(&result, &bits, sizeof(result));
+    return result;
 #endif // defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP)
 #endif // defined(GGML_USE_HIP) && defined(CDNA3) && defined(FP8_AVAILABLE) && HIP_VERSION >= 60200000
 }
