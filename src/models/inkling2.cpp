@@ -1,10 +1,49 @@
 #include "models.h"
 #include "../llama-memory-hybrid-iswa.h"
+#include "../../ggml/src/ggml-vulkan/ggml-vulkan-precision.h"
 
 #include <algorithm>
 #include <cstring>
+#include <unordered_set>
 
 namespace {
+
+constexpr unsigned inkling_vulkan_f32 = GGML_VK_F32_MULMAT | GGML_VK_F32_ATTENTION;
+
+void inkling_set_vulkan_precision(ggml_cgraph * graph, ggml_tensor * output) {
+    const auto mark = [](ggml_tensor * node) {
+        if (((inkling_vulkan_f32 & GGML_VK_F32_MULMAT) &&
+             (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID)) ||
+            ((inkling_vulkan_f32 & GGML_VK_F32_ATTENTION) && node->op == GGML_OP_FLASH_ATTN_EXT)) {
+            node->flags |= GGML_VK_TENSOR_FLAG_F32;
+        }
+    };
+
+    std::unordered_set<ggml_tensor *> seen;
+    for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+        auto * node = ggml_graph_node(graph, i);
+        mark(node);
+        seen.insert(node);
+    }
+
+    // The caller expands the logits after adding pooling.
+    std::vector<ggml_tensor *> pending;
+    if (output) {
+        pending.push_back(output);
+    }
+    while (!pending.empty()) {
+        auto * node = pending.back();
+        pending.pop_back();
+        if (seen.insert(node).second) {
+            mark(node);
+            for (auto * src : node->src) {
+                if (src) {
+                    pending.push_back(src);
+                }
+            }
+        }
+    }
+}
 
 class inkling2_input_last_rows : public llm_graph_input_i {
 public:
@@ -1023,6 +1062,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
 void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vector<ggml_tensor *> & blocks) {
     if ((attn_rows || ffn_rows) && n_outputs == 0) {
+        inkling_set_vulkan_precision(gf, nullptr);
         return; // the KV and convolution state writes are already in the graph
     }
 
@@ -1053,6 +1093,7 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
 
     cb(cur, "result_output", -1);
     res->t_logits = cur;
+    inkling_set_vulkan_precision(gf, cur);
 }
 
 llama_model_inkling2::graph::graph(const llm_graph_params & params) : llm_graph_context(params) {
