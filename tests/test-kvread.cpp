@@ -4,7 +4,8 @@
 // sliding window, and later cells of the batch itself (causality: only the queries before them are compared).
 // "far": long K/V (most keys beyond the relative extent), 2048 queries, three sequences in one batch; prints a hash of every
 // output, to compare two settings (SHURA_INK_FA_CUTFAR=0 and 1) byte by byte.
-// Usage: test-kvread [gpu|cpu|fallback|far] [verbose]   the attention kernel follows the SHURA_INK_FA_* variables; exit 1 on any difference
+// "dfar": compares DFAR off/on on gfx1101 with HIP graphs, including replay after edits to the mask and positions.
+// Usage: test-kvread [gpu|cpu|fallback|far|dfar] [verbose]
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -12,11 +13,20 @@
 #include "../ggml/src/ggml-backend-impl.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
+
+#ifndef _WIN32
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 static const int64_t HS = 128, N_KV_HEADS = 8, N_Q_HEADS = 24, EXTENT = 1024;
 
@@ -185,7 +195,274 @@ static bool test_relative_attention_fallback() {
         memcmp(actual.data(), expected.data(), actual.size()*sizeof(float)) == 0;
 }
 
+#ifndef _WIN32
+struct dfar_shape {
+    int keys, n_q, sequences, mask_streams, pos_k_streams;
+};
+
+struct dfar_graph_storage {
+    ggml_context_ptr ctx;
+    ggml_backend_buffer_ptr buffer;
+};
+
+struct dfar_log_state {
+    int selected = 0;
+    int replays = 0;
+};
+
+static void dfar_log(ggml_log_level level, const char * message, void * user_data) {
+    auto & state = *static_cast<dfar_log_state *>(user_data);
+    if (strstr(message, "SHURA_INK_ATTN_DFAR=1: using HIP")) {
+        ++state.selected;
+    }
+    if (strcmp(message, "HIP graph replay\n") == 0) {
+        ++state.replays;
+    }
+    if (level != GGML_LOG_LEVEL_DEBUG) {
+        fputs(message, stderr);
+    }
+}
+
+static bool run_dfar_case(ggml_backend_t backend, const dfar_shape & sh, dfar_graph_storage & storage,
+                          FILE * reference, bool enabled, const dfar_log_state & log) {
+    const int n_kv = GGML_PAD(sh.keys, 256);
+    const int n_q = sh.n_q;
+    const int n_seq = sh.sequences;
+    const int mask_width = n_kv + 2;
+    // The TILE fallback scans all 64 rows, including the query padding.
+    const int mask_rows = n_q == 63 ? 64 : n_q;
+    const ggml_init_params ip = { 16*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+    storage.ctx.reset(ggml_init(ip));
+    ggml_context * c = storage.ctx.get();
+    ggml_tensor * q  = ggml_new_tensor_4d(c, GGML_TYPE_F32, HS, n_q, N_Q_HEADS, n_seq);
+    ggml_tensor * k  = ggml_new_tensor_4d(c, GGML_TYPE_Q5_0, HS, n_kv, N_KV_HEADS, n_seq);
+    ggml_tensor * v  = ggml_dup_tensor(c, k);
+    ggml_tensor * m  = ggml_new_tensor_4d(c, GGML_TYPE_F16, mask_width, mask_rows, 1, sh.mask_streams);
+    ggml_tensor * t  = ggml_new_tensor_4d(c, GGML_TYPE_F32, EXTENT + 1, N_Q_HEADS, n_q, n_seq);
+    ggml_tensor * pk = ggml_new_tensor_2d(c, GGML_TYPE_I32, n_kv, sh.pos_k_streams);
+    ggml_tensor * pq = ggml_new_tensor_2d(c, GGML_TYPE_I32, n_q, n_seq);
+    ggml_tensor * s  = ggml_new_tensor_1d(c, GGML_TYPE_F32, N_Q_HEADS);
+    for (ggml_tensor * x : { q, k, v, m, t, pk, pq, s }) {
+        ggml_set_input(x);
+    }
+    ggml_tensor * out = ggml_flash_attn_ext_rel(c, q, k, v, m, t, pk, pq, 1.0f/std::sqrt(float(HS)), 0.0f, 0.0f);
+    ggml_flash_attn_ext_add_sinks(out, s);
+    if (!ggml_prec_set_acc(out, GGML_PREC_F32) || !ggml_backend_supports_op(backend, out)) {
+        return false;
+    }
+    ggml_set_output(out);
+    ggml_cgraph * gf = ggml_new_graph(c);
+    ggml_build_forward_expand(gf, out);
+    storage.buffer.reset(ggml_backend_alloc_ctx_tensors(c, backend));
+    if (!storage.buffer) {
+        return false;
+    }
+
+    rs = 0xa5e2;
+    for (ggml_tensor * x : { q, t, s, k, v }) {
+        const float amp = x == q ? 0.5f : x == t ? 0.2f : x == s ? 0.0f : 1.0f;
+        std::vector<float> data(ggml_nelements(x));
+        for (float & value : data) {
+            value = amp*rndf();
+        }
+        if (x->type == GGML_TYPE_F32) {
+            ggml_backend_tensor_set(x, data.data(), 0, ggml_nbytes(x));
+        } else {
+            std::vector<uint8_t> packed(ggml_nbytes(x));
+            ggml_quantize_chunk(x->type, data.data(), packed.data(), 0, ggml_nrows(x), HS, nullptr);
+            ggml_backend_tensor_set(x, packed.data(), 0, packed.size());
+        }
+    }
+
+    std::vector<int32_t> pos_k(ggml_nelements(pk), -1), pos_q(ggml_nelements(pq));
+    const auto closed = ggml_fp32_to_fp16(-INFINITY);
+    std::vector<ggml_fp16_t> mask(ggml_nelements(m), closed);
+    for (int seq = 0; seq < sh.pos_k_streams; ++seq) {
+        int32_t * row = pos_k.data() + seq*n_kv;
+        for (int i = 0; i < sh.keys; ++i) {
+            row[i] = i + 13*seq;
+        }
+        if (sh.keys > 299) {
+            row[3] = -1;
+            row[5] = sh.keys + 100;
+            row[299] = sh.keys - 1 + 13*seq;
+            if (seq > 0) {
+                row[173] = sh.keys - 1 + 13*seq;
+            }
+        }
+    }
+    for (int seq = 0; seq < n_seq; ++seq) {
+        for (int iq = 0; iq < n_q; ++iq) {
+            pos_q[seq*n_q + iq] = sh.keys - n_q + iq + 13*seq;
+            if (seq >= sh.mask_streams) {
+                continue;
+            }
+            ggml_fp16_t * row = mask.data() + (seq*mask_rows + iq)*mask_width;
+            const int last_key = sh.keys - n_q + iq - 128*seq;
+            std::fill_n(row, last_key + 1, ggml_fp16_t{0});
+        }
+    }
+    if (sh.keys > 650) {
+        mask[(n_q - 1)*mask_width + 128] = closed;
+        mask[384] = 0x8000; // f16 -0
+        mask[650] = ggml_fp32_to_fp16(0.125f);
+        if (sh.mask_streams > 1) {
+            mask[mask_rows*mask_width + 30] = closed;
+        }
+    }
+    ggml_backend_tensor_set(m, mask.data(), 0, ggml_nbytes(m));
+    ggml_backend_tensor_set(pk, pos_k.data(), 0, ggml_nbytes(pk));
+    ggml_backend_tensor_set(pq, pos_q.data(), 0, ggml_nbytes(pq));
+
+    std::vector<float> output(ggml_nelements(out)), previous(output.size()), expected(output.size());
+    const size_t bytes = ggml_nbytes(out);
+    for (int step = 0; step < 4; ++step) {
+        if (step == 2) {
+            // Invalidate OPEN on a previously all-+0 tile.
+            mask[0] = ggml_fp32_to_fp16(0.5f);
+            if (sh.keys > 7) {
+                mask[7] = closed;
+            }
+            ggml_backend_tensor_set(m, mask.data(), 0, ggml_nbytes(m));
+        }
+        if (step == 3) {
+            // Put a near position in a physically early tile.
+            if (sh.keys > 144) {
+                pos_k[144] = pos_q[0];
+            } else {
+                pos_k[0] = -1;
+            }
+            pos_q[0] += 1;
+            ggml_backend_tensor_set(pk, pos_k.data(), 0, ggml_nbytes(pk));
+            ggml_backend_tensor_set(pq, pos_q.data(), 0, ggml_nbytes(pq));
+        }
+        ggml_backend_tensor_memset(out, 0xff, 0, bytes);
+        const int replays_before = log.replays;
+        if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
+            return false;
+        }
+        if (log.replays - replays_before != (step >= 2 ? 1 : 0)) {
+            fprintf(stderr, "dfar: expected warmup, capture, then replay twice (step %d)\n", step);
+            return false;
+        }
+        ggml_backend_tensor_get(out, output.data(), 0, bytes);
+        if (!std::all_of(output.begin(), output.end(), [](float x) { return std::isfinite(x); })) {
+            fprintf(stderr, "dfar: non-finite output at step %d\n", step);
+            return false;
+        }
+        if (step && (memcmp(output.data(), previous.data(), bytes) == 0) != (step == 1)) {
+            fprintf(stderr, "dfar: unexpected change or ineffective input edit at step %d\n", step);
+            return false;
+        }
+        if (enabled) {
+            if (fread(expected.data(), 1, bytes, reference) != bytes) {
+                return false;
+            }
+            const auto diff = std::mismatch(output.begin(), output.end(), expected.begin(), [](const float & a, const float & b) {
+                return memcmp(&a, &b, sizeof(float)) == 0;
+            });
+            if (diff.first != output.end()) {
+                uint32_t got, want;
+                memcpy(&got, &*diff.first, sizeof(got));
+                memcpy(&want, &*diff.second, sizeof(want));
+                fprintf(stderr, "dfar: step %d element %zu differs: 0x%08x vs 0x%08x\n",
+                        step, size_t(diff.first - output.begin()), unsigned(got), unsigned(want));
+                return false;
+            }
+        } else if (fwrite(output.data(), 1, bytes, reference) != bytes) {
+            return false;
+        }
+        output.swap(previous);
+    }
+    return true;
+}
+
+static bool run_dfar_pass(bool enabled, FILE * reference) {
+    if (setenv("SHURA_BASELINE", "0", 1) || setenv("SHURA_INK_FA_GQA", "1", 1) ||
+            setenv("SHURA_INK_ATTN_DFAR", enabled ? "1" : "0", 1) || setenv("GGML_CUDA_GRAPH_DEBUG", "1", 1)) {
+        return false;
+    }
+    dfar_log_state log;
+    ggml_log_set(dfar_log, &log);
+    std::vector<dfar_graph_storage> graphs;
+    ggml_backend_dev_t dev = ggml_backend_dev_by_name("ROCm0");
+    if (!dev) {
+        ggml_backend_load_all();
+        dev = ggml_backend_dev_by_name("ROCm0");
+    }
+    ggml_backend_ptr backend(dev ? ggml_backend_dev_init(dev, nullptr) : nullptr);
+    bool ok = bool(backend);
+    if (!ok) {
+        fprintf(stderr, "dfar: requires ROCm0 on gfx1101 with HIP graphs enabled\n");
+    }
+    const dfar_shape shapes[] = {{1665, 63, 2, 2, 2}, {1, 1, 1, 1, 1}, {1537, 1, 1, 1, 1},
+                                 {1665, 8, 1, 1, 1}, {1665, 8, 2, 2, 1}, {1537, 8, 2, 1, 2}};
+    for (const dfar_shape & sh : shapes) {
+        if (!ok) {
+            break;
+        }
+        ok = run_dfar_case(backend.get(), sh, graphs.emplace_back(), reference, enabled, log);
+        const int expected_messages = enabled && sh.n_q <= 8;
+        if (ok && log.selected != expected_messages) {
+            fprintf(stderr, "dfar: expected %d selection messages, got %d\n", expected_messages, log.selected);
+            ok = false;
+        }
+        if (!ok || enabled) {
+            fprintf(stderr, "dfar keys=%d n_q=%d n_seq=%d: %s\n", sh.keys, sh.n_q, sh.sequences, ok ? "PASS" : "FAIL");
+        }
+    }
+    backend.reset(); // Drop the captured graphs before the tensors they use.
+    ggml_log_set(nullptr, nullptr);
+    return ok;
+}
+
+static bool test_dfar(const char * self) {
+    // The switches are cached on first use, so start a fresh process for the reference.
+    std::unique_ptr<FILE, decltype(&fclose)> reference(tmpfile(), fclose);
+    if (!reference) {
+        return false;
+    }
+    posix_spawn_file_actions_t actions;
+    if (posix_spawn_file_actions_init(&actions) != 0) {
+        return false;
+    }
+    char * args[] = { const_cast<char *>(self), const_cast<char *>("dfar"), const_cast<char *>("--reference"), nullptr };
+    pid_t pid;
+    int err = posix_spawn_file_actions_adddup2(&actions, fileno(reference.get()), STDOUT_FILENO);
+    if (!err) {
+        err = posix_spawnp(&pid, self, &actions, nullptr, args, environ);
+    }
+    posix_spawn_file_actions_destroy(&actions);
+    if (err) {
+        fprintf(stderr, "dfar: could not start reference process: %s\n", strerror(err));
+        return false;
+    }
+    int status;
+    pid_t waited;
+    do {
+        waited = waitpid(pid, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    if (waited != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0 || fseek(reference.get(), 0, SEEK_SET) != 0) {
+        return false;
+    }
+    return run_dfar_pass(true, reference.get()) && fgetc(reference.get()) == EOF && !ferror(reference.get());
+}
+#endif // _WIN32
+
 int main(int argc, char ** argv) {
+    if (argc > 1 && std::string(argv[1]) == "dfar") {
+#ifndef _WIN32
+        if (argc == 3 && std::string(argv[2]) == "--reference") {
+            return !(run_dfar_pass(false, stdout) && fflush(stdout) == 0);
+        }
+        const bool ok = test_dfar(argv[0]);
+        printf("dfar: %s\n", ok ? "PASS" : "FAIL");
+        return !ok;
+#else
+        fprintf(stderr, "dfar: requires POSIX process spawning\n");
+        return 1;
+#endif
+    }
     if (argc > 1 && std::string(argv[1]) == "fallback") {
         const bool ok = test_relative_attention_fallback();
         printf("relative attention scheduler fallback: %s\n", ok ? "PASS" : "FAIL");

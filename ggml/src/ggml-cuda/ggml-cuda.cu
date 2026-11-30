@@ -6448,6 +6448,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         for (cudaGraphExec_t instance : graph->instances) {
             CUDA_CHECK(cudaGraphLaunch(instance, cuda_ctx->stream()));
         }
+#ifdef GGML_USE_HIP
+        if (ggml_cuda_graph_debug_enabled()) {
+            GGML_LOG_DEBUG("HIP graph replay\n");
+        }
+#endif
 #else
         GGML_UNUSED(graph_key);
         graph_evaluated_or_captured = true;

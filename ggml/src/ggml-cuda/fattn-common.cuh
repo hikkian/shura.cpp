@@ -43,6 +43,45 @@ static inline bool ggml_cuda_fattn_has_rel(const ggml_tensor * dst) {
     return dst->op == GGML_OP_FLASH_ATTN_EXT_REL;
 }
 
+#ifdef GGML_USE_HIP
+constexpr int FATTN_VEC_DFAR_TILE  = 128;
+constexpr int FATTN_VEC_DFAR_FAR   = 1;
+constexpr int FATTN_VEC_DFAR_OPEN  = 2;
+constexpr int FATTN_VEC_DFAR_WAVES = 4;
+
+static __global__ void flash_attn_vec_prepare_dfar(const char * mask, int64_t nb31, int64_t nb33, int mask_streams,
+                                                   fattn_rel_t rel, int n_tiles, int * flags) {
+    const int tile = blockIdx.x*FATTN_VEC_DFAR_WAVES + threadIdx.y;
+    if (tile >= n_tiles) {
+        return;
+    }
+    const int q = blockIdx.y;
+    const int seq = blockIdx.z;
+    const int64_t row = int64_t(seq)*rel.n_q + q;
+    const int key0 = tile*FATTN_VEC_DFAR_TILE;
+    const int pq = rel.pos_q[row];
+    const int * pos_k = rel.pos_k + int64_t(seq % rel.pos_k_streams)*rel.n_kv + key0;
+    const uint16_t * mask_row = (const uint16_t *) (mask + int64_t(seq % mask_streams)*nb33 + int64_t(q)*nb31) + key0;
+
+    constexpr int wave_size = ggml_cuda_get_physical_warp_size();
+    bool near = false;
+    bool masked = false;
+#pragma unroll
+    for (int i = 0; i < FATTN_VEC_DFAR_TILE; i += wave_size) {
+        const int k = i + threadIdx.x;
+        const int pk = pos_k[k];
+        // Match the row selection in fattn_rel_bias.
+        near |= pk >= 0 && pq >= pk && uint32_t(pq) - uint32_t(pk) < uint32_t(rel.extent);
+        masked |= mask_row[k] != 0x0000;
+    }
+    const bool far = !warp_reduce_any<wave_size>(near);
+    const bool open = !warp_reduce_any<wave_size>(masked);
+    if (threadIdx.x == 0) {
+        flags[row*n_tiles + tile] = (far ? FATTN_VEC_DFAR_FAR : 0) | (open ? FATTN_VEC_DFAR_OPEN : 0);
+    }
+}
+#endif // GGML_USE_HIP
+
 typedef void (* fattn_kernel_t)(
         const char * __restrict__ Q,
         const char * __restrict__ K,
@@ -1129,7 +1168,8 @@ template <int DV, int ncols1, int ncols2>
 void launch_fattn(
     ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_kernel_t fattn_kernel, const int nwarps, const size_t nbytes_shared,
     const int nbatch_fa, const bool need_f16_K, const bool need_f16_V, const bool stream_k, const bool use_sparse,
-    const int warp_size = WARP_SIZE, const bool async_kv_preload = false, const bool allow_mask_scan = true
+    const int warp_size = WARP_SIZE, const bool async_kv_preload = false, const bool allow_mask_scan = true,
+    const fattn_kernel_t fattn_kernel_dfar = nullptr
 ) {
     constexpr int ncols = ncols1 * ncols2;
 
@@ -1294,6 +1334,7 @@ void launch_fattn(
 
     const dim3 block_dim(warp_size, nwarps, 1);
     int max_blocks_per_sm = 1; // Max. number of active blocks limited by occupancy.
+    // Keep the full kernel's split and reduction order for DFAR.
     CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_sm, fattn_kernel, block_dim.x * block_dim.y * block_dim.z, nbytes_shared));
     GGML_ASSERT(max_blocks_per_sm > 0);
     int parallel_blocks = max_blocks_per_sm;
@@ -1422,15 +1463,34 @@ void launch_fattn(
         GGML_ASSERT(!kv_rows && !use_sparse);
     }
 
+    const int * kv_rows_data = kv_rows ? (const int *) kv_rows->data : nullptr;
+#ifdef GGML_USE_HIP
+    // Record the producer and consumer on the same stream. The stream pool retains the backing memory for replay.
+    ggml_cuda_pool_alloc<int> dfar_flags(pool);
+    if (fattn_kernel_dfar) {
+        GGML_ASSERT(rel.table && mask && !kv_rows && !use_sparse && n_kv == rel.n_kv && n_kv % FATTN_VEC_DFAR_TILE == 0);
+        const int n_tiles = rel.n_kv/FATTN_VEC_DFAR_TILE;
+        dfar_flags.alloc(size_t(n_tiles)*rel.n_q*Q->ne[3]);
+        const dim3 prep_grid((n_tiles + FATTN_VEC_DFAR_WAVES - 1)/FATTN_VEC_DFAR_WAVES, rel.n_q, Q->ne[3]);
+        const dim3 prep_block(warp_size, FATTN_VEC_DFAR_WAVES);
+        const ggml_cuda_kernel_launch_params prep_params(prep_grid, prep_block, 0, main_stream);
+        ggml_cuda_kernel_launch(flash_attn_vec_prepare_dfar, prep_params,
+            (const char *) mask->data, int64_t(mask->nb[1]), int64_t(mask->nb[3]), int(mask->ne[3]), rel, n_tiles, dfar_flags.ptr);
+        CUDA_CHECK(cudaGetLastError());
+        // Packed relative VEC cannot use KV row indirection. Its DFAR specialization uses that argument for tile flags.
+        kv_rows_data = dfar_flags.ptr;
+    }
+#endif // GGML_USE_HIP
+
     ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num, block_dim, nbytes_shared, main_stream);
-    ggml_cuda_kernel_launch(fattn_kernel, launch_params,
+    ggml_cuda_kernel_launch(fattn_kernel_dfar ? fattn_kernel_dfar : fattn_kernel, launch_params,
         (const char *) Q->data,
         K_data,
         V_data,
         mask ? ((const char *) mask->data) : nullptr,
         sinks ? ((const char *) sinks->data) : nullptr,
         KV_max.ptr,
-        kv_rows ? (const int *) kv_rows->data : nullptr,
+        kv_rows_data,
         !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, dst_tmp_meta.ptr,
         scale, max_bias, m0, m1, n_head_log2, logit_softcap,
         Q->ne[0], ne01,     Q->ne[2], Q->ne[3], Q->nb[1], Q->nb[2], Q->nb[3],

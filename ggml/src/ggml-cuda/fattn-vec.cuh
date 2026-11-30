@@ -1,6 +1,8 @@
 #include "common.cuh"
 #include "fattn-common.cuh"
 
+#include <type_traits>
+
 #ifndef GQA_UNR
 #define GQA_UNR 2 // unroll count of the key loop in the GQA-packed kernel
 #endif
@@ -36,7 +38,7 @@ static constexpr bool fattn_vec_rel_gqa_type(ggml_type type) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wpass-failed"
 #endif // __clang__
-template<int D, int ncols, int ncols2, ggml_type type_K, ggml_type type_V, bool use_logit_softcap> // D == head size; ncols2 > 1: GQA-packed, columns are the Q heads of one KV head
+template<int D, int ncols, int ncols2, ggml_type type_K, ggml_type type_V, bool use_logit_softcap, bool use_dfar = false> // D == head size; ncols2 > 1: GQA-packed, columns are the Q heads of one KV head
 __launch_bounds__(ggml_cuda_fattn_vec_get_nthreads_device(), 1)
 static __global__ void flash_attn_ext_vec(
         const char * Q_ptr,
@@ -330,6 +332,22 @@ static __global__ void flash_attn_ext_vec(
 #endif // V_DOT2_F32_F16_AVAILABLE
     }
 
+    float far_bias[ncols];
+#ifdef GGML_USE_HIP
+    const int * tile_flags = nullptr;
+    if constexpr (use_dfar) {
+        static_assert(D == 128 && ncols == 3 && ncols2 == 3 && !use_logit_softcap && nthreads == FATTN_VEC_DFAR_TILE);
+        const int64_t row = int64_t(sequence)*rel.n_q + ic0;
+        tile_flags = KV_rows_ptr + row*(ne11/nthreads);
+        const int64_t head_stride = int64_t(rel.extent) + 1;
+        const float * far_row = rel.table + int64_t(sequence)*rel.nb_s + int64_t(ic0)*rel.nb_q + head*head_stride + rel.extent;
+#pragma unroll
+        for (int j = 0; j < ncols; ++j) {
+            far_bias[j] = far_row[j*head_stride];
+        }
+    }
+#endif // GGML_USE_HIP
+
     const int k_VKQ_max = KV_max ? KV_max[sequence*gridDim.x + blockIdx.x] : ne11;
     for (int k_VKQ_0 = blockIdx.y*nthreads; k_VKQ_0 < k_VKQ_max; k_VKQ_0 += gridDim.y*nthreads) {
         const char * K_tile = K + int64_t(k_VKQ_0)*nb11;
@@ -344,117 +362,149 @@ static __global__ void flash_attn_ext_vec(
             KQ_max_new[j] = KQ_max[j];
         }
 
-        // the unroll counts are constexpr variables: nvcc does not expand macros inside #pragma unroll (CUDA build of shura.cpp 1.0)
-        constexpr int unroll_KQ = ncols2 > 1 ? GQA_UNR : 16;
+        const auto score_tile = [&](auto far_tag, auto open_tag)
+#ifdef GGML_USE_HIP
+            __attribute__((always_inline))
+#endif
+        {
+            constexpr bool far = decltype(far_tag)::value;
+            constexpr bool open = decltype(open_tag)::value;
+            // the unroll counts are constexpr variables: nvcc does not expand macros inside #pragma unroll (CUDA build of shura.cpp 1.0)
+            constexpr int unroll_KQ = ncols2 > 1 ? GQA_UNR : 16;
 #pragma unroll unroll_KQ
-        for (int i_KQ_0 = 0; i_KQ_0 < nthreads_KQ; ++i_KQ_0) {
-            const int i_KQ = threadIdx.y*WARP_SIZE + (nthreads_KQ == WARP_SIZE ? 0 : (threadIdx.x & ~(nthreads_KQ-1))) + i_KQ_0;
+            for (int i_KQ_0 = 0; i_KQ_0 < nthreads_KQ; ++i_KQ_0) {
+                const int i_KQ = threadIdx.y*WARP_SIZE + (nthreads_KQ == WARP_SIZE ? 0 : (threadIdx.x & ~(nthreads_KQ-1))) + i_KQ_0;
 
-            constexpr bool K_f16_packed = ncols2 == 3 && type_K == GGML_TYPE_F16;
-            float KQ_f16[ncols] = {};
-            if constexpr (K_f16_packed) {
-                vec_dot_fattn_vec_KQ_f16_packed<D, nthreads_KQ>(K_tile + i_KQ*nb11, Q_reg, KQ_f16);
-            }
-
-            int   K_blk_i32[K_blk ? QI8_1 : 1];
-            float K_blk_d = 0.0f;
-            if constexpr (K_blk && type_K == GGML_TYPE_Q8_0) {
-                const block_q8_0 * K_b = ((const block_q8_0 *) (K_tile + i_KQ*nb11)) + (threadIdx.x % nthreads_KQ);
-#pragma unroll
-                for (int m = 0; m < int(QI8_1); ++m) {
-                    if (GQA_ABL & 1) { K_blk_i32[m] = m ^ int(threadIdx.x); } else
-                    ggml_cuda_memcpy_1<sizeof(int), 2>(&K_blk_i32[m], K_b->qs + 4*m);
-                }
-                K_blk_d = (GQA_ABL & 1) ? 1.0f : __half2float(K_b->d);
-            } else if constexpr (K_blk && type_K == GGML_TYPE_Q4_0) {
-                // q4_0: qs[i] holds element i (low nibble) and element i+16 (high nibble), so int m gives the elements of
-                // Q ints m (low) and m+4 (high); the -8 offset is applied once per block with the Q sum
-                const block_q4_0 * K_b = ((const block_q4_0 *) (K_tile + i_KQ*nb11)) + (threadIdx.x % nthreads_KQ);
-#pragma unroll
-                for (int m = 0; m < int(QI4_0); ++m) {
-                    int v;
-                    ggml_cuda_memcpy_1<sizeof(int), 2>(&v, K_b->qs + 4*m);
-                    K_blk_i32[m]         =  v       & 0x0F0F0F0F;
-                    K_blk_i32[m + QI4_0] = (v >> 4) & 0x0F0F0F0F;
-                }
-                K_blk_d = __half2float(K_b->d);
-            } else if constexpr (K_blk && type_K == GGML_TYPE_Q5_0) {
-                // q5_0: as q4_0, plus the fifth bit of element i from qh bit i; offset -16
-                const block_q5_0 * K_b = ((const block_q5_0 *) (K_tile + i_KQ*nb11)) + (threadIdx.x % nthreads_KQ);
-                uint32_t qh;
-                ggml_cuda_memcpy_1<sizeof(int), 2>(&qh, K_b->qh);
-#pragma unroll
-                for (int m = 0; m < int(QI5_0); ++m) {
-                    int v;
-                    ggml_cuda_memcpy_1<sizeof(int), 2>(&v, K_b->qs + 4*m);
-                    int lo = v & 0x0F0F0F0F;
-                    int hi = (v >> 4) & 0x0F0F0F0F;
-                    const uint32_t bl = qh >> (4*m);
-                    const uint32_t bh = qh >> (4*m + 16);
-                    lo |= ((bl << 4) & 0x00000010) | ((bl << 11) & 0x00001000) | ((bl << 18) & 0x00100000) | ((bl << 25) & 0x10000000);
-                    hi |= ((bh << 4) & 0x00000010) | ((bh << 11) & 0x00001000) | ((bh << 18) & 0x00100000) | ((bh << 25) & 0x10000000);
-                    K_blk_i32[m]         = lo;
-                    K_blk_i32[m + QI5_0] = hi;
-                }
-                K_blk_d = __half2float(K_b->d);
-            }
-
-#pragma unroll
-            for (int j = 0; j < ncols; ++j) {
-                float sum;
+                constexpr bool K_f16_packed = ncols2 == 3 && type_K == GGML_TYPE_F16;
+                float KQ_f16[ncols] = {};
                 if constexpr (K_f16_packed) {
-                    sum = KQ_f16[j];
-                } else if constexpr (K_blk) {
-                    int4 qa, qb;
-                    float2 qds;
-                    if constexpr (K_blk_regs) {
-                        qa = make_int4(Q_i32[j][0], Q_i32[j][1], Q_i32[j][2], Q_i32[j][3]);
-                        qb = make_int4(Q_i32[j][4], Q_i32[j][5], Q_i32[j][6], Q_i32[j][7]);
-                        qds = Q_ds[j][0];
-                    } else {
-                        const int lane_KQ = threadIdx.x % nthreads_KQ;
-                        const int4 * q4 = (const int4 *) &Q_sh_i32[j][lane_KQ*QI8_1];
-                        qa = q4[0];
-                        qb = q4[1];
-                        qds = Q_sh_ds[j][lane_KQ];
+                    vec_dot_fattn_vec_KQ_f16_packed<D, nthreads_KQ>(K_tile + i_KQ*nb11, Q_reg, KQ_f16);
+                }
+
+                int   K_blk_i32[K_blk ? QI8_1 : 1];
+                float K_blk_d = 0.0f;
+                if constexpr (K_blk && type_K == GGML_TYPE_Q8_0) {
+                    const block_q8_0 * K_b = ((const block_q8_0 *) (K_tile + i_KQ*nb11)) + (threadIdx.x % nthreads_KQ);
+#pragma unroll
+                    for (int m = 0; m < int(QI8_1); ++m) {
+                        if (GQA_ABL & 1) { K_blk_i32[m] = m ^ int(threadIdx.x); } else
+                        ggml_cuda_memcpy_1<sizeof(int), 2>(&K_blk_i32[m], K_b->qs + 4*m);
                     }
-                    int sumi = ggml_cuda_dp4a(K_blk_i32[0], qa.x, 0);
-                    sumi = ggml_cuda_dp4a(K_blk_i32[1], qa.y, sumi);
-                    sumi = ggml_cuda_dp4a(K_blk_i32[2], qa.z, sumi);
-                    sumi = ggml_cuda_dp4a(K_blk_i32[3], qa.w, sumi);
-                    sumi = ggml_cuda_dp4a(K_blk_i32[4], qb.x, sumi);
-                    sumi = ggml_cuda_dp4a(K_blk_i32[5], qb.y, sumi);
-                    sumi = ggml_cuda_dp4a(K_blk_i32[6], qb.z, sumi);
-                    sumi = ggml_cuda_dp4a(K_blk_i32[7], qb.w, sumi);
-                    if constexpr (type_K == GGML_TYPE_Q4_0) {
-                        sum = K_blk_d * (qds.x * float(sumi) - 8.0f * qds.y);
-                    } else if constexpr (type_K == GGML_TYPE_Q5_0) {
-                        sum = K_blk_d * (qds.x * float(sumi) - 16.0f * qds.y);
-                    } else {
-                        sum = K_blk_d * qds.x * float(sumi);
+                    K_blk_d = (GQA_ABL & 1) ? 1.0f : __half2float(K_b->d);
+                } else if constexpr (K_blk && type_K == GGML_TYPE_Q4_0) {
+                    // q4_0: qs[i] holds element i (low nibble) and element i+16 (high nibble), so int m gives the elements of
+                    // Q ints m (low) and m+4 (high); the -8 offset is applied once per block with the Q sum
+                    const block_q4_0 * K_b = ((const block_q4_0 *) (K_tile + i_KQ*nb11)) + (threadIdx.x % nthreads_KQ);
+#pragma unroll
+                    for (int m = 0; m < int(QI4_0); ++m) {
+                        int v;
+                        ggml_cuda_memcpy_1<sizeof(int), 2>(&v, K_b->qs + 4*m);
+                        K_blk_i32[m]         =  v       & 0x0F0F0F0F;
+                        K_blk_i32[m + QI4_0] = (v >> 4) & 0x0F0F0F0F;
                     }
-                } else {
-                    sum = vec_dot_KQ(K_tile + i_KQ*nb11, Q_reg[j], Q_i32[j], Q_ds[j]);
+                    K_blk_d = __half2float(K_b->d);
+                } else if constexpr (K_blk && type_K == GGML_TYPE_Q5_0) {
+                    // q5_0: as q4_0, plus the fifth bit of element i from qh bit i; offset -16
+                    const block_q5_0 * K_b = ((const block_q5_0 *) (K_tile + i_KQ*nb11)) + (threadIdx.x % nthreads_KQ);
+                    uint32_t qh;
+                    ggml_cuda_memcpy_1<sizeof(int), 2>(&qh, K_b->qh);
+#pragma unroll
+                    for (int m = 0; m < int(QI5_0); ++m) {
+                        int v;
+                        ggml_cuda_memcpy_1<sizeof(int), 2>(&v, K_b->qs + 4*m);
+                        int lo = v & 0x0F0F0F0F;
+                        int hi = (v >> 4) & 0x0F0F0F0F;
+                        const uint32_t bl = qh >> (4*m);
+                        const uint32_t bh = qh >> (4*m + 16);
+                        lo |= ((bl << 4) & 0x00000010) | ((bl << 11) & 0x00001000) | ((bl << 18) & 0x00100000) | ((bl << 25) & 0x10000000);
+                        hi |= ((bh << 4) & 0x00000010) | ((bh << 11) & 0x00001000) | ((bh << 18) & 0x00100000) | ((bh << 25) & 0x10000000);
+                        K_blk_i32[m]         = lo;
+                        K_blk_i32[m + QI5_0] = hi;
+                    }
+                    K_blk_d = __half2float(K_b->d);
                 }
-                if (!(GQA_ABL & 8)) sum = warp_reduce_sum<nthreads_KQ>(sum);
 
-                if (use_logit_softcap) {
-                    sum = logit_softcap*tanhf(sum);
-                }
+#pragma unroll
+                for (int j = 0; j < ncols; ++j) {
+                    float sum;
+                    if constexpr (K_f16_packed) {
+                        sum = KQ_f16[j];
+                    } else if constexpr (K_blk) {
+                        int4 qa, qb;
+                        float2 qds;
+                        if constexpr (K_blk_regs) {
+                            qa = make_int4(Q_i32[j][0], Q_i32[j][1], Q_i32[j][2], Q_i32[j][3]);
+                            qb = make_int4(Q_i32[j][4], Q_i32[j][5], Q_i32[j][6], Q_i32[j][7]);
+                            qds = Q_ds[j][0];
+                        } else {
+                            const int lane_KQ = threadIdx.x % nthreads_KQ;
+                            const int4 * q4 = (const int4 *) &Q_sh_i32[j][lane_KQ*QI8_1];
+                            qa = q4[0];
+                            qb = q4[1];
+                            qds = Q_sh_ds[j][lane_KQ];
+                        }
+                        int sumi = ggml_cuda_dp4a(K_blk_i32[0], qa.x, 0);
+                        sumi = ggml_cuda_dp4a(K_blk_i32[1], qa.y, sumi);
+                        sumi = ggml_cuda_dp4a(K_blk_i32[2], qa.z, sumi);
+                        sumi = ggml_cuda_dp4a(K_blk_i32[3], qa.w, sumi);
+                        sumi = ggml_cuda_dp4a(K_blk_i32[4], qb.x, sumi);
+                        sumi = ggml_cuda_dp4a(K_blk_i32[5], qb.y, sumi);
+                        sumi = ggml_cuda_dp4a(K_blk_i32[6], qb.z, sumi);
+                        sumi = ggml_cuda_dp4a(K_blk_i32[7], qb.w, sumi);
+                        if constexpr (type_K == GGML_TYPE_Q4_0) {
+                            sum = K_blk_d * (qds.x * float(sumi) - 8.0f * qds.y);
+                        } else if constexpr (type_K == GGML_TYPE_Q5_0) {
+                            sum = K_blk_d * (qds.x * float(sumi) - 16.0f * qds.y);
+                        } else {
+                            sum = K_blk_d * qds.x * float(sumi);
+                        }
+                    } else {
+                        sum = vec_dot_KQ(K_tile + i_KQ*nb11, Q_reg[j], Q_i32[j], Q_ds[j]);
+                    }
+                    if (!(GQA_ABL & 8)) sum = warp_reduce_sum<nthreads_KQ>(sum);
 
-                if (mask && (ncols1 == 1 || ic0 + j/ncols2 < int(ne01.z))) {
-                    sum += slope*__half2float(maskh[(j/ncols2)*(nb31/sizeof(half)) + k_VKQ_0 + i_KQ]);
-                }
-                if ((ncols2 == 1 || ncols2 == 3) && rel.table && (ncols1 == 1 || ic0 + j/ncols2 < int(ne01.z))) {
-                    sum += fattn_rel_bias(rel, sequence, head + j%ncols2, ic0 + j/ncols2, k_VKQ_0 + i_KQ);
-                }
+                    if (use_logit_softcap) {
+                        sum = logit_softcap*tanhf(sum);
+                    }
 
-                KQ_max_new[j] = fmaxf(KQ_max_new[j], sum + FATTN_KQ_MAX_OFFSET);
+                    if constexpr (open) {
+                        sum += 0.0f; // Keep the addition for signed zero.
+                    } else if (mask && (ncols1 == 1 || ic0 + j/ncols2 < int(ne01.z))) {
+                        sum += slope*__half2float(maskh[(j/ncols2)*(nb31/sizeof(half)) + k_VKQ_0 + i_KQ]);
+                    }
+                    if constexpr (far) {
+                        sum += far_bias[j];
+                    } else if ((ncols2 == 1 || ncols2 == 3) && rel.table && (ncols1 == 1 || ic0 + j/ncols2 < int(ne01.z))) {
+                        sum += fattn_rel_bias(rel, sequence, head + j%ncols2, ic0 + j/ncols2, k_VKQ_0 + i_KQ);
+                    }
 
-                if ((nthreads_KQ == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_KQ) == uint32_t(i_KQ_0)) {
-                    KQ_reg[j] = sum;
+                    KQ_max_new[j] = fmaxf(KQ_max_new[j], sum + FATTN_KQ_MAX_OFFSET);
+
+                    if ((nthreads_KQ == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_KQ) == uint32_t(i_KQ_0)) {
+                        KQ_reg[j] = sum;
+                    }
                 }
             }
+        };
+
+#ifdef GGML_USE_HIP
+        if constexpr (use_dfar) {
+            const int flags = tile_flags[k_VKQ_0/nthreads];
+            const bool far = flags & FATTN_VEC_DFAR_FAR;
+            const bool open = flags & FATTN_VEC_DFAR_OPEN;
+            if (far && open) {
+                score_tile(std::true_type{}, std::true_type{});
+            } else if (far) {
+                score_tile(std::true_type{}, std::false_type{});
+            } else if (open) {
+                score_tile(std::false_type{}, std::true_type{});
+            } else {
+                score_tile(std::false_type{}, std::false_type{});
+            }
+        } else
+#endif // GGML_USE_HIP
+        {
+            score_tile(std::false_type{}, std::false_type{});
         }
 
 #pragma unroll
@@ -715,8 +765,28 @@ void ggml_cuda_flash_attn_ext_vec_case_impl(ggml_backend_cuda_context & ctx, ggm
     // The mask scan reads whole query tiles and expects one mask per sequence.
     const bool allow_mask_scan = mask && mask->ne[1] >= GGML_PAD(Q->ne[1], cols_per_block) &&
         mask->ne[3] == Q->ne[3] && mask->nb[1] % sizeof(half2) == 0;
+    fattn_kernel_t fattn_kernel_dfar = nullptr;
+#ifdef GGML_USE_HIP
+    if constexpr (D == 128 && cols_per_block == 1 && ncols2 == 3 && type_K == GGML_TYPE_Q5_0 &&
+                  type_V == GGML_TYPE_Q5_0 && !use_logit_softcap) {
+        static const bool dfar_enabled = []() {
+            const char * e = getenv("SHURA_INK_ATTN_DFAR");
+            return !ggml_shura_baseline() && e && strcmp(e, "1") == 0;
+        }();
+        const auto & device = ggml_cuda_info().devices[ctx.device];
+        if (dfar_enabled && cc == GGML_CUDA_CC_GFX1101 && device.warp_size == WARP_SIZE &&
+                ggml_cuda_fattn_has_rel(dst) && mask && dst->src[1]->ne[1] <= INT32_MAX && mask->nb[1] <= INT32_MAX) {
+            fattn_kernel_dfar = flash_attn_ext_vec<D, cols_per_block*ncols2, ncols2, type_K, type_V, use_logit_softcap, true>;
+            static const bool logged = []() {
+                GGML_LOG_INFO("SHURA_INK_ATTN_DFAR=1: using HIP gfx1101 relative GQA VEC dboth\n");
+                return true;
+            }();
+            GGML_UNUSED(logged);
+        }
+    }
+#endif // GGML_USE_HIP
     launch_fattn<D, cols_per_block, ncols2>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, D, need_f16_K, need_f16_V,
-        false, false, WARP_SIZE, false, allow_mask_scan);
+        false, false, WARP_SIZE, false, allow_mask_scan, fattn_kernel_dfar);
 }
 
 
