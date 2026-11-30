@@ -2,6 +2,7 @@
 
 #include "llama-graph.h"
 #include "llama-impl.h"
+#include "llama-kv-vmm.h"
 #include "llama-memory.h"
 #include "llama-model.h"
 
@@ -690,7 +691,7 @@ struct llama_moe_cache::impl {
 
     // SHURA: create the banks and the bindings for the slots of each group (n_slots from layout()), with the device buffers unallocated
     // before the call (at creation, or after release_banks()). A group with 0 slots is off: its layers read the host experts.
-    void apply_layout(const std::vector<int32_t> & n_slots) {
+    void apply_layout(const std::vector<int32_t> & n_slots, bool check_vram = false) {
         GGML_ASSERT(n_slots.size() == groups.size());
         bindings.clear();
         scalar_scales.clear();
@@ -791,6 +792,9 @@ struct llama_moe_cache::impl {
         for (device & d : devices) {
             if (!d.ctx) {
                 continue;
+            }
+            if (check_vram && !llama_kv_vmm_cache_fits(ggml_backend_alloc_ctx_tensors_from_buft_size(d.ctx.get(), d.buft))) {
+                throw std::runtime_error("MoE cache bank would cross the VRAM floor");
             }
             d.buf = llama_memory_bufs::alloc_buf(d.ctx.get(), d.buft, no_alloc, "MoE cache");
             if (!no_alloc) {
@@ -1226,7 +1230,7 @@ struct llama_moe_cache::impl {
             throw std::runtime_error("test hook: forced MoE cache allocation failure");
         }
         try {
-            apply_layout(n_slots);
+            apply_layout(n_slots, !no_alloc && llama_kv_vmm_floor_active());
         } catch (...) {
             release_banks();
             throw;

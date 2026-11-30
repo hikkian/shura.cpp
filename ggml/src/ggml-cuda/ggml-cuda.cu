@@ -1573,13 +1573,9 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_vmm_buffer_type_of(int devic
 // Map the granules that hold the first prefix_bytes[i] of each tensor (all in this buffer); with shrink, unmap the granules no tensor
 // prefix needs any more (the device is synchronized first: a finished graph may still be running). Returns false when the card has no
 // memory for a granule (the mapped part stays usable).
-static bool ggml_backend_cuda_vmm_buffer_set_prefix(ggml_backend_buffer_t buffer, ggml_tensor ** tensors, const size_t * prefix_bytes,
-                                                    int n, bool shrink) {
-    if (buffer == nullptr || buffer->iface.free_buffer != ggml_backend_cuda_vmm_buffer_free_buffer) {
-        return true;   // not a VMM buffer: everything is mapped
-    }
-    auto * ctx = (ggml_backend_cuda_vmm_kv_context *) buffer->context;
-    ggml_cuda_set_device(ctx->device);
+static std::vector<uint8_t> ggml_cuda_vmm_prefix_pages(ggml_backend_buffer_t buffer, ggml_tensor ** tensors,
+                                                      const size_t * prefix_bytes, int n) {
+    const auto * ctx = (const ggml_backend_cuda_vmm_kv_context *) buffer->context;
     std::vector<uint8_t> need(ctx->handles.size(), 0);
     for (int i = 0; i < n; ++i) {
         const size_t off = (const char *) tensors[i]->data - (const char *) ctx->dev_ptr;
@@ -1594,6 +1590,31 @@ static bool ggml_backend_cuda_vmm_buffer_set_prefix(ggml_backend_buffer_t buffer
             need[p] = 1;
         }
     }
+    return need;
+}
+
+static size_t ggml_backend_cuda_vmm_buffer_prefix_growth(ggml_backend_buffer_t buffer, ggml_tensor ** tensors,
+                                                         const size_t * prefix_bytes, int n) {
+    if (buffer == nullptr || buffer->iface.free_buffer != ggml_backend_cuda_vmm_buffer_free_buffer) {
+        return 0;
+    }
+    const auto * ctx = (const ggml_backend_cuda_vmm_kv_context *) buffer->context;
+    const auto need = ggml_cuda_vmm_prefix_pages(buffer, tensors, prefix_bytes, n);
+    size_t pages = 0;
+    for (size_t p = 0; p < need.size(); ++p) {
+        pages += need[p] && ctx->handles[p] == nullptr;
+    }
+    return pages * ctx->gran;
+}
+
+static bool ggml_backend_cuda_vmm_buffer_set_prefix(ggml_backend_buffer_t buffer, ggml_tensor ** tensors, const size_t * prefix_bytes,
+                                                    int n, bool shrink) {
+    if (buffer == nullptr || buffer->iface.free_buffer != ggml_backend_cuda_vmm_buffer_free_buffer) {
+        return true;   // not a VMM buffer: everything is mapped
+    }
+    auto * ctx = (ggml_backend_cuda_vmm_kv_context *) buffer->context;
+    ggml_cuda_set_device(ctx->device);
+    const auto need = ggml_cuda_vmm_prefix_pages(buffer, tensors, prefix_bytes, n);
     bool ok = true;
     for (size_t p = 0; p < need.size(); ++p) {
         if (need[p] && ctx->handles[p] == nullptr && !ctx->map(p)) {
@@ -5305,6 +5326,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_vmm_buffer_set_prefix") == 0) {
         return (void *)ggml_backend_cuda_vmm_buffer_set_prefix;
+    }
+    if (strcmp(name, "ggml_backend_cuda_vmm_buffer_prefix_growth") == 0) {
+        return (void *)ggml_backend_cuda_vmm_buffer_prefix_growth;
     }
     if (strcmp(name, "ggml_backend_cuda_vmm_buffer_rebase") == 0) {
         return (void *)ggml_backend_cuda_vmm_buffer_rebase;

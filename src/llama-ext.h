@@ -9,8 +9,14 @@
 
 #include <cstdint>
 #include <map>
+#include <mutex>
 #include <string>
 #include <vector>
+
+// In VMM mode, placement and the expert cache share this recursive lock across contexts on the card.
+LLAMA_API std::recursive_mutex * llama_kv_vmm_mutex();
+// One governor per process. read_free returns SIZE_MAX when the card cannot be read; reclaim returns true only if the cache shrank.
+LLAMA_API void llama_kv_vmm_set_vram_floor(size_t bytes, size_t (*read_free)(void *), bool (*reclaim)(size_t, void *), void * data);
 
 //
 // llama architecture queries
