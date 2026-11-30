@@ -2613,7 +2613,14 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
         return;
     }
 
-    const bool keep = shura_keep_cells(seq_id, flags); // read once per state write, not per cell
+    const bool full = shura_keep_cells(seq_id, flags); // read once per state write, not per cell
+
+    // SHURA (DRIFT-ROOT): SHURA_CKPT_KEEP_INDEX=1 keeps the cell indices of the window only (4 bytes a cell, no extra cell data).
+    // The restore then puts the window back into the cells of the save and moves the head after it, so the layout, and with it the
+    // order of the attention sums, no longer depends on where the head of the restoring server happened to be. Same stream format
+    // as SHURA_CKPT_KEEP_CELLS. A restore is still not byte for byte a full read (the cells that left the window are not kept).
+    const char * index_env = std::getenv("SHURA_CKPT_KEEP_INDEX");
+    const bool keep = full || shura_keep_cells_for(index_env != nullptr && index_env[0] == '1', seq_id, flags, swa_type, n_seq_max);
     if (keep) {
         io.write(&SHURA_CELLS_MAGIC, sizeof(SHURA_CELLS_MAGIC));
         io.write(&SHURA_CELLS_VERSION, sizeof(SHURA_CELLS_VERSION));
@@ -2640,7 +2647,7 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
             // check the cell is not SWA-masked
             // SHURA (CKPT1): with the cell indices kept, the cells that already left the window go too: a full read still holds them
             // until their cells are reused, and without them the answer differs (1202 tokens, window 1024)
-            if (add_cell && seq_id != -1 && !keep) {
+            if (add_cell && seq_id != -1 && !full) {
                 const bool is_masked = llama_hparams::is_masked_swa(n_swa, swa_type, cells.pos_get(i), cells.seq_pos_max(seq_id));
 
                 add_cell = !is_masked;
