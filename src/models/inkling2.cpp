@@ -10,7 +10,20 @@ namespace {
 
 constexpr unsigned inkling_vulkan_f32 = GGML_VK_F32_MULMAT | GGML_VK_F32_ATTENTION;
 
-void inkling_set_vulkan_precision(ggml_cgraph * graph, ggml_tensor * output) {
+// Only the Vulkan backend reads the F32 flag: without a Vulkan device the graph is not walked at all (it is built at every step).
+bool inkling_uses_vulkan(const llama_model & model) {
+    for (const auto & d : model.devices) {
+        if (d.dev && std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(d.dev)), "Vulkan") == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void inkling_set_vulkan_precision(const llama_model & model, ggml_cgraph * graph, ggml_tensor * output) {
+    if (!inkling_uses_vulkan(model)) {
+        return;
+    }
     const auto mark = [](ggml_tensor * node) {
         if (((inkling_vulkan_f32 & GGML_VK_F32_MULMAT) &&
              (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID)) ||
@@ -1062,7 +1075,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
 void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vector<ggml_tensor *> & blocks) {
     if ((attn_rows || ffn_rows) && n_outputs == 0) {
-        inkling_set_vulkan_precision(gf, nullptr);
+        inkling_set_vulkan_precision(model, gf, nullptr);
         return; // the KV and convolution state writes are already in the graph
     }
 
@@ -1093,7 +1106,7 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
 
     cb(cur, "result_output", -1);
     res->t_logits = cur;
-    inkling_set_vulkan_precision(gf, cur);
+    inkling_set_vulkan_precision(model, gf, cur);
 }
 
 llama_model_inkling2::graph::graph(const llm_graph_params & params) : llm_graph_context(params) {
