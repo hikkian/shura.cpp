@@ -264,7 +264,7 @@ jobs:
       - name: Upload archive, sum and manifest part
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7
         with:
-          name: shura-release-hip
+          name: ci-only-hip           # not part of the release: the released HIP archive is built with ROCm 10.2 (gfx1101) and checked on a card
           path: |
             out/hip/shura-cpp-*.tar.gz
             out/hip/shura-cpp-*.tar.gz.sha256
@@ -278,8 +278,8 @@ jobs:
   attest:
     name: build provenance
     # the Intel archive is new: its failure does not hold back the other four; it joins the draft when it is green
-    if: ${{ !cancelled() && (startsWith(github.ref, 'refs/tags/shura-v') || startsWith(github.ref, 'refs/tags/shura-engine-')) && needs.build.result == 'success' && needs.build-hip.result == 'success' && needs.build-cuda.result == 'success' }}
-    needs: [build, build-hip, build-cuda, build-sycl]
+    if: ${{ !cancelled() && (startsWith(github.ref, 'refs/tags/shura-v') || startsWith(github.ref, 'refs/tags/shura-engine-')) && needs.build.result == 'success' && needs.build-cuda.result == 'success' }}
+    needs: [build, build-cuda, build-sycl]
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     permissions:
@@ -302,7 +302,7 @@ jobs:
   draft-release:
     name: draft release
     if: ${{ !cancelled() && (startsWith(github.ref, 'refs/tags/shura-v') || startsWith(github.ref, 'refs/tags/shura-engine-')) && needs.attest.result == 'success' }}
-    needs: [build, build-hip, build-cuda, build-sycl, attest]
+    needs: [build, build-cuda, build-sycl, attest]
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     permissions:
