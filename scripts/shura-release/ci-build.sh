@@ -61,6 +61,11 @@ if [ "$fam" = sycl ]; then
   curl -fsSL --proto '=https' --tlsv1.2 -A "shura-release-ci/1.0" -o /tmp/dle.sh "$dle"
   sha256sum /tmp/dle.sh | tee "$OUT_DIR/intel-installer.sha256"
   $SUDO bash /tmp/dle.sh -s -a --silent --eula accept && rm -f /tmp/dle.sh
+  # oneDNN is a separate installer (GGML_SYCL_DNN is on by default), the same one the upstream release.yml uses
+  dnn="https://registrationcenter-download.intel.com/akdlm/IRC_NAS/46452a4a-7b7f-49f2-be4c-602a900180bb/intel-onednn-2026.1.0.625_offline.sh"
+  curl -fsSL --proto '=https' --tlsv1.2 -A "shura-release-ci/1.0" -o /tmp/dnn.sh "$dnn"
+  sha256sum /tmp/dnn.sh | tee -a "$OUT_DIR/intel-installer.sha256"
+  $SUDO bash /tmp/dnn.sh -s -a --silent --eula accept && rm -f /tmp/dnn.sh
   ze=1.34.0
   for p in libze1 libze-dev; do
     curl -fsSL --proto '=https' --tlsv1.2 -o "/tmp/$p.deb" "https://github.com/oneapi-src/level-zero/releases/download/v$ze/${p}_$ze%2Bu22.04_amd64.deb"
