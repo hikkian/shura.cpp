@@ -64,7 +64,7 @@ probe = "GGML_CUDA_LOG_ALLOCS"
 
 [[hook]]
 feature = "moe-cache"
-file = "src/llama-moe-cache.cpp"
+file = "src/llama-moe-cache-lru.h"
 probe = "void resize_slots(int32_t n)"
 note = "moe_cache_lru: slots rebuilt, CRF/last use/clocks kept; init() calls it"
 
@@ -77,7 +77,7 @@ note = "the slot computation of upstream's constructor, as a function; device sp
 [[hook]]
 feature = "moe-cache"
 file = "src/llama-moe-cache.cpp"
-probe = "void apply_layout(const std::vector<int32_t> & n_slots)"
+probe = "void apply_layout(const std::vector<int32_t> & n_slots, bool check_vram = false)"
 note = "banks, views, bindings and the snapshot; host slot maps exist for all candidate groups"
 
 [[hook]]
@@ -339,7 +339,7 @@ note = "HIP buffer type: an address range for the whole KV, 2 MiB granules mappe
 [[hook]]
 feature = "kv-vmm"
 file = "src/llama-kv-cache.cpp"
-probe = "bool llama_kv_cache::vmm_ensure(uint32_t n_cells)"
+probe = "bool llama_kv_cache::vmm_ensure(uint32_t n_cells, bool allow_shrink)"
 note = "SHURA_KV_VMM=1: K/V in the VMM buffer (HIP, >= 65536 cells, one stream, V not transposed); mapping in steps of 8192 cells in prepare() for the whole batch, apply(), state_read and the K-shift; reclaim from the expert cache + retries on failure; vmm_shrink_if_empty moves an emptied KV to fresh addresses"
 
 [[hook]]
