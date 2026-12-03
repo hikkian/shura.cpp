@@ -24,6 +24,8 @@ FAMILIES = {
         # no VRAM governor and no GQA kernel on CUDA (card RELBIN1)
         "parts": ["mtp", "moe_cache"],
     },
+    "sycl": {"manifest_family": "SYCL", "gpu_targets": [], "runtime": {"oneapi_min": "2026.0"},   # (config) the runtime is not shipped
+             "parts": ["mtp", "moe_cache"]},
     "vulkan": {"manifest_family": "Vulkan", "gpu_targets": [], "runtime": {"vulkan_min": "1.2"},   # (config)
                "parts": ["mtp", "moe_cache"]},
     "cpu": {"manifest_family": "CPU", "gpu_targets": [], "runtime": {}, "parts": ["mtp", "moe_cache"]},

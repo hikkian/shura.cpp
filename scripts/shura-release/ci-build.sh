@@ -55,6 +55,21 @@ if [ "$fam" = vulkan ]; then
   glslc --version >/dev/null || { echo "glslc from the Vulkan SDK does not run" >&2; exit 1; }
 fi
 
+if [ "$fam" = sycl ]; then
+  # Intel Deep Learning Essentials, the offline installer the upstream release.yml uses (version in the URL), and Level Zero
+  dle="https://registrationcenter-download.intel.com/akdlm/IRC_NAS/aef232d2-aac5-4cd6-bceb-911019bbb6a8/intel-deep-learning-essentials-2026.2.0.640_offline.sh"
+  curl -fsSL --proto '=https' --tlsv1.2 -A "shura-release-ci/1.0" -o /tmp/dle.sh "$dle"
+  sha256sum /tmp/dle.sh | tee "$OUT_DIR/intel-installer.sha256"
+  $SUDO bash /tmp/dle.sh -s -a --silent --eula accept && rm -f /tmp/dle.sh
+  ze=1.34.0
+  for p in libze1 libze-dev; do
+    curl -fsSL --proto '=https' --tlsv1.2 -o "/tmp/$p.deb" "https://github.com/oneapi-src/level-zero/releases/download/v$ze/${p}_$ze%2Bu22.04_amd64.deb"
+  done
+  $SUDO apt-get update -qq && $SUDO apt-get install -y /tmp/libze1.deb /tmp/libze-dev.deb
+  set +u; . /opt/intel/oneapi/setvars.sh >/dev/null || true; set -u
+  command -v icpx >/dev/null || { echo "icpx is missing after installing oneAPI" >&2; exit 1; }
+fi
+
 BUILD_DIR="$SRC/build-$fam"
 BUILD_DIR="$BUILD_DIR" OUT="$OUT_DIR" "$here/build.sh" "$fam"
 

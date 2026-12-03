@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# build.sh <hip|cuda|vulkan|cpu>  - configure and build llama-server (+ backend modules) for one release family.
+# build.sh <hip|cuda|vulkan|sycl|cpu>  - configure and build llama-server (+ backend modules) for one release family.
 # Env: SRC (repo root, default: two levels up), BUILD_DIR (default $SRC/build-<family>), OUT (where built_with.json goes, default BUILD_DIR),
 #      JOBS (default nproc). Nothing is downloaded: the UI is not built (LLAMA_BUILD_UI=OFF, no prebuilt fetch) and no submodules are used.
 # Writes $OUT/built_with.json: commit, cmake flags, compiler, cmake version, runtime versions (what was really used).
 set -euo pipefail
 
 fam="${1:-}"
-case "$fam" in hip|cuda|vulkan|cpu) ;; *) echo "usage: $0 hip|cuda|vulkan|cpu" >&2; exit 2 ;; esac
+case "$fam" in hip|cuda|vulkan|sycl|cpu) ;; *) echo "usage: $0 hip|cuda|vulkan|sycl|cpu" >&2; exit 2 ;; esac
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRC="${SRC:-$(cd "$here/../.." && pwd)}"
@@ -33,6 +33,14 @@ flags=(
   -DLLAMA_OPENSSL=OFF             # no libssl/libcrypto in the archive: the server speaks plain HTTP on a local address
 )
 
+# no path of the build machine in the binaries (assert messages, debug names): sources read as /src, the build folder as /build
+map="-ffile-prefix-map=$BUILD_DIR=/build -ffile-prefix-map=$SRC=/src"
+flags+=("-DCMAKE_C_FLAGS=$map" "-DCMAKE_CXX_FLAGS=$map")
+case "$fam" in
+  hip)  flags+=("-DCMAKE_HIP_FLAGS=$map") ;;
+  cuda) flags+=("-DCMAKE_CUDA_FLAGS=-Xcompiler -ffile-prefix-map=$BUILD_DIR=/build -Xcompiler -ffile-prefix-map=$SRC=/src") ;;
+esac
+
 targets="$(python3 -B "$here/families.py" targets "$fam")"
 case "$fam" in
   hip)
@@ -44,6 +52,9 @@ case "$fam" in
     ;;
   vulkan)
     flags+=(-DGGML_VULKAN=ON)
+    ;;
+  sycl)
+    flags+=(-G Ninja -DGGML_SYCL=ON -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx)
     ;;
   cpu)
     : # shared flags are enough; backends: CPU variants only
@@ -63,12 +74,14 @@ cmake --build "$BUILD_DIR" --config Release -j "$JOBS" --target llama-server $mo
 test -x "$BUILD_DIR/bin/llama-server" || { echo "llama-server was not produced" >&2; exit 1; }
 if [ "$fam" = hip ]   && ! ls "$BUILD_DIR"/bin/libggml-hip.so*  >/dev/null 2>&1; then echo "libggml-hip.so was not produced" >&2; exit 1; fi
 if [ "$fam" = cuda ]  && ! ls "$BUILD_DIR"/bin/libggml-cuda.so* >/dev/null 2>&1; then echo "libggml-cuda.so was not produced" >&2; exit 1; fi
+if [ "$fam" = sycl ] && ! ls "$BUILD_DIR"/bin/libggml-sycl.so* >/dev/null 2>&1; then echo "libggml-sycl.so was not produced" >&2; exit 1; fi
 if [ "$fam" = vulkan ] && ! ls "$BUILD_DIR"/bin/libggml-vulkan.so* >/dev/null 2>&1; then echo "libggml-vulkan.so was not produced" >&2; exit 1; fi
 
 # built_with: what was actually used, written by a tiny python so the JSON is always valid
 cc_ver="$( (c++ --version 2>/dev/null || true) | head -n1)"
 if [ "$fam" = hip ] && command -v hipconfig >/dev/null 2>&1; then cc_ver="$("$(hipconfig -l)/clang" --version | head -n1)"; fi
 if [ "$fam" = cuda ] && command -v nvcc >/dev/null 2>&1; then cc_ver="$cc_ver; $(nvcc --version | tail -n1)"; fi
+if [ "$fam" = sycl ] && command -v icpx >/dev/null 2>&1; then cc_ver="$(icpx --version | head -n1)"; fi
 cm_ver="$(cmake --version | head -n1)"
 glibc="$(ldd --version 2>&1 | head -n1 | grep -oE '[0-9]+\.[0-9]+$' || true)"
 commit="$(git -C "$SRC" rev-parse HEAD 2>/dev/null || echo unknown)"
@@ -76,7 +89,9 @@ rt_rocm=""; rt_cuda=""; rt_vk=""
 [ "$fam" = hip ]    && rt_rocm="$(cat "${ROCM_PATH:-/opt/rocm}/.info/version" 2>/dev/null || echo "${ROCM_VERSION:-unknown}")"
 [ "$fam" = cuda ]   && rt_cuda="$(nvcc --version 2>/dev/null | sed -n 's/.*release \([0-9.]*\),.*/\1/p')"
 [ "$fam" = vulkan ] && rt_vk="$( (glslc --version 2>/dev/null || true) | head -n1)"
-printf '%s\0' "${flags[@]}" | OUT="$OUT" FAM="$fam" COMMIT="$commit" CC_VER="$cc_ver" CM_VER="$cm_ver" GLIBC="$glibc" \
+# built_with goes into the archive: the build machine's folders read as /build and /src there too
+clean=("${flags[@]//$BUILD_DIR//build}"); clean=("${clean[@]//$SRC//src}")
+printf '%s\0' "${clean[@]}" | OUT="$OUT" FAM="$fam" COMMIT="$commit" CC_VER="$cc_ver" CM_VER="$cm_ver" GLIBC="$glibc" \
   RT_ROCM="$rt_rocm" RT_CUDA="$rt_cuda" RT_VK="$rt_vk" python3 -B -c '
 import json, os, sys
 flags = [f for f in sys.stdin.buffer.read().decode().split("\0") if f]

@@ -1,6 +1,6 @@
 # shura.cpp release builds (card RELBIN1). Own workflow: the upstream release.yml is not touched.
 #  - manual run (workflow_dispatch): builds the four families and keeps the archives as workflow artifacts; nothing is published.
-#  - push of a tag shura-v<version>: the same builds, then a DRAFT release (archives, SHA-256 sums, release-manifest.json).
+#  - push of a tag shura-v<version> or shura-engine-<version>: the same builds, then a DRAFT release (archives, SHA-256 sums, release-manifest.json).
 #    The workflow never publishes: a human presses "Publish" after reading the draft.
 # Rules: default permission is contents: read; contents: write only in the job that creates the draft; no secrets (only the automatic
 # github.token); third-party actions pinned by commit SHA; sources are fetched with plain git (no checkout action); the UI is not built
@@ -17,6 +17,7 @@ on:
   push:
     tags:
       - "shura-v*"
+      - "shura-engine-*"
 
 permissions:
   contents: read
@@ -81,7 +82,7 @@ jobs:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          if [ "${GITHUB_REF_TYPE}" = tag ]; then v="${GITHUB_REF_NAME#shura-v}"; else v="${INPUT_VERSION}"; fi
+          if [ "${GITHUB_REF_TYPE}" = tag ]; then v="${GITHUB_REF_NAME#shura-v}"; v="${v#shura-engine-}"; else v="${INPUT_VERSION}"; fi
           [[ "$v" =~ ^[0-9][0-9A-Za-z.+~]*$ ]] || { echo "bad version '$v'"; exit 1; }
           echo "version=$v" >> "$GITHUB_OUTPUT"
 
@@ -99,6 +100,54 @@ jobs:
             out/${{ matrix.family }}/check-report.txt
             out/${{ matrix.family }}/built_with.json
             out/${{ matrix.family }}/apt-versions.txt
+          if-no-files-found: error
+
+  build-sycl:
+    name: build (sycl)
+    runs-on: ubuntu-22.04          # glibc 2.35 is the floor (glibc_min in the manifest comes from the build host)
+    timeout-minutes: 240
+    permissions:
+      contents: read
+    steps:
+      - name: Fetch source (plain git, read-only token)
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git init -q .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}"
+          auth="$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          echo "::add-mask::${auth}"
+          # the header goes through the environment, never through the command line
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}"
+          git fetch --depth=1 origin "${GITHUB_SHA}"
+          git checkout -q --detach FETCH_HEAD
+          git submodule status | grep -q . && { echo "submodules are not expected"; exit 1; } || true
+
+      - name: Version
+        id: ver
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE}" = tag ]; then v="${GITHUB_REF_NAME#shura-v}"; v="${v#shura-engine-}"; else v="${INPUT_VERSION}"; fi
+          [[ "$v" =~ ^[0-9][0-9A-Za-z.+~]*$ ]] || { echo "bad version '$v'"; exit 1; }
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Build, test, package, check
+        run: scripts/shura-release/ci-build.sh "sycl" "${{ steps.ver.outputs.version }}"
+
+      - name: Upload archive, sum and manifest part
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7
+        with:
+          name: shura-release-sycl
+          path: |
+            out/sycl/shura-cpp-*.tar.gz
+            out/sycl/shura-cpp-*.tar.gz.sha256
+            out/sycl/shura-cpp-*.tar.gz.manifest.json
+            out/sycl/check-report.txt
+            out/sycl/built_with.json
+            out/sycl/apt-versions.txt
           if-no-files-found: error
 
   build-cuda:
@@ -142,7 +191,7 @@ jobs:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          if [ "${GITHUB_REF_TYPE}" = tag ]; then v="${GITHUB_REF_NAME#shura-v}"; else v="${INPUT_VERSION}"; fi
+          if [ "${GITHUB_REF_TYPE}" = tag ]; then v="${GITHUB_REF_NAME#shura-v}"; v="${v#shura-engine-}"; else v="${INPUT_VERSION}"; fi
           [[ "$v" =~ ^[0-9][0-9A-Za-z.+~]*$ ]] || { echo "bad version '$v'"; exit 1; }
           echo "version=$v" >> "$GITHUB_OUTPUT"
 
@@ -204,7 +253,7 @@ jobs:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          if [ "${GITHUB_REF_TYPE}" = tag ]; then v="${GITHUB_REF_NAME#shura-v}"; else v="${INPUT_VERSION}"; fi
+          if [ "${GITHUB_REF_TYPE}" = tag ]; then v="${GITHUB_REF_NAME#shura-v}"; v="${v#shura-engine-}"; else v="${INPUT_VERSION}"; fi
           [[ "$v" =~ ^[0-9][0-9A-Za-z.+~]*$ ]] || { echo "bad version '$v'"; exit 1; }
           echo "version=$v" >> "$GITHUB_OUTPUT"
 
@@ -228,8 +277,9 @@ jobs:
 
   attest:
     name: build provenance
-    if: ${{ startsWith(github.ref, 'refs/tags/shura-v') }}
-    needs: [build, build-hip, build-cuda]
+    # the Intel archive is new: its failure does not hold back the other four; it joins the draft when it is green
+    if: ${{ !cancelled() && (startsWith(github.ref, 'refs/tags/shura-v') || startsWith(github.ref, 'refs/tags/shura-engine-')) && needs.build.result == 'success' && needs.build-hip.result == 'success' && needs.build-cuda.result == 'success' }}
+    needs: [build, build-hip, build-cuda, build-sycl]
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     permissions:
@@ -251,8 +301,8 @@ jobs:
 
   draft-release:
     name: draft release
-    if: ${{ startsWith(github.ref, 'refs/tags/shura-v') }}
-    needs: [build, build-hip, build-cuda, attest]
+    if: ${{ !cancelled() && (startsWith(github.ref, 'refs/tags/shura-v') || startsWith(github.ref, 'refs/tags/shura-engine-')) && needs.attest.result == 'success' }}
+    needs: [build, build-hip, build-cuda, build-sycl, attest]
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     permissions:
@@ -327,5 +377,5 @@ jobs:
         run: |
           set -euo pipefail
           gh release create "${GITHUB_REF_NAME}" release/* --repo "${GITHUB_REPOSITORY}" --draft --verify-tag \
-            --title "shura.cpp ${GITHUB_REF_NAME#shura-v} (draft)" \
+            --title "shura.cpp ${GITHUB_REF_NAME#shura-} (draft)" \
             --notes "Draft. Archives, SHA256SUMS and release-manifest.json were built by workflow run ${GITHUB_RUN_ID}. Read check-report.txt in the run artifacts, then publish by hand."

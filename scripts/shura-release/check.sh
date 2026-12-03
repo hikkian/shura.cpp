@@ -7,7 +7,7 @@
 set -uo pipefail
 
 fam="${1:-}"; archive="${2:-}"; report="${3:-/dev/stdout}"
-case "$fam" in hip|cuda|vulkan|cpu) ;; *) echo "usage: $0 hip|cuda|vulkan|cpu archive [report]" >&2; exit 2 ;; esac
+case "$fam" in hip|cuda|vulkan|sycl|cpu) ;; *) echo "usage: $0 hip|cuda|vulkan|sycl|cpu archive [report]" >&2; exit 2 ;; esac
 [ -f "$archive" ] || { echo "no archive $archive" >&2; exit 2; }
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -43,7 +43,7 @@ done
 if ls "$dir"/licenses/* >/dev/null 2>&1; then ok "has licenses/"; else bad "licenses/ empty"; fi
 if ls "$dir"/libggml-base.so* >/dev/null 2>&1; then ok "has libggml-base"; else bad "no libggml-base.so"; fi
 case "$fam" in
-  hip) pat='libggml-hip.so*' ;; cuda) pat='libggml-cuda.so*' ;; vulkan) pat='libggml-vulkan.so*' ;; cpu) pat='libggml-cpu-*.so*' ;;
+  hip) pat='libggml-hip.so*' ;; cuda) pat='libggml-cuda.so*' ;; sycl) pat='libggml-sycl.so*' ;; vulkan) pat='libggml-vulkan.so*' ;; cpu) pat='libggml-cpu-*.so*' ;;
 esac
 # shellcheck disable=SC2086
 if ls "$dir"/$pat >/dev/null 2>&1; then ok "has backend module $pat"; else bad "no $pat"; fi
@@ -53,6 +53,12 @@ if [ "$fam" != cpu ]; then
 fi
 if [ "$fam" = cpu ]; then n="$(find "$dir" -maxdepth 1 -name "libggml-cpu-*.so" | wc -l)"; if [ "$n" -ge 3 ]; then ok "CPU instruction-set variants: $n"; else bad "only $n CPU variants (GGML_CPU_ALL_VARIANTS lost?)"; fi; fi
 if grep -q 'GGML_NATIVE=OFF' "$dir/BUILD-INFO.json" 2>/dev/null; then ok "BUILD-INFO: GGML_NATIVE=OFF"; else bad "BUILD-INFO lacks GGML_NATIVE=OFF"; fi
+
+# 2b. privacy: no home folder of the build machine anywhere in the files (the NVIDIA libraries are shipped unmodified: not ours)
+leaks="$(find "$dir" -type f ! -name 'libcud*' ! -name 'libcublas*' -exec cat {} + | strings -a | grep -c '/home/' || true)"
+if [ "$leaks" = 0 ]; then ok "privacy: 0 strings with /home/"; else
+  bad "privacy: $leaks strings with /home/: $(find "$dir" -type f ! -name 'libcud*' ! -name 'libcublas*' -exec cat {} + | strings -a | grep -m3 -o '/home/[^ :"]\{0,80\}' | tr '\n' ' ')"; fi
+if [ "$fam" = sycl ]; then say "NOTE  sycl: the oneAPI runtime is not shipped; --version needs it on LD_LIBRARY_PATH (setvars.sh)"; fi
 
 # 3. the binary runs: --version and --list-devices (no GPU: must not crash; a non-zero code is reported, a signal is a FAIL)
 export LD_LIBRARY_PATH="$dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
