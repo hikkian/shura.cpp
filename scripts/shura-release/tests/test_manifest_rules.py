@@ -44,6 +44,15 @@ class ManifestRules(unittest.TestCase):
     def test_url_template_ok(self):
         self.assertEqual(probs(self.mk(), "url"), [])
 
+    def test_url_under_the_engine_tag_ok(self):
+        m = self.mk(); m["releases"][0]["assets"][0]["url"] = mf.RELEASE_BASES[1].format(version="1.0.0") + "/" + NAME
+        self.assertEqual(probs(m, "url"), [])
+
+    def test_url_under_another_tag_refused(self):
+        m = self.mk()
+        m["releases"][0]["assets"][0]["url"] = "https://github.com/hikkian/shura.cpp/releases/download/shura-x1.0.0/" + NAME
+        self.assertTrue(probs(m, "url must be exactly"))
+
     def test_missing_openssl_off(self):
         m = self.mk(); m["releases"][0]["built_with"]["cmake_flags"] = ["-DGGML_NATIVE=OFF"]
         self.assertTrue(probs(m, "LLAMA_OPENSSL=OFF"))

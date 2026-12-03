@@ -21,6 +21,8 @@ NAME = re.compile(r"^shura-cpp-(?P<version>\d[0-9A-Za-z.+~]*)-(?P<family>hip|cud
 GLIBC_CEILING = (2, 35)
 REPO = "hikkian/shura.cpp"
 RELEASE_BASE = "https://github.com/hikkian/shura.cpp/releases/download/shura-v{version}"
+# the workflow releases on both tag forms (shura-v<version>, shura-engine-<version>): an asset lives under the tag it was built from
+RELEASE_BASES = (RELEASE_BASE, "https://github.com/hikkian/shura.cpp/releases/download/shura-engine-{version}")
 SHA = re.compile(r"^[0-9a-f]{64}$")
 MANIFEST_FAMILIES = {"HIP": "hip", "CUDA": "cuda", "Vulkan": "vulkan", "SYCL": "sycl", "CPU": "cpu"}
 RUNTIME_BASE = {"HIP": "rocm", "CUDA": "nvidia_driver", "Vulkan": "vulkan", "SYCL": "oneapi", "CPU": None}
@@ -159,9 +161,9 @@ def check(manifest, directory=None):
                 bad.append(f"{w}: asset name {n!r} does not follow the contract"); continue
             if (m["version"], m["family"], m["arch"]) != (r["version"], key, arch):
                 bad.append(f"{w}: asset name {n} disagrees with version/family/arch of the release")
-            want_url = RELEASE_BASE.format(version=r["version"]) + "/" + n
-            if a.get("url") != want_url:
-                bad.append(f"{w}: {n}: url must be exactly {want_url}, got {a.get('url')!r}")
+            want = [b.format(version=r["version"]) + "/" + n for b in RELEASE_BASES]
+            if a.get("url") not in want:
+                bad.append(f"{w}: {n}: url must be exactly one of {want}, got {a.get('url')!r}")
             if not (isinstance(a.get("sha256"), str) and SHA.match(a["sha256"])):
                 bad.append(f"{w}: {n}: sha256 must be 64 lowercase hex")
             if "size" in a and not (isinstance(a["size"], int) and a["size"] > 0):
