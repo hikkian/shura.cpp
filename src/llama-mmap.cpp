@@ -1,4 +1,5 @@
 #include "llama-mmap.h"
+#include "llama-ple-window.h"
 
 #include "llama-impl.h"
 
@@ -9,6 +10,8 @@
 #include <stdexcept>
 #include <cerrno>
 #include <algorithm>
+#include <mutex>
+#include <limits>
 
 #ifdef __has_include
     #if __has_include(<unistd.h>)
@@ -701,9 +704,68 @@ static llama_mmap::ranges ranges_complement(llama_mmap::ranges ranges, size_t li
 }
 #endif
 
+#if defined(__linux__) && defined(_POSIX_MAPPED_FILES)
+struct ple_mapping {
+    int fd;
+    llama_ple_window window;
+    ple_mapping(void * addr, size_t size, int fd, size_t portions, size_t cap) :
+        fd(fd), window(addr, size, fd, portions, cap) {}
+};
+
+struct ple_registry {
+    std::mutex mutex;
+    std::vector<ple_mapping *> mappings;
+    llama_ple_window_stats finished;
+};
+
+static ple_registry & ple_registry_get() {
+    static ple_registry registry;
+    return registry;
+}
+
+static bool ple_window_enabled() {
+    static const bool enabled = [] { const char * value = std::getenv("SHURA_PLE_WINDOW"); return value && std::strcmp(value, "1") == 0; }();
+    return enabled;
+}
+
+static size_t ple_setting(const char * name, size_t fallback, size_t maximum) {
+    const char * value = std::getenv(name);
+    if (!value || *value < '0' || *value > '9') { return fallback; }
+    errno = 0;
+    char * end = nullptr;
+    const unsigned long long n = std::strtoull(value, &end, 10);
+    if (errno || *end || n == 0 || n > maximum) { return fallback; }
+    return (size_t) n;
+}
+
+static void ple_add_stats(llama_ple_window_stats & dst, const llama_ple_window_stats & src) {
+    dst.portions += src.portions;
+    dst.bytes_released += src.bytes_released;
+    dst.release_calls += src.release_calls;
+    dst.errors += src.errors;
+    if (src.last_errno) { dst.last_errno = src.last_errno; }
+}
+#endif
+
+llama_ple_window_stats llama_ple_window_get_stats() {
+    llama_ple_window_stats result;
+#if defined(__linux__) && defined(_POSIX_MAPPED_FILES)
+    if (ple_window_enabled()) {
+        auto & registry = ple_registry_get();
+        std::lock_guard<std::mutex> lock(registry.mutex);
+        result = registry.finished;
+        for (const auto * mapping : registry.mappings) { ple_add_stats(result, mapping->window.stats()); }
+    }
+#endif
+    return result;
+}
+
 struct llama_mmap::impl {
 #ifdef _POSIX_MAPPED_FILES
     std::vector<std::pair<size_t, size_t>> mapped_fragments;
+#if defined(__linux__)
+    std::unique_ptr<ple_mapping> ple;
+#endif
 
     impl(struct llama_file * file, size_t prefetch, bool numa, const llama_mmap::ranges & lazy_ranges) {
         size = file->size();
@@ -752,6 +814,22 @@ struct llama_mmap::impl {
         }
 
         mapped_fragments.emplace_back(0, file->size());
+#if defined(__linux__)
+        if (!lazy_ranges.empty() && ple_window_enabled()) {
+            // The loader closes its file after mapping, so keep a descriptor for fadvise.
+            const int copy = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+            if (copy < 0) {
+                LLAMA_LOG_WARN("ple window: descriptor duplication failed: %s\n", strerror(errno));
+            } else {
+                const size_t portions = ple_setting("SHURA_PLE_WINDOW_PORTIONS", 8, 65536);
+                const size_t mib = ple_setting("SHURA_PLE_WINDOW_MIB", 256, std::numeric_limits<size_t>::max() / (1024 * 1024));
+                ple.reset(new ple_mapping(addr, size, copy, portions, mib * 1024 * 1024));
+                auto & registry = ple_registry_get();
+                std::lock_guard<std::mutex> lock(registry.mutex);
+                registry.mappings.push_back(ple.get());
+            }
+        }
+#endif
     }
 
     static void align_range(size_t * first, size_t * last, size_t page_size) {
@@ -803,6 +881,24 @@ struct llama_mmap::impl {
     }
 
     ~impl() {
+#if defined(__linux__)
+        if (ple) {
+            auto & registry = ple_registry_get();
+            llama_ple_window_stats stats;
+            {
+                std::lock_guard<std::mutex> lock(registry.mutex);
+                stats = ple->window.stats();
+                ple_add_stats(registry.finished, stats);
+                registry.mappings.erase(std::remove(registry.mappings.begin(), registry.mappings.end(), ple.get()), registry.mappings.end());
+            }
+            if (stats.portions) {
+                LLAMA_LOG_INFO("ple window: portions=%llu bytes_released=%llu release_calls=%llu errors=%llu last_errno=%d\n",
+                        (unsigned long long) stats.portions, (unsigned long long) stats.bytes_released,
+                        (unsigned long long) stats.release_calls, (unsigned long long) stats.errors, stats.last_errno);
+            }
+            close(ple->fd);
+        }
+#endif
         for (const auto & frag : mapped_fragments) {
             if (munmap((char *) addr + frag.first, frag.second - frag.first)) {
                 LLAMA_LOG_WARN("warning: munmap failed: %s\n", strerror(errno));
@@ -1060,7 +1156,7 @@ const bool llama_mlock::SUPPORTED = true;
 const bool llama_mlock::SUPPORTED = false;
 #endif
 
-void llama_prefetch(llama_memory_ranges mr) {
+void llama_prefetch(llama_memory_ranges mr, size_t ple_tokens) {
 #if defined(__linux__) || defined(__APPLE__) || (defined(_WIN32) && _WIN32_WINNT >= 0x602)
     if (mr.empty()) {
         return;
@@ -1112,6 +1208,16 @@ void llama_prefetch(llama_memory_ranges mr) {
         mr[n_ranges++] = { (const void *) begin, end - begin };
     }
     mr.resize(n_ranges);
+#if defined(__linux__) && defined(_POSIX_MAPPED_FILES)
+    std::unique_lock<std::mutex> ple_lock;
+    ple_registry * registry = nullptr;
+    if (ple_tokens && ple_window_enabled()) {
+        registry = &ple_registry_get();
+        ple_lock = std::unique_lock<std::mutex>(registry->mutex);
+    }
+#else
+    GGML_UNUSED(ple_tokens);
+#endif
 #if defined(_WIN32)
     // prefetch the merged ranges in one call, so the reads can be issued concurrently
     std::vector<WIN32_MEMORY_RANGE_ENTRY> entries;
@@ -1131,8 +1237,16 @@ void llama_prefetch(llama_memory_ranges mr) {
             return;
         }
     }
+#if defined(__linux__) && defined(_POSIX_MAPPED_FILES)
+    if (registry) {
+        for (auto * mapping : registry->mappings) {
+            mapping->window.record(mr, ple_tokens);
+        }
+    }
+#endif
 #endif
 #else
     GGML_UNUSED(mr);
+    GGML_UNUSED(ple_tokens);
 #endif
 }

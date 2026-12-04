@@ -359,6 +359,8 @@ set_tests_properties(test-thread-safety PROPERTIES FIXTURES_REQUIRED test-downlo
 llama_build_and_test(test-arg-parser.cpp  LABEL behavior)
 llama_build_and_test(test-quantize-target.cpp  LABEL "main behavior backend"  LINK llama)
 llama_build_and_test(test-abort-backtrace.cpp)   # SHURA (HEAPBUG1)
+llama_build_and_test(test-ple-window.cpp ../src/llama-ple-window.cpp ../src/llama-mmap.cpp LINK ggml)
+target_include_directories(test-ple-window PRIVATE ../include)
 llama_build_and_test(test-vram-governor.cpp)   # SHURA (VRAMLOGIC1): decision core of the VRAM governor
 llama_build(test-vram-abort.cpp)   # SHURA (VRAMLOGIC3): needs a model argument (see the file); not run by ctest
 llama_build(test-moe-cache-resize.cpp)   # SHURA (REBASE1): needs a GPU and a small MoE model (see the file); not run by ctest
