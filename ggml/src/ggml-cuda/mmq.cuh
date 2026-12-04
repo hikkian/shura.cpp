@@ -1544,9 +1544,13 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     // Use tiling when Stream-K is unlikely to improve performance:
     // With at least 2 full waves of tiles, tiling already saturates the device and Stream-K only adds overhead.
     // With few K chunks per tile, the extra parallelism of Stream-K is not needed.
-    const bool force_tiling = multi_block_cu &&
+    // SHURA (QWEN4-PORT leak probe 04.12): SHURA_MMQ_NO_STREAMK=1 always takes plain tiling. For MUL_MAT_ID the tile count
+    // depends on the routing of every token in the batch, so the stream-k split (and the f32 summation order of a row) can
+    // change with tokens that come later in the batch.
+    static const bool no_stream_k = getenv("SHURA_MMQ_NO_STREAMK") != nullptr;
+    const bool force_tiling = no_stream_k || (multi_block_cu &&
         (tiles_efficiency_percent >= 90 || ntiles_dst >= 2*stream_k_blocks ||
-         k_chunks <= config.occupancy * tiles_nwaves);
+         k_chunks <= config.occupancy * tiles_nwaves));
 
     if (force_tiling) {
         GGML_ASSERT(nti <= 65535);
