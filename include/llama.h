@@ -1812,6 +1812,9 @@ extern "C" {
     LLAMA_API void   llama_moe_cache_test_fail_allocs(struct llama_context * ctx, int32_t n);
     LLAMA_API bool   llama_moe_cache_self_check(struct llama_context * ctx, bool contents, char * why, size_t why_size);
 
+    // SHURA (D-5): totals of the n-gram table page window (SHURA_PLE_WINDOW); all zero when the window is off
+    LLAMA_API void llama_ple_window_totals(uint64_t * portions, uint64_t * bytes_released, uint64_t * release_calls, uint64_t * errors);
+
 #ifdef __cplusplus
 }
 #endif

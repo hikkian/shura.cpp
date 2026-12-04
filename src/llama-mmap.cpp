@@ -760,6 +760,14 @@ llama_ple_window_stats llama_ple_window_get_stats() {
     return result;
 }
 
+void llama_ple_window_totals(uint64_t * portions, uint64_t * bytes_released, uint64_t * release_calls, uint64_t * errors) {
+    const llama_ple_window_stats st = llama_ple_window_get_stats();
+    if (portions)       { *portions       = st.portions; }
+    if (bytes_released) { *bytes_released = st.bytes_released; }
+    if (release_calls)  { *release_calls  = st.release_calls; }
+    if (errors)         { *errors         = st.errors; }
+}
+
 struct llama_mmap::impl {
 #ifdef _POSIX_MAPPED_FILES
     std::vector<std::pair<size_t, size_t>> mapped_fragments;

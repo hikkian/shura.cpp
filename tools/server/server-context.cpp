@@ -713,6 +713,15 @@ struct server_slot {
             GGML_ASSERT(task);
 
             SLT_INF(*this, "stop processing: n_tokens = %d, truncated = %d\n", prompt.n_tokens(), truncated);
+            {   // SHURA (D-5): the n-gram table window, cumulative (nothing printed while it is off)
+                uint64_t pw_portions = 0, pw_bytes = 0, pw_calls = 0, pw_errors = 0;
+                llama_ple_window_totals(&pw_portions, &pw_bytes, &pw_calls, &pw_errors);
+                if (pw_portions > 0) {
+                    SLT_INF(*this, "ple window: portions = %llu, released = %.1f MiB in %llu calls, errors = %llu\n",
+                            (unsigned long long) pw_portions, pw_bytes / 1048576.0, (unsigned long long) pw_calls,
+                            (unsigned long long) pw_errors);
+                }
+            }
 
             t_last_used = ggml_time_us();
 
