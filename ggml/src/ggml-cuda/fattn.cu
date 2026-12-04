@@ -930,14 +930,19 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
 }
 
 // SHURA (exam 3 tier A, row A6): SHURA_FA_FORCE_TILE=1 sends the batches of 64+ rows that would take the MMA kernel to the
-// tile kernel, the reference the fast kernel is compared with; off by default
+// tile kernel, the reference the fast kernel is compared with; off by default.
+// SHURA (QWEN4-PORT 04.12, leak of the RDNA3 WMMA edge): SHURA_FA_FORCE_TILE=2 sends every batch that would take the MMA kernel
+// to the tile kernel, also the small ones (prompt tails, MTP draft checks), where closed keys of the same batch leak most. The
+// fallback if the in-kernel fix (SHURA_FA_EDGE) is not ready; the sparse kv_rows path and head size 576 stay on MMA.
 static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const ggml_tensor * dst) {
     best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel_impl(device, dst);
-    static const bool force_tile = [] {
+    static const int force_tile = [] {
         const char * v = getenv("SHURA_FA_FORCE_TILE");
-        return v != nullptr && v[0] == '1';
+        return v == nullptr ? 0 : v[0] == '1' ? 1 : v[0] == '2' ? 2 : 0;
     }();
-    if (force_tile && kernel == BEST_FATTN_KERNEL_MMA_F16 && dst->src[0]->ne[1] >= 64 && dst->src[5] == nullptr) {
+    const int64_t min_rows = force_tile == 2 ? 1 : 64;
+    if (force_tile && kernel == BEST_FATTN_KERNEL_MMA_F16 && dst->src[0]->ne[1] >= min_rows && dst->src[5] == nullptr &&
+            dst->src[0]->ne[0] != 576) {
         kernel = BEST_FATTN_KERNEL_TILE;
     }
     return kernel;
