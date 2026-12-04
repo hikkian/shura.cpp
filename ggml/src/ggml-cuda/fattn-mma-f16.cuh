@@ -501,70 +501,85 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
 }
 
 #if defined(AMD_WMMA_AVAILABLE)
-template<int stride, int np, bool V_padded, int nslabs, typename T_B, typename T_C>
-static __device__ __forceinline__ void flash_attn_ext_f16_add_lonely(
-        T_C & C, const T_B (&B)[nslabs], const half2 * tile_V, int dim0, int dim_sup, uint32_t lonely, uint32_t peer_lonely) {
+template<int stride, int np, typename T_A, typename T_B, typename T_C, int nslabs>
+static __device__ __forceinline__ void flash_attn_ext_f16_wmma_edge(
+        T_C & C, const T_B (&B)[nslabs], const float (&lone)[nslabs][T_B::ne], uint32_t todo,
+        const half2 * tile_V, int dim0, int dim_sup, int key_sup) {
+    constexpr bool mirrored = T_B::dl == DATA_LAYOUT_I_MAJOR_MIRRORED;
+    constexpr bool scrambled = T_C::dl == DATA_LAYOUT_I_MAJOR_SCRAMBLED;
     constexpr bool packed = std::is_same_v<decltype(T_C::x), half2[T_C::ne]>;
-    constexpr int ncomp = packed ? 2 : 1;
-    constexpr int nside = T_B::dl == DATA_LAYOUT_I_MAJOR_MIRRORED ? 1 : 2;
-    constexpr int scores_per_slab = nside*T_B::ne;
-    float acc[T_C::ne][ncomp];
-    int dims[T_C::ne][ncomp];
+    constexpr int nacc = T_A::I/16;
+    using T_frag = tile<16, 8, half2, T_A::dl>;
+    using T_acc = tile<16, 16, float, DATA_LAYOUT_I_MAJOR>;
+    static_assert(T_A::ne == nacc*T_frag::ne && (packed ? 2 : 1)*T_C::ne == nacc*T_acc::ne, "bad WMMA V fragment");
+
+    alignas(32) T_acc acc[nacc];
 #pragma unroll
-    for (int l = 0; l < T_C::ne; ++l) {
-        if constexpr (packed) {
-            const float2 c = __half22float2(C.x[l]);
-            acc[l][0] = c.x;
-            acc[l][1] = c.y;
-#pragma unroll
-            for (int o = 0; o < 2; ++o) {
-                if constexpr (T_C::dl == DATA_LAYOUT_I_MAJOR_SCRAMBLED) {
-                    // Invert unscramble() to address each half in the native RDNA4 accumulator.
-                    using T_unscrambled = tile<T_C::I, T_C::J, half2, DATA_LAYOUT_I_MAJOR>;
-                    dims[l][o] = dim0 + 2*T_unscrambled::get_j(2*(l % (T_C::ne/2)) + o) + l/(T_C::ne/2);
-                } else {
-                    dims[l][o] = dim0 + 2*T_C::get_j(l) + o;
-                }
-            }
+    for (int l = 0; l < T_acc::ne; ++l) {
+        if constexpr (!packed) {
+            acc[0].x[l] = C.x[l];
+        } else if constexpr (nacc == 1) {
+            const float2 pair = __half22float2(C.x[l/2]);
+            acc[0].x[l] = l % 2 ? pair.y : pair.x;
+        } else if constexpr (scrambled) {
+            // Each RDNA4 accumulator packs two successive rows of the same dimension parity.
+            const float2 even = __half22float2(C.x[l/2]);
+            const float2 odd  = __half22float2(C.x[(T_C::ne + l)/2]);
+            acc[0].x[l] = l % 2 ? even.y : even.x;
+            acc[1].x[l] = l % 2 ? odd.y  : odd.x;
         } else {
-            acc[l][0] = C.x[l];
-            dims[l][0] = dim0 + T_C::get_j(l);
+            const float2 pair = __half22float2(C.x[l]);
+            acc[0].x[l] = pair.x;
+            acc[1].x[l] = pair.y;
         }
     }
 
 #pragma unroll
     for (int k = 0; k < nslabs; ++k) {
         const int key0 = (k*np + threadIdx.y % np)*2*T_B::J;
+        T_A A;
+        load_ldmatrix_trans_swizzled<stride>(A, tile_V, key0*stride + dim0/2);
+        alignas(32) const T_B P = B[k];
+#pragma unroll
+        for (int o = 0; o < nacc; ++o) {
+            alignas(32) T_frag V;
+#pragma unroll
+            for (int l = 0; l < T_frag::ne; ++l) {
+                V.x[l] = A.x[o*T_frag::ne + l];
+            }
+            mma(acc[o], V, P);
+        }
+    }
+
+    // The same query occupies lanes x and x ^ 16. Only RDNA4 keeps different key pairs there.
+#pragma unroll
+    for (int k = 0; k < nslabs; ++k) {
+        const int key0 = (k*np + threadIdx.y % np)*2*T_B::J;
 #pragma unroll
         for (int p = 0; p < T_B::ne; ++p) {
-            const uint32_t bit = uint32_t(1) << (k*scores_per_slab + nside*p);
-            // Both lanes for a query must take the shuffle on RDNA4.
-            if (!((lonely | peer_lonely) & bit)) {
+            if (!(todo & (uint32_t(1) << (k*T_B::ne + p)))) {
                 continue;
             }
-            const half2 local = B[k].x[p];
+            const float local = lone[k][p];
+            float peer = 0.0f;
+            if constexpr (!mirrored) {
+                peer = ggml_cuda_shfl_xor(local, T_B::I, ggml_cuda_get_physical_warp_size(), __activemask());
+            }
 #pragma unroll
-            for (int side = 0; side < nside; ++side) {
-                float2 w = __half22float2(local);
-                if (side) {
-                    const auto active = __activemask();
-                    w.x = ggml_cuda_shfl_xor(w.x, 16, 32, active);
-                    w.y = ggml_cuda_shfl_xor(w.y, 16, 32, active);
-                }
-                if (!((side ? peer_lonely : lonely) & bit)) {
-                    continue;
-                }
-                const int pair = T_B::get_j(p) ^ (side ? T_B::J/2 : 0);
-                const int key = key0 + 2*pair + (w.x == 0.0f);
-                const float weight = w.x == 0.0f ? w.y : w.x;
-                if (weight != 0.0f) {
+            for (int side = 0; side < (mirrored ? 1 : 2); ++side) {
+                const float weight = side == 0 ? local : peer;
+                const int pair = T_B::get_j(p) ^ (side*(T_B::J/2));
+                const int key = key0 + 2*pair + (weight < 0.0f);
+                if (weight != 0.0f && key < key_sup) {
+                    const float w = fabsf(weight);
 #pragma unroll
-                    for (int l = 0; l < T_C::ne; ++l) {
-#pragma unroll
-                        for (int o = 0; o < ncomp; ++o) {
-                            if (!V_padded || dims[l][o] < dim_sup) {
-                                const float v = __half2float(reinterpret_cast<const half *>(tile_V)[2*stride*key + dims[l][o]]);
-                                acc[l][o] = __builtin_fmaf(weight, v, acc[l][o]);
+                    for (int l = 0; l < T_acc::ne; ++l) {
+                        const int dim = dim0 + nacc*T_acc::get_j(l);
+                        if (dim < dim_sup) {
+                            const float2 v = __half22float2(tile_V[key*stride + dim/2]);
+                            acc[0].x[l] = __builtin_fmaf(w, dim % 2 ? v.y : v.x, acc[0].x[l]);
+                            if constexpr (nacc == 2) {
+                                acc[1].x[l] = __builtin_fmaf(w, v.y, acc[1].x[l]);
                             }
                         }
                     }
@@ -575,10 +590,15 @@ static __device__ __forceinline__ void flash_attn_ext_f16_add_lonely(
 
 #pragma unroll
     for (int l = 0; l < T_C::ne; ++l) {
-        if constexpr (packed) {
-            C.x[l] = make_half2(acc[l][0], acc[l][1]);
+        if constexpr (!packed) {
+            C.x[l] = acc[0].x[l];
+        } else if constexpr (nacc == 1) {
+            C.x[l] = make_half2(acc[0].x[2*l], acc[0].x[2*l + 1]);
+        } else if constexpr (scrambled) {
+            const int o = 2*(l % (T_C::ne/2));
+            C.x[l] = make_half2(acc[l/(T_C::ne/2)].x[o], acc[l/(T_C::ne/2)].x[o + 1]);
         } else {
-            C.x[l] = acc[l][0];
+            C.x[l] = make_half2(acc[0].x[l], acc[1].x[l]);
         }
     }
 }
@@ -906,15 +926,16 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         for (int k0 = 0; k0 < nbatch_fa; k0 += np*T_C_KQ::J) {
 #pragma unroll
             for (int l = 0; l < T_C_KQ::ne; ++l) {
-                const bool valid = !oob_check || k0 + (threadIdx.y % np)*T_C_KQ::J + T_C_KQ::get_j(l) < k_VKQ_sup;
 #if defined(AMD_WMMA_AVAILABLE)
                 if constexpr (fa_edge) {
-                    static_assert(T_C_KQ::ne == 8 && nbatch_fa/(np*T_C_KQ::J)*T_C_KQ::ne <= 32, "bad WMMA score layout");
                     constexpr int stride = np*T_C_KQ::J;
-                    closed |= uint32_t(!valid || KQ_C[k0/stride].x[l] == -INFINITY) << (k0/stride*T_C_KQ::ne + l);
+                    static_assert(T_C_KQ::ne == 8 && nbatch_fa/stride*T_C_KQ::ne <= 32, "bad WMMA score layout");
+                    const int key = k0 + (threadIdx.y % np)*T_C_KQ::J + T_C_KQ::get_j(l);
+                    const bool masked = (oob_check && key >= k_VKQ_sup) || KQ_C[k0/stride].x[l] == -INFINITY;
+                    closed |= uint32_t(masked) << (k0/stride*T_C_KQ::ne + l);
                 }
 #endif
-                if (valid) {
+                if (!oob_check || k0 + (threadIdx.y % np)*T_C_KQ::J + T_C_KQ::get_j(l) < k_VKQ_sup) {
 #if defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
                     constexpr int KQ_idx = 0;
 #else
@@ -1015,18 +1036,45 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
     }
 
 #if defined(AMD_WMMA_AVAILABLE)
-    uint32_t lonely = 0;
+    constexpr int nslabs = nbatch_fa/(np*2*T_B_VKQ::J);
+    float lone[nslabs][T_B_VKQ::ne];
+    uint32_t todo = 0;
     bool any_lonely = false;
     if constexpr (fa_edge) {
         static_assert(!swz, "the WMMA correction reads unswizzled V");
-        // Each half2 holds keys (2*j, 2*j+1) in its 16-key slab. RDNA3 packs score l from lanes x and (x XOR 16);
-        // RDNA4 packs scores 2*l and 2*l+1 in one lane. Both layouts keep one query/head at x % 16.
-        if constexpr (T_B_VKQ::dl == DATA_LAYOUT_I_MAJOR_MIRRORED) {
-            lonely = closed ^ ggml_cuda_shfl_xor(closed, 16);
-        } else {
-            lonely = (closed ^ (closed >> 1)) & 0x55555555u;
+        constexpr bool mirrored = T_B_VKQ::dl == DATA_LAYOUT_I_MAJOR_MIRRORED;
+        // V packs adjacent keys. On RDNA3, get_half2 packs the two score lanes in even/odd order.
+        uint32_t closed_even = closed;
+        uint32_t closed_odd = closed >> 1;
+        if constexpr (mirrored) {
+            const uint32_t peer = ggml_cuda_shfl_xor(closed, T_C_KQ::I, warp_size);
+            const bool odd_lane = threadIdx.x >= T_C_KQ::I;
+            closed_even = odd_lane ? peer : closed;
+            closed_odd  = odd_lane ? closed : peer;
         }
-        any_lonely = ggml_cuda_any(lonely != 0);
+
+        uint32_t lone_mask = 0;
+#pragma unroll
+        for (int k = 0; k < nslabs; ++k) {
+#pragma unroll
+            for (int p = 0; p < T_B_VKQ::ne; ++p) {
+                const uint32_t bit = uint32_t(1) << (k*T_C_KQ::ne + (mirrored ? p : 2*p));
+                lone[k][p] = 0.0f;
+                if ((closed_even ^ closed_odd) & bit) {
+                    const float2 weights = __half22float2(B[k].x[p]);
+                    lone[k][p] = closed_even & bit ? -weights.y : weights.x;
+                    B[k].x[p] = make_half2(0.0f, 0.0f);
+                    lone_mask |= uint32_t(lone[k][p] != 0.0f) << (k*T_B_VKQ::ne + p);
+                }
+            }
+        }
+
+        todo = lone_mask;
+        if constexpr (!mirrored) {
+            // Both lanes for the query must take the weight shuffle.
+            todo |= ggml_cuda_shfl_xor(lone_mask, T_C_KQ::I, warp_size);
+        }
+        any_lonely = ggml_cuda_any(todo != 0);
     }
 #endif
 
@@ -1069,50 +1117,20 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         const int tile_V_offset_i = !V_is_K_view || i0_stop > 2*nbatch_K2 ? 0 : i0_start/2;
 
 #if defined(AMD_WMMA_AVAILABLE)
-        static_assert(nbatch_fa % (np*2*T_A_VKQ::J) == 0 && T_A_VKQ::J == T_B_VKQ::J, "bad WMMA tile sizes");
-        const auto mul_v = [&] (const auto & P) {
-#pragma unroll
-            for (int i = i0_start; i < i0_stop; i += T_A_VKQ::I) {
-#pragma unroll
-                for (int k = 0; k < nbatch_fa/(np*2*T_A_VKQ::J); ++k) {
-                    const int key = (k*np + threadIdx.y % np)*2*T_A_VKQ::J;
-                    T_A_VKQ A;
-                    load_ldmatrix_trans_swizzled<stride_tile_V>(A, tile_V, tile_V_offset_i + key*stride_tile_V + (i - i0_start)/2);
-                    mma(VKQ_C[i/T_A_VKQ::I], A, P[k]);
-                }
-            }
-        };
         if constexpr (fa_edge) {
             if (any_lonely) {
-                constexpr int nslabs = nbatch_fa/(np*2*T_B_VKQ::J);
-                constexpr bool mirrored = T_B_VKQ::dl == DATA_LAYOUT_I_MAJOR_MIRRORED;
-                // Keep the original packed weights in B for the FP32 correction.
-                T_B_VKQ P[nslabs];
+                const int dim_base = 2*tile_V_offset_i;
+                const int dim_sup = dim_base + min(i0_stop, DV) - i0_start;
 #pragma unroll
-                for (int k = 0; k < nslabs; ++k) {
-#pragma unroll
-                    for (int p = 0; p < T_B_VKQ::ne; ++p) {
-                        const uint32_t bit = uint32_t(1) << (k*T_C_KQ::ne + (mirrored ? p : 2*p));
-                        P[k].x[p] = lonely & bit ? make_half2(0.0f, 0.0f) : B[k].x[p];
-                    }
+                for (int i = i0_start; i < i0_stop; i += T_A_VKQ::I) {
+                    flash_attn_ext_f16_wmma_edge<stride_tile_V, np, T_A_VKQ>(
+                        VKQ_C[i/T_A_VKQ::I], B, lone, todo, tile_V, dim_base + i - i0_start, dim_sup, k_VKQ_sup);
                 }
-                mul_v(P);
-                const uint32_t peer_lonely = mirrored ? 0 : ggml_cuda_shfl_xor(lonely, 16);
-                if (lonely | peer_lonely) {
-                    const int dim_sup = 2*tile_V_offset_i + min(i0_stop, DV) - i0_start;
-#pragma unroll
-                    for (int i = i0_start; i < i0_stop; i += T_A_VKQ::I) {
-                        flash_attn_ext_f16_add_lonely<stride_tile_V, np, DVp != DV>(
-                            VKQ_C[i/T_A_VKQ::I], B, tile_V, 2*tile_V_offset_i + i - i0_start, dim_sup, lonely, peer_lonely);
-                    }
-                }
-            } else {
-                mul_v(B);
             }
-        } else {
-            mul_v(B);
         }
-#elif defined(TURING_MMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
+        if (!fa_edge || !any_lonely) {
+#endif
+#if defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
 #pragma unroll
         for (int i_VKQ_0 = i0_start; i_VKQ_0 < i0_stop; i_VKQ_0 += T_A_VKQ::I) {
             static_assert((nbatch_fa/2) % (np*T_A_VKQ::J) == 0, "bad loop size");
@@ -1126,13 +1144,13 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                     mma(VKQ_C[i_VKQ_0/T_A_VKQ::I], A, B[k00/(np*T_A_VKQ::J)]);
                 } else {
                     // Wide version of VKQ_C is column-major.
-#if defined(AMD_MFMA_AVAILABLE)
+#if defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
                     // AMD matrix C is column-major.
                     mma(VKQ_C[i_VKQ_0/T_A_VKQ::I], A, B[k00/(np*T_A_VKQ::J)]);
 #else
                     // swap A and B for CUDA.
                     mma(VKQ_C[i_VKQ_0/T_A_VKQ::I], B[k00/(np*T_A_VKQ::J)], A);
-#endif // defined(AMD_MFMA_AVAILABLE)
+#endif // defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
                 }
             }
         }
@@ -1152,6 +1170,9 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
             }
         }
 #endif // defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
+#if defined(AMD_WMMA_AVAILABLE)
+        }
+#endif
 
         if constexpr (nstages <= 1) {
             __syncthreads(); // Only needed if tile_K == tile_V.

@@ -22,12 +22,12 @@ static void upload_kv(ggml_tensor * tensor, const std::vector<float> & data) {
     }
 }
 
-static int test_case(ggml_backend_t backend, ggml_type type, int head, int batch, bool holes) {
+static int test_case(ggml_backend_t backend, ggml_type type, int head, int batch, bool holes, bool pair_aligned = false) {
     constexpr int n_kv_heads = 2;
     constexpr int n_q_heads = 8*n_kv_heads;
     const int rows = batch == 16 ? 512 : 1024;
     const int prefix = rows - batch;
-    const int cut = prefix + batch/2 + 1; // Odd cut leaves one open key in the boundary pair.
+    const int cut = prefix + batch/2 + !pair_aligned;
     const int compared = cut - prefix;
     const auto hole = [holes](int key) { return holes && (key % 8 == 1 || key % 8 == 2); };
 
@@ -39,7 +39,8 @@ static int test_case(ggml_backend_t backend, ggml_type type, int head, int batch
     ggml_tensor * out = ggml_flash_attn_ext(ctx.get(), q, k, v, mask, 1.0f/std::sqrt(float(head)), 0.0f, 0.0f);
     ggml_prec_set_acc(out, GGML_PREC_F32);
 
-    std::printf("head=%d batch=%d KV=%d %s %s: ", head, batch, rows, ggml_type_name(type), holes ? "causal+holes" : "causal");
+    const char * mask_name = pair_aligned ? "causal complete pairs" : (holes ? "causal+holes" : "causal");
+    std::printf("head=%d batch=%d KV=%d %s %s: ", head, batch, rows, ggml_type_name(type), mask_name);
     if (!ggml_backend_supports_op(backend, out)) {
         std::puts("unsupported");
         return 2;
@@ -55,8 +56,10 @@ static int test_case(ggml_backend_t backend, ggml_type type, int head, int batch
     std::vector<ggml_fp16_t> mask_data(ggml_nelements(mask));
     const ggml_fp16_t closed = ggml_fp32_to_fp16(-INFINITY);
     for (int i = 0; i < batch; ++i) {
+        const int end = prefix + i + 1;
+        const int visible = pair_aligned ? end - end % 2 : end;
         for (int j = 0; j < rows; ++j) {
-            mask_data[i*rows + j] = j > prefix + i || hole(j) ? closed : ggml_fp32_to_fp16(0.0f);
+            mask_data[i*rows + j] = j >= visible || hole(j) ? closed : ggml_fp32_to_fp16(0.0f);
         }
     }
     ggml_backend_tensor_set(mask, mask_data.data(), 0, ggml_nbytes(mask));
@@ -109,12 +112,37 @@ static int test_case(ggml_backend_t backend, ggml_type type, int head, int batch
 
     size_t different = 0;
     size_t nonfinite = 0;
+    constexpr int rows_per_range = 8;
+    std::vector<size_t> nonfinite_by_range((compared + rows_per_range - 1)/rows_per_range);
+    size_t first_differences[5];
     for (size_t i = 0; i < count; ++i) {
-        different += std::memcmp(&ref[i], &changed[i], sizeof(float)) != 0;
-        nonfinite += !std::isfinite(ref[i]) || !std::isfinite(changed[i]);
+        if (std::memcmp(&ref[i], &changed[i], sizeof(float)) != 0) {
+            if (different < 5) {
+                first_differences[different] = i;
+            }
+            ++different;
+        }
+        if (!std::isfinite(ref[i]) || !std::isfinite(changed[i])) {
+            ++nonfinite;
+            ++nonfinite_by_range[i/(head*n_q_heads*rows_per_range)];
+        }
     }
     const bool failed = different || nonfinite;
     std::printf("%s (%zu/%zu differ, %zu non-finite)\n", failed ? "FAIL" : "bitwise identical", different, count, nonfinite);
+    if (failed) {
+        std::puts("  First differences (head, query row, dim, ref, got):");
+        for (size_t i = 0; i < different && i < 5; ++i) {
+            const size_t index = first_differences[i];
+            std::printf("    (%zu, %zu, %zu, %a, %a)\n", index/head % n_q_heads, index/(head*n_q_heads), index % head,
+                    double(ref[index]), double(changed[index]));
+        }
+        std::puts("  Non-finite values by query row range:");
+        for (size_t range = 0; range < nonfinite_by_range.size(); ++range) {
+            const int begin = int(range)*rows_per_range;
+            const int end = begin + rows_per_range < compared ? begin + rows_per_range : compared;
+            std::printf("    [%d, %d) %zu\n", begin, end, nonfinite_by_range[range]);
+        }
+    }
     return failed;
 }
 
@@ -138,6 +166,10 @@ int main(int argc, char ** argv) {
                 }
             }
         }
+    }
+    const int result = test_case(backend.get(), GGML_TYPE_F16, 128, 16, false, true);
+    if (result != 0 && status != 1) {
+        status = result;
     }
     return status;
 }
