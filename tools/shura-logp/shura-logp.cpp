@@ -16,6 +16,8 @@
 // --reset seq it computes them again for the history and writes only the missing ones).
 // For every scored position: the input position, the target token, its log probability, the 20 most probable tokens with their log
 // probabilities, a 64-bit hash of the raw logits row and the number of NaN/Inf values in the row (then the probabilities are null).
+// With --step N, call_ms and call_n record synchronized decode times and token counts after the first scored position.
+// SHURA_LOGP_SCORE=0 skips scoring and writes only the unit id, call timing (with --step N), and seconds.
 //
 // The tool uses only the public llama.h / common interface, so the same executable runs against the libraries of another build of the
 // same headers: LD_LIBRARY_PATH=<that build>/bin shura-logp ...  (the header records which libraries were really loaded).
@@ -34,6 +36,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -402,8 +405,10 @@ static bool dump_cb(struct ggml_tensor * t, bool ask, void * /*user_data*/) {
         outer *= t->ne[i];
     }
     const size_t stride_outer = d + 1 < GGML_MAX_DIMS ? t->nb[d + 1] : 0;
-    std::fprintf(g_dump.f, "{\"u\":\"%s\",\"p0\":%d,\"n\":%d,\"name\":\"%s\",\"op\":\"%s\",\"type\":\"%s\",\"h\":[",
-                 g_dump.unit.c_str(), g_dump.p0, g_dump.n, t->name, ggml_op_desc(t), ggml_type_name(t->type));
+    std::fprintf(g_dump.f, "{\"u\":\"%s\",\"p0\":%d,\"n\":%d,\"name\":\"%s\",\"op\":\"%s\",\"type\":\"%s\",\"buf\":\"%s\",\"w\":\"%s\",\"h\":[",
+                 g_dump.unit.c_str(), g_dump.p0, g_dump.n, t->name, ggml_op_desc(t), ggml_type_name(t->type),
+                 t->buffer ? ggml_backend_buffer_name(t->buffer) : "-",
+                 t->src[0] ? ggml_type_name(t->src[0]->type) : "-");
     for (int i = 0; i < g_dump.n; ++i) {
         uint64_t h = 0xCBF29CE484222325ull;
         for (int64_t o = 0; o < outer; ++o) {
@@ -564,6 +569,8 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
+    const char * score_env = std::getenv("SHURA_LOGP_SCORE");
+    const bool score = score_env == nullptr || std::strcmp(score_env, "0") != 0;
     const int n_threads = std::max(1, params.cpuparams_batch.n_threads > 0 ? params.cpuparams_batch.n_threads : params.cpuparams.n_threads);
     common_batch batch(ctx);
     size_t  n_done = 0;
@@ -590,7 +597,9 @@ int main(int argc, char ** argv) {
         // positions score_from .. n_scored_end - 1 have a next token in u.tokens
         const int score_end = std::min(u.n_feed, (int) u.tokens.size() - 1);
         const int n_scored  = score_end - u.score_from;
-        std::vector<row_t> rows(n_scored);
+        std::vector<row_t> rows(score ? n_scored : 0);
+        std::vector<double> call_ms;
+        std::vector<int> call_n;
 
         // the checkpoint position: BACK before the first scored one, or the middle of a unit scored from its start
         const int ck = ckpt_back == 0 ? -1 : u.score_from > ckpt_back ? u.score_from - ckpt_back : u.n_feed / 2;
@@ -649,7 +658,18 @@ int main(int argc, char ** argv) {
                 g_dump.n    = n;
                 g_dump.on   = g_dump.at < 0 || (p0 <= g_dump.at && g_dump.at < p0 + n);
             }
-            const int rc_dec = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            const bool timed = step > 0 && p0 > u.score_from;
+            int rc_dec;
+            if (timed) {
+                const auto t_call = std::chrono::steady_clock::now();
+                rc_dec = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+                llama_synchronize(ctx);
+                const auto t_end = std::chrono::steady_clock::now();
+                call_ms.push_back(std::chrono::duration<double, std::milli>(t_end - t_call).count());
+                call_n.push_back(n);
+            } else {
+                rc_dec = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            }
             if (g_dump.f != nullptr) {
                 g_dump.on = false;
                 std::fflush(g_dump.f);
@@ -661,7 +681,7 @@ int main(int argc, char ** argv) {
             }
             const int first = std::max(p0, u.score_from);
             const int last  = std::min(p0 + n, score_end); // exclusive
-            if (first >= last) {
+            if (!score || first >= last) {
                 continue;
             }
             std::vector<const float *> logits;
@@ -693,41 +713,60 @@ int main(int argc, char ** argv) {
             continue;
         }
 
+        int64_t n_bad = 0;
         json j;
         j["id"]      = u.id;
-        j["slice"]   = u.slice;
-        j["n_input"] = u.n_feed;
-        j["tokens_hash"] = hex64(hash_bytes(u.tokens.data(), u.tokens.size() * sizeof(llama_token)));
-        json pos = json::array(), tok = json::array(), lp = json::array(), hash = json::array(), bad = json::array(),
-             top_id = json::array(), top_lp = json::array();
-        int64_t n_bad = 0;
-        for (int i = 0; i < n_scored; ++i) {
-            const row_t & r = rows[i];
-            pos.push_back(u.score_from + i);
-            tok.push_back(u.tokens[u.score_from + i + 1]);
-            lp.push_back(r.n_bad ? json() : json(round7(r.lp)));
-            hash.push_back(hex64(r.hash));
-            bad.push_back(r.n_bad);
-            json ids = json::array(), lps = json::array();
-            for (int k = 0; k < r.n_top; ++k) {
-                ids.push_back(r.top_id[k]);
-                lps.push_back(round7(r.top_lp[k]));
+        if (score) {
+            j["slice"]   = u.slice;
+            j["n_input"] = u.n_feed;
+            j["tokens_hash"] = hex64(hash_bytes(u.tokens.data(), u.tokens.size() * sizeof(llama_token)));
+            json pos = json::array(), tok = json::array(), lp = json::array(), hash = json::array(), bad = json::array(),
+                 top_id = json::array(), top_lp = json::array();
+            for (int i = 0; i < n_scored; ++i) {
+                const row_t & r = rows[i];
+                pos.push_back(u.score_from + i);
+                tok.push_back(u.tokens[u.score_from + i + 1]);
+                lp.push_back(r.n_bad ? json() : json(round7(r.lp)));
+                hash.push_back(hex64(r.hash));
+                bad.push_back(r.n_bad);
+                json ids = json::array(), lps = json::array();
+                for (int k = 0; k < r.n_top; ++k) {
+                    ids.push_back(r.top_id[k]);
+                    lps.push_back(round7(r.top_lp[k]));
+                }
+                top_id.push_back(std::move(ids));
+                top_lp.push_back(std::move(lps));
+                n_bad += r.n_bad > 0;
             }
-            top_id.push_back(std::move(ids));
-            top_lp.push_back(std::move(lps));
-            n_bad += r.n_bad > 0;
+            j["pos"]    = std::move(pos);
+            j["tok"]    = std::move(tok);
+            j["lp"]     = std::move(lp);
+            j["hash"]   = std::move(hash);
+            j["bad"]    = std::move(bad);
+            j["top_id"] = std::move(top_id);
+            j["top_lp"] = std::move(top_lp);
         }
-        j["pos"]    = std::move(pos);
-        j["tok"]    = std::move(tok);
-        j["lp"]     = std::move(lp);
-        j["hash"]   = std::move(hash);
-        j["bad"]    = std::move(bad);
-        j["top_id"] = std::move(top_id);
-        j["top_lp"] = std::move(top_lp);
+        if (step > 0) {
+            j["call_n"] = call_n;
+        }
         const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_unit).count();
         j["seconds"] = std::round(seconds * 1000.0) / 1000.0;
 
-        const std::string line = j.dump() + "\n";
+        std::string line = j.dump();
+        if (step > 0) {
+            line.pop_back();
+            line += ",\"call_ms\":[";
+            for (size_t i = 0; i < call_ms.size(); ++i) {
+                char ms[64];
+                std::snprintf(ms, sizeof(ms), "%.3f", call_ms[i]);
+                if (i > 0) {
+                    line += ',';
+                }
+                line += ms;
+            }
+            line += "]}";
+        }
+        line += '\n';
         if (std::fwrite(line.data(), 1, line.size(), out) != line.size() || std::fflush(out) != 0) {
             LOG_ERR("cannot write %s\n", out_path.c_str());
             std::fclose(out);
@@ -735,10 +774,10 @@ int main(int argc, char ** argv) {
         }
         ++n_done;
         n_bad_total    += n_bad;
-        n_scored_total += n_scored;
+        n_scored_total += score ? n_scored : 0;
         n_input_total  += u.n_feed;
         LOG_INF("unit %zu/%zu %s: %d input, %d scored, %lld rows with NaN/Inf, %.2f s\n", n_done, units.size(), u.id.c_str(), u.n_feed,
-                n_scored, (long long) n_bad, seconds);
+                score ? n_scored : 0, (long long) n_bad, seconds);
     }
 
     std::fclose(out);
