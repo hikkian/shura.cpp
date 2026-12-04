@@ -20,6 +20,7 @@ else()
     add_subdirectory(llama-bench)
     add_subdirectory(completion)
     add_subdirectory(perplexity)
+    add_subdirectory(shura-logp)   # SHURA (exam 3, tier A)
     add_subdirectory(quantize)
     if (LLAMA_BUILD_SERVER)
         # the chat app lives in ui/apps/chat, outside tools/

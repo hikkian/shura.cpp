@@ -1,3 +1,4 @@
+#include <atomic>
 #include "common.cuh"
 #include "fattn-common.cuh"
 #include "fattn-mma-f16.cuh"
@@ -648,7 +649,9 @@ static bool ggml_cuda_fattn_kv_type_supported(const ggml_type type) {
     }
 }
 
-static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const ggml_tensor * dst) {
+static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const ggml_tensor * dst);   // SHURA: wrapper below
+
+static best_fattn_kernel ggml_cuda_get_best_fattn_kernel_impl(const int device, const ggml_tensor * dst) {
 #ifndef FLASH_ATTN_AVAILABLE
     GGML_UNUSED(device); GGML_UNUSED(dst);
     return BEST_FATTN_KERNEL_NONE;
@@ -926,9 +929,31 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     return f16_extra.end - (uintptr_t) dst->data;
 }
 
+// SHURA (exam 3 tier A, row A6): SHURA_FA_FORCE_TILE=1 sends the batches of 64+ rows that would take the MMA kernel to the
+// tile kernel, the reference the fast kernel is compared with; off by default
+static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const ggml_tensor * dst) {
+    best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel_impl(device, dst);
+    static const bool force_tile = [] {
+        const char * v = getenv("SHURA_FA_FORCE_TILE");
+        return v != nullptr && v[0] == '1';
+    }();
+    if (force_tile && kernel == BEST_FATTN_KERNEL_MMA_F16 && dst->src[0]->ne[1] >= 64 && dst->src[5] == nullptr) {
+        kernel = BEST_FATTN_KERNEL_TILE;
+    }
+    return kernel;
+}
+
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
-    switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
+    const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst);
+    // SHURA (exam 3 tier A, row A6): name the kernel of the first batch of 64+ rows once, so the check can prove which ran
+    static std::atomic<bool> named_kernel{false};
+    if (dst->src[0]->ne[1] >= 64 && !named_kernel.exchange(true)) {
+        GGML_LOG_INFO("%s: batches >= 64: %s kernel\n", __func__,
+                kernel == BEST_FATTN_KERNEL_TILE ? "tile" : kernel == BEST_FATTN_KERNEL_MMA_F16 ? "mma" :
+                kernel == BEST_FATTN_KERNEL_VEC ? "vec" : "none");
+    }
+    switch (kernel) {
         case BEST_FATTN_KERNEL_NONE:
             GGML_ABORT("fatal error");
         case BEST_FATTN_KERNEL_TILE:
