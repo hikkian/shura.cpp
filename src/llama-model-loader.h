@@ -93,6 +93,13 @@ struct llama_model_loader {
         // pass w to also record it, or nullptr to only ask
         bool add(const std::string & name, const ggml_tensor * t, const llama_tensor_weight * w);
 
+        // SHURA (D-1, 04.12): the same, without the mode and size checks (SHURA_EXPERTS_FILE: CPU experts read from the file)
+        bool add_forced(const std::string & name, const ggml_tensor * t, const llama_tensor_weight * w);
+
+        // SHURA (D-1): bytes and names of the tensors added by add_forced (the experts mapped from the file)
+        size_t forced_bytes = 0;
+        std::set<std::string> forced;
+
         bool any() const {
             return !ranges.empty();
         }

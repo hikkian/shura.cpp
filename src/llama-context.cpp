@@ -3322,6 +3322,17 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         st.ids = ids;
     }
 
+    // SHURA (D-1): experts mapped from the file: ask for the pages of the used slices before the uploads touch them
+    if (lctx->model.file_experts.count(src) > 0) {
+        llama_memory_ranges mr;
+        for (int64_t e = 0; e < n_expert; e++) {
+            if (st.used[e]) {
+                mr.push_back({ (const uint8_t *) src->data + e*expert_size, expert_size });
+            }
+        }
+        llama_prefetch(std::move(mr));
+    }
+
     // group consecutive experts and copy them together
     for (int64_t first = 0; first < n_expert; ) {
         if (!st.used[first]) {

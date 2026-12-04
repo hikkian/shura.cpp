@@ -26,6 +26,12 @@
 #include "ggml-cpp.h"
 
 #include <algorithm>
+#if defined(__has_include) && __has_include(<unistd.h>)
+#include <unistd.h>   // SHURA (D-1): _POSIX_MAPPED_FILES, sysconf
+#if defined(_POSIX_MAPPED_FILES)
+#include <sys/mman.h> // SHURA (D-1): posix_madvise
+#endif
+#endif
 #include <cassert>
 #include <cfloat>
 #include <cstdint>
@@ -2158,6 +2164,27 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         for (auto & mapping : ml.mappings) {
             pimpl->mappings.emplace_back(std::move(mapping));
         }
+    }
+
+    // SHURA (D-1): the CPU experts mapped from the file. Their ranges were mapped MADV_RANDOM with the other lazy ranges (the n-gram
+    // table reads rows); an expert is read whole, so readahead goes back on, and their pages are asked for early (asynchronous)
+    if (ml.lazy.forced_bytes > 0 && !ml.no_alloc) {
+        llama_memory_ranges mr;
+        for (const auto & [name, t] : tensors_by_name) {
+            if (ml.lazy.forced.count(name) == 0 || t->data == nullptr || name.find("_exps.") == std::string::npos) {
+                continue;   // token_embd (D-2) keeps MADV_RANDOM: its rows are read one by one
+            }
+            file_experts.insert(t);
+            mr.push_back({ t->data, ggml_nbytes(t) });
+#if defined(_POSIX_MAPPED_FILES)
+            const uintptr_t page = (uintptr_t) sysconf(_SC_PAGESIZE);
+            const uintptr_t beg  = (uintptr_t) t->data / page * page;
+            posix_madvise((void *) beg, (uintptr_t) t->data + ggml_nbytes(t) - beg, POSIX_MADV_NORMAL);
+#endif
+        }
+        llama_prefetch(std::move(mr));
+        LLAMA_LOG_INFO("%s: SHURA_EXPERTS_FILE / SHURA_TOKEN_EMBD_FILE: %.1f MiB mapped from the model file, not pinned (%zu expert tensors)\n",
+                __func__, ml.lazy.forced_bytes / 1048576.0, file_experts.size());
     }
 
     if (per_layer_tok_embd_s) {

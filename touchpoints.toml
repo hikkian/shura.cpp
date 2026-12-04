@@ -389,3 +389,33 @@ feature = "tile-sparse-rdna3"
 file = "ggml/src/ggml-cuda/fattn.cu"
 probe = "if (GGML_CUDA_CC_IS_GCN(cc) || (rdna3_sparse && GGML_CUDA_CC_IS_RDNA3(cc))) {"
 note = "ggml_cuda_flash_attn_ext_tile_shall_use_sparse: SHURA_FA_TILE_SPARSE_RDNA3"
+
+[[hook]]
+feature = "vram-governor"
+file = "tools/server/server-vram.cpp"
+probe = "const size_t target = info.size - std::min(info.size, bytes + slack);"
+note = "reclaim_for_kv: one chunk of slack, refit from the card when both allocations fail (QWEN4-PORT 04.12)"
+
+[[hook]]
+feature = "vram-governor"
+file = "tools/server/server-vram-governor.h"
+probe = "if (kv_refill_ && !in.big_prefill) {"
+note = "after a KV reclaim the cache grows back once the prompt is read, without grow_seconds of calm"
+
+[[hook]]
+feature = "experts-file"
+file = "src/llama-model-loader.cpp"
+probe = "is_lazy = lazy.add_forced(tn.str(), cur, no_alloc ? nullptr : &require_weight(tn.str().c_str()));"
+note = "SHURA_EXPERTS_FILE (D-1): CPU experts mapped from the model file by the lazy path"
+
+[[hook]]
+feature = "experts-file"
+file = "src/llama-context.cpp"
+probe = "if (lctx->model.file_experts.count(src) > 0) {"
+note = "sched_copy_experts: MADV_WILLNEED on the used expert slices before the upload"
+
+[[hook]]
+feature = "token-embd-file"
+file = "src/llama-model-loader.cpp"
+probe = "if (!is_lazy && !use_mmap && shura_token_embd_file() && tn.tensor == LLM_TENSOR_TOKEN_EMBD && !(flags & TENSOR_DUPLICATED) &&"
+note = "SHURA_TOKEN_EMBD_FILE (D-2): token_embd mapped from the model file by the lazy path"

@@ -1210,6 +1210,49 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
     return true;
 }
 
+bool llama_model_loader::lazy_read::add_forced(const std::string & name, const ggml_tensor * t, const llama_tensor_weight * w) {
+    if (!llama_mmap::SUPPORTED) {
+        return false;
+    }
+    if (w) {
+        ranges[w->idx].emplace_back(w->offs, w->offs + ggml_nbytes(t));
+        tensors.insert(name);
+        forced.insert(name);
+        forced_bytes += ggml_nbytes(t);
+    }
+    return true;
+}
+
+// SHURA (D-1, Fable 04.12): SHURA_EXPERTS_FILE=1 maps the MoE experts that the overrides keep on the CPU (-ncmoe, -ot ...=CPU) from
+// the model file, one tensor at a time, the way the lazy n-gram table is mapped: file pages the system may take back without a
+// write, instead of pinned memory read with the load mode. Everything else loads as before. Off by default.
+static bool shura_experts_file() {
+    static const bool on = [] { const char * e = getenv("SHURA_EXPERTS_FILE"); return e && e[0] == '1'; }();
+    return on;
+}
+
+static bool shura_is_expert_weight(const std::string & name) {
+    static const std::regex re(R"(^blk\.\d+\.ffn_(gate|up|down|gate_up)_(ch|)exps\.weight$)");
+    return std::regex_search(name, re);
+}
+
+// SHURA (D-2, Fable 04.12): SHURA_TOKEN_EMBD_FILE=1 maps the input token embeddings from the file the same way: only the rows of
+// the tokens met are read (the lazy ranges keep MADV_RANDOM, right for rows). Only when the input layer lives on the host.
+static bool shura_token_embd_file() {
+    static const bool on = [] { const char * e = getenv("SHURA_TOKEN_EMBD_FILE"); return e && e[0] == '1'; }();
+    return on;
+}
+
+// the first override that matches the name sends it to the CPU buffer type (the loop in buft_for_tensor takes the first match)
+static bool shura_override_is_cpu(const llama_model_tensor_buft_override * overrides, const std::string & name) {
+    for (; overrides && overrides->pattern != nullptr; ++overrides) {
+        if (std::regex_search(name, std::regex(overrides->pattern))) {
+            return overrides->buft == ggml_backend_cpu_buffer_type();
+        }
+    }
+    return false;
+}
+
 struct ggml_tensor * llama_model_loader::create_tensor(
         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
@@ -1500,6 +1543,15 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     if (flags & TENSOR_READ_LAZY) {
         // the decision must not depend on the load mode, or the memory-fit pass (no_alloc, no mmap)
         is_lazy = lazy.add(tn.str(), cur, no_alloc ? nullptr : &require_weight(tn.str().c_str()));
+    }
+    // SHURA (D-1): the same decision in the memory-fit pass and the real load (it depends on the overrides only)
+    if (!is_lazy && !use_mmap && shura_experts_file() && shura_is_expert_weight(tn.str()) &&
+            shura_override_is_cpu(tensor_buft_overrides, tn.str())) {
+        is_lazy = lazy.add_forced(tn.str(), cur, no_alloc ? nullptr : &require_weight(tn.str().c_str()));
+    }
+    if (!is_lazy && !use_mmap && shura_token_embd_file() && tn.tensor == LLM_TENSOR_TOKEN_EMBD && !(flags & TENSOR_DUPLICATED) &&
+            buft_list_input && !buft_list_input->empty() && ggml_backend_buft_is_host(buft_list_input->front().second)) {
+        is_lazy = lazy.add_forced(tn.str(), cur, no_alloc ? nullptr : &require_weight(tn.str().c_str()));
     }
 
     ggml_tensor t_meta = *cur;
