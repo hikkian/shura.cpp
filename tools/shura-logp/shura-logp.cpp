@@ -344,6 +344,77 @@ static bool read_previous(const std::string & path, const json & header, std::se
     return true;
 }
 
+// SHURA (QWEN4-PORT leak hunt 04.12): SHURA_DUMP=FILE writes, for every graph node whose name contains one of SHURA_DUMP_NAMES
+// (comma list, empty = every node), a 64-bit hash of each token's slice of the node's output. Only calls whose positions contain
+// SHURA_DUMP_AT (default: every call) are dumped. Compare two units with reports/qwen4/leak/dumpdiff.py. Run with -b equal to -ub
+// so that one decode call is one ubatch (the callback then knows the positions). Asking for a node splits the graph there, so a
+// short name list changes the computation least.
+struct dump_t {
+    FILE *                   f    = nullptr;
+    std::vector<std::string> names;
+    int                      at   = -1;
+    std::string              unit;
+    int                      p0   = 0;
+    int                      n    = 0;
+    bool                     on   = false;
+    std::vector<uint8_t>     buf;
+};
+static dump_t g_dump;
+
+static bool dump_wanted(const ggml_tensor * t) {
+    if (!g_dump.on || t->name[0] == '\0') {
+        return false;
+    }
+    if (g_dump.names.empty()) {
+        return true;
+    }
+    for (const std::string & s : g_dump.names) {
+        if (std::strstr(t->name, s.c_str()) != nullptr) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool dump_cb(struct ggml_tensor * t, bool ask, void * /*user_data*/) {
+    if (ask) {
+        return dump_wanted(t);
+    }
+    if (!dump_wanted(t) || !ggml_is_contiguous(t) || g_dump.n <= 1) {
+        return true;
+    }
+    int d = -1;                         // the token dimension: the highest one of size n
+    for (int i = GGML_MAX_DIMS - 1; i >= 1; --i) {
+        if (t->ne[i] == g_dump.n) {
+            d = i;
+            break;
+        }
+    }
+    if (d < 0) {
+        return true;
+    }
+    const size_t nb = ggml_nbytes(t);
+    g_dump.buf.resize(nb);
+    ggml_backend_tensor_get(t, g_dump.buf.data(), 0, nb);
+    // token i of dimension d: every block of nb[d] bytes at i*nb[d] + (outer index)*nb[d+1]
+    int64_t outer = 1;
+    for (int i = d + 1; i < GGML_MAX_DIMS; ++i) {
+        outer *= t->ne[i];
+    }
+    const size_t stride_outer = d + 1 < GGML_MAX_DIMS ? t->nb[d + 1] : 0;
+    std::fprintf(g_dump.f, "{\"u\":\"%s\",\"p0\":%d,\"n\":%d,\"name\":\"%s\",\"op\":\"%s\",\"type\":\"%s\",\"h\":[",
+                 g_dump.unit.c_str(), g_dump.p0, g_dump.n, t->name, ggml_op_desc(t), ggml_type_name(t->type));
+    for (int i = 0; i < g_dump.n; ++i) {
+        uint64_t h = 0xCBF29CE484222325ull;
+        for (int64_t o = 0; o < outer; ++o) {
+            h = hash_bytes(g_dump.buf.data() + (size_t) i * t->nb[d] + (size_t) o * stride_outer, t->nb[d], h);
+        }
+        std::fprintf(g_dump.f, "%s\"%s\"", i ? "," : "", hex64(h).c_str());
+    }
+    std::fprintf(g_dump.f, "]}\n");
+    return true;
+}
+
 static void print_own_usage(const char * argv0) {
     std::fprintf(stderr, "usage: %s --units IN.jsonl --out OUT.jsonl [--reset full|seq] [--step N] <llama.cpp model and context options>\n",
             argv0);
@@ -396,6 +467,31 @@ int main(int argc, char ** argv) {
     }
     params.n_parallel = 1;
     params.n_batch    = std::min(params.n_batch, params.n_ctx);
+
+    if (const char * dp = getenv("SHURA_DUMP"); dp != nullptr && dp[0] != '\0') {
+        g_dump.f = std::fopen(dp, "w");
+        if (g_dump.f == nullptr) {
+            LOG_ERR("cannot open SHURA_DUMP file %s\n", dp);
+            return 1;
+        }
+        if (const char * nm = getenv("SHURA_DUMP_NAMES"); nm != nullptr && nm[0] != '\0') {
+            std::stringstream ss(nm);
+            for (std::string s; std::getline(ss, s, ',');) {
+                if (!s.empty()) {
+                    g_dump.names.push_back(s);
+                }
+            }
+        }
+        if (const char * at = getenv("SHURA_DUMP_AT"); at != nullptr && at[0] != '\0') {
+            g_dump.at = std::atoi(at);
+        }
+        if (params.n_batch != params.n_ubatch) {
+            LOG_WRN("SHURA_DUMP: -b %d differs from -ub %d, the positions in the dump are per call, not per ubatch\n",
+                    params.n_batch, params.n_ubatch);
+        }
+        params.cb_eval           = dump_cb;
+        params.cb_eval_user_data = nullptr;
+    }
 
     llama_backend_init();
     llama_numa_init(params.numa);
@@ -547,7 +643,18 @@ int main(int argc, char ** argv) {
                 const llama_token id = pos == 0 && u.bos_replace ? llama_vocab_bos(vocab) : u.tokens[pos];
                 batch.add(id, pos, 0, pos >= u.score_from);
             }
-            if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+            if (g_dump.f != nullptr) {
+                g_dump.unit = u.id;
+                g_dump.p0   = p0;
+                g_dump.n    = n;
+                g_dump.on   = g_dump.at < 0 || (p0 <= g_dump.at && g_dump.at < p0 + n);
+            }
+            const int rc_dec = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            if (g_dump.f != nullptr) {
+                g_dump.on = false;
+                std::fflush(g_dump.f);
+            }
+            if (rc_dec) {
                 LOG_ERR("unit %s: failed to decode at position %d\n", u.id.c_str(), p0);
                 std::fclose(out);
                 return 1;
