@@ -303,6 +303,7 @@ size_t server_vram::read_free_bytes() const {
 }
 
 void server_vram::publish_vmm_floor() {
+    vmm_floor_bytes_.store((size_t) std::max(0, core_.policy.target_mib()) * mib);
     llama_kv_vmm_set_vram_floor((size_t) std::max(0, core_.policy.target_mib()) * mib,
             [](void * data) { return static_cast<server_vram *>(data)->read_free_bytes(); },
             [](size_t bytes, void * data) { return static_cast<server_vram *>(data)->reclaim_for_kv(bytes); },
@@ -383,9 +384,20 @@ bool server_vram::reclaim_for_kv(size_t bytes) {
         return false;
     }
     const size_t free_before = read_free_bytes();
-    const size_t target = info.size - std::min(info.size, bytes);
+    // QWEN4-PORT (04.12): ask one chunk more than the deficit. A bank sized to the exact deficit left free VRAM a few MiB above the
+    // floor; a small desk change between the release and the allocation then failed the smaller and the old size alike and the
+    // cache went empty (IQ3_XXS, 100k read: 1322 MiB given back for 16 MiB asked, the answers ran without the cache).
+    const size_t slack = chunk_bytes_ > 0 ? chunk_bytes_ : (size_t(64) << 20);
+    const size_t target = info.size - std::min(info.size, bytes + slack);
     size_t after = resize_cache(target, false);
-    if (target > 0 && after >= info.size) {
+    if (target > 0 && after == 0) {
+        // both allocations failed and the cache is empty: size it from the card as it is now (nothing of ours awaits release)
+        const size_t free_now = read_free_bytes();
+        const size_t floor    = vmm_floor_bytes_.load();
+        if (free_now != llama_kv_vmm_unknown_free && free_now > floor + bytes + 2 * slack) {
+            after = resize_cache(std::min(target, free_now - floor - bytes - 2 * slack), false);
+        }
+    } else if (target > 0 && after >= info.size) {
         after = resize_cache(0, false);
     }
     if (after >= info.size) {
@@ -402,6 +414,7 @@ bool server_vram::reclaim_for_kv(size_t bytes) {
     }
     LOG_INF("vram governor: KV growth reclaimed %.1f MiB from the expert cache (asked %.1f MiB)\n",
             (info.size - after) / double(mib), bytes / double(mib));
+    kv_reclaimed_.store(true);
     return true;
 }
 
@@ -466,6 +479,9 @@ void server_vram::loop() {
         vram_inputs in;
         in.now_s = now; in.free_mib = free_mib; in.ready = core_ready_.load(); in.busy = busy_ ? busy_() : false; in.big_prefill = big_prefill_ ? big_prefill_() : false;
         refresh_geometry(geom_);
+        if (kv_reclaimed_.exchange(false)) {
+            core_.note_kv_reclaim();
+        }
         const vram_action act = core_.step(in, geom_);
         if (act.kind == vram_action_kind::SET_CHUNKS && act.chunks != geom_.chunks) {
             const int32_t before = geom_.chunks;

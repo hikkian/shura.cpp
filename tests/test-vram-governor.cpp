@@ -167,6 +167,21 @@ int main() {
         for (int i = 0; i < 20; i++) { off.tick(); }
         CHECK(off.g.chunks > 0);              // policy off: the cache stays
     }
+    // 6c. QWEN4-PORT: the cache gave memory to our own KV growth (reclaim_for_kv emptied it during a long read): no regrow while the
+    // prompt is still read, then at once when the request decodes, without grow_seconds of calm
+    {
+        sim s = make(9000); s.tick(); const int32_t full = s.g.chunks; CHECK(full > 0);
+        s.busy = true; s.big = true;
+        s.g.chunks = 0; s.gov.reset_calm(s.t); s.gov.note_kv_reclaim();   // what server_vram does after the reclaim
+        for (int i = 0; i < 10; i++) { s.tick(); }
+        CHECK(s.g.chunks == 0);                 // still reading: no grow (busy, calm not reached)
+        s.big = false; s.tick();                // decoding, still busy, 2 s after the reclaim
+        CHECK(s.g.chunks == full);
+        sim n = make(9000); n.tick(); n.busy = true;
+        n.g.chunks = 0; n.gov.reset_calm(n.t);  // the same trim without the note (desk pressure): waits for calm and idle
+        for (int i = 0; i < 10; i++) { n.tick(); }
+        CHECK(n.g.chunks == 0);
+    }
     // 7. hard geometry limit
     {
         sim s = make(2000); s.g.max_chunks = 10; s.tick();

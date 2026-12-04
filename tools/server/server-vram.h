@@ -85,6 +85,10 @@ private:
     size_t read_free_bytes() const;
     void publish_vmm_floor();
     bool reclaim_for_kv(size_t bytes);
+    // QWEN4-PORT: set by reclaim_for_kv (which must not take mu_), taken by the governor loop: grow back after the read
+    std::atomic<bool> kv_reclaimed_{false};
+    // the VMM floor last published (reclaim_for_kv reads it without mu_)
+    std::atomic<size_t> vmm_floor_bytes_{0};
     int32_t read_proc_vram_mib();
     void refresh_geometry(vram_cache_geometry & g);
     bool apply_chunks(int32_t chunks, const std::string & why, double now_s, bool urgent = false);

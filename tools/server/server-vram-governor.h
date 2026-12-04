@@ -293,6 +293,15 @@ public:
         low_polls_ = 0;
         stall_since_ = -1;
 
+        // QWEN4-PORT (04.12): a trim for our own KV growth is not desk pressure: once no large prompt is being read, grow back at
+        // once instead of after grow_seconds of calm (a 100k read emptied the cache and the answers ran 30 s without it)
+        if (kv_refill_ && !in.big_prefill) {
+            kv_refill_  = false;
+            refill_now_ = true;
+            calm_since_ = in.now_s - policy.grow_seconds;
+            last_reason = "kv_refill";
+        }
+
         // 3. grow into the room above target + hysteresis, only when idle and calm
         const int32_t room = in.free_mib - target_mib - policy.hysteresis_mib;
         if ((!in.busy || refill_now_) && g.chunks < cap && room >= vram_size_mib(g, g.chunks + 1) - vram_size_mib(g, g.chunks) &&
@@ -399,6 +408,8 @@ public:
     }
 
     void reset_calm(double now_s) { calm_since_ = now_s; }
+    // QWEN4-PORT: the expert cache gave memory to the KV cache (see server_vram::reclaim_for_kv)
+    void note_kv_reclaim() { kv_refill_ = true; }
 
 private:
     double  calm_since_ = 0;
@@ -406,6 +417,7 @@ private:
     double  stall_since_ = -1;
     bool    yielding_ = false;
     bool    refill_now_ = false;
+    bool    kv_refill_  = false;
     bool    below_       = false;
     double  below_since_ = 0;
     int32_t last_free_mib_  = 0;
