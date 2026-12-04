@@ -161,6 +161,9 @@ LLAMA_API float * llama_get_embeddings_pool_span(struct llama_context * ctx, int
 // 0 (default) is seen by all, scope k > 0 is hidden from other scopes in full attn layers
 LLAMA_API bool llama_batch_ext_set_attn_scope(struct llama_batch_ext * batch, int32_t idx, int32_t scope);
 
+// Mark a prompt entry so QSA uses the dense mask for its ubatch.
+LLAMA_API bool llama_batch_ext_mark_prompt(struct llama_batch_ext * batch, int32_t idx);
+
 // Label of option i of a decision model ("<arch>.decision.labels"), nullptr past the last one
 LLAMA_API const char * llama_model_decision_label(const struct llama_model * model, uint32_t i);
 

@@ -168,7 +168,7 @@ struct server_batch {
         llama_token token;
         std::array<llama_pos, GGML_MROPE_SECTIONS> pos; // only pos[0] is used for text tokens
         bool output;
-        bool is_prompt; // for stats tracking
+        bool is_prompt;
         int32_t span = 0;
         int32_t span_type = 0;
         int32_t attn_scope = 0;
@@ -274,6 +274,7 @@ struct server_batch {
             view.tokens.back().span       = t.span;
             view.tokens.back().span_type  = t.span_type;
             view.tokens.back().attn_scope = t.attn_scope;
+            view.tokens.back().is_prompt  = t.is_prompt;
         }
     }
 };

@@ -87,6 +87,7 @@ struct llama_ubatch {
 
     // the llama_ubatch pointers above point to this data if set. otherwise - point to external non-owning data
     std::shared_ptr<data_t> data;
+    bool has_prompt = false;
 };
 
 // a span of a ubatch, see llama_batch_ext_set_pool_span()
@@ -135,6 +136,7 @@ struct llama_batch_ext {
         int32_t      embd_row = -1; // row of ctx_other's layer input device buffer used as embd, -1 if none
         int32_t      state_row = -1; // row of ctx_state_src's h_nextn device buffer used as state, -1 if none
         bool         output = false; // TODO: have dedicated output flags
+        bool         is_prompt = false;
         int32_t      span = 0; // see llama_batch_ext_set_pool_span()
         int32_t      attn_scope = 0; // see llama_batch_ext_set_attn_scope()
         std::unordered_set<llama_seq_id> seq_ids;
@@ -262,6 +264,7 @@ private:
     std::vector<llama_seq_id>   seq_id_unq;
     std::vector<int32_t>        seq_idx;
     std::vector<int8_t>         output;
+    std::vector<int8_t>         is_prompt;  // empty if no entry is marked as prompt
     std::vector<int32_t>        span;       // empty if no entry has one
     uint32_t                    n_spans = 0;
     std::vector<int32_t>        span_type;  // empty if no entry has a span

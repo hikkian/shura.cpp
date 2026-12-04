@@ -1158,6 +1158,7 @@ struct common_batch {
         int32_t      attn_scope = 0; // see llama_batch_ext_set_attn_scope()
         int32_t      embd_row = -1; // see add_embd_row(), -1 if none
         int32_t      state_row = -1; // see set_embd_state_row(), -1 if none
+        bool         is_prompt = false;
     };
 
     std::vector<token> tokens; // mirror of the entries, tokens[i] describes batch index i

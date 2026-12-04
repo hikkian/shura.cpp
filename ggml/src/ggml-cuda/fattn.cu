@@ -777,7 +777,9 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel_impl(const int device, 
 
     // without a bias only the MMA and vec kernels read K/V through kv_rows
     if (kv_rows) {
-        if (!(GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) && mask)) {
+        const bool mma_rows = GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc);
+        const bool rdna3_rows = GGML_CUDA_CC_IS_RDNA3(cc) && ggml_flash_attn_ext_get_kv_rows_per_query(dst);
+        if (!mask || (!mma_rows && !rdna3_rows)) {
             return BEST_FATTN_KERNEL_NONE;
         }
         float logit_softcap = 0.0f;
@@ -788,6 +790,11 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel_impl(const int device, 
         const bool vec_rows = n_kv % FATTN_KQ_STRIDE == 0 &&
             (K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) && K->type != GGML_TYPE_F32 && V->type != GGML_TYPE_F32 &&
             Q->ne[1] == 1 && logit_softcap == 0.0f && ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr;
+        if (rdna3_rows) {
+            const bool native_k = ggml_is_quantized(K->type) || K->type == GGML_TYPE_BF16;
+            const bool native_v = ggml_is_quantized(V->type) || V->type == GGML_TYPE_BF16;
+            return vec_rows && native_k && native_v ? BEST_FATTN_KERNEL_VEC : BEST_FATTN_KERNEL_NONE;
+        }
         if (vec_rows) {
             return BEST_FATTN_KERNEL_VEC;
         }

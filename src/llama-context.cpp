@@ -365,7 +365,15 @@ llama_context::llama_context(
     {
         cparams.fused_kv_rows = false;
 
+        static const bool qsa_rows_enabled = [] {
+            const char * value = getenv("SHURA_QSA_ROWS");
+            return value && value[0] == '1' && value[1] == '\0';
+        }();
         const char * LLAMA_KV_ROWS_DISABLE = getenv("LLAMA_KV_ROWS_DISABLE");
+        cparams.fused_qsa_rows = false;
+        cparams.auto_qsa_rows = qsa_rows_enabled && !LLAMA_KV_ROWS_DISABLE &&
+            model.arch == LLM_ARCH_QWEN4EXP && hparams.indexer_kpool > 0 &&
+            (cparams.kv_unified || cparams.n_seq_max == 1);
         if (!LLAMA_KV_ROWS_DISABLE) {
             cparams.auto_fkvr = cparams.kv_unified;
         } else {
@@ -666,23 +674,32 @@ llama_context::~llama_context() {
 
 void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint32_t n_seqs) {
     const char * func = __func__;
-    auto resolve = [&](const llm_fused_op_probe & probe, bool & enabled) {
+    auto resolve = [&](const llm_fused_op_probe & probe, bool & enabled, bool qsa = false) {
         if (!enabled) {
             return;
         }
 
-        const uint32_t n_tokens_probe = probe.n_tokens_per_seq*n_seqs;
+        const uint32_t n_seqs_probe = qsa ? 1 : n_seqs;
+        const uint32_t n_tokens_probe = probe.n_tokens_per_seq*n_seqs_probe;
 
-        auto * gf = graph_reserve(n_tokens_probe, n_seqs, n_tokens_probe, mctx, true);
+        auto * gf = graph_reserve(n_tokens_probe, n_seqs_probe, n_tokens_probe, mctx, true);
         if (!gf) {
             throw std::runtime_error(std::string("failed to reserve graph for ") + probe.name + " check");
         }
 
         bool device_mismatch = false;
+        bool found = false;
         for (const auto & node : get_gf_res_reserve()->get_fused_nodes()) {
             if (node.op != probe.op) {
                 continue;
             }
+
+            if (qsa && node.tensor->op != GGML_OP_TOP_K_ROWS &&
+                    (node.tensor->op != GGML_OP_FLASH_ATTN_EXT ||
+                     !ggml_flash_attn_ext_get_kv_rows_per_query(node.tensor))) {
+                continue;
+            }
+            found = true;
 
             GGML_ASSERT(node.il >= 0);
 
@@ -693,7 +710,8 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
             // but is still wrong for cases like --no-kv-offload.
             ggml_backend_dev_t device_layer = model.dev_layer(node.il);
 
-            if (device_fused != device_layer) {
+            if (device_fused != device_layer ||
+                    (qsa && (!device_layer || !ggml_backend_dev_supports_op(device_layer, node.tensor)))) {
                 LLAMA_LOG_WARN("%s: layer %d is assigned to device %s but %s "
                         "is assigned to device %s (usually due to missing support)\n",
                         func, node.il,
@@ -705,7 +723,9 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
             }
         }
 
-        if (device_mismatch) {
+        if (qsa && !found) {
+            enabled = false;
+        } else if (device_mismatch) {
             enabled = false;
             LLAMA_LOG_WARN("%s: %s not supported, set to disabled\n", func, probe.name);
         } else {
@@ -738,6 +758,14 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         LLAMA_LOG_INFO("%s: resolving fused top-k mask support:\n", func);
         resolve(llm_fused_op_top_k_mask_probe, cparams.fused_top_k_mask);
         cparams.auto_ftkm = false;
+    }
+
+    if (cparams.auto_qsa_rows) {
+        auto probe = llm_fused_op_flash_attn_kv_rows_probe;
+        probe.name = "QSA Flash Attention over K/V rows";
+        cparams.fused_qsa_rows = cparams.flash_attn && cparams.fused_top_k_mask;
+        resolve(probe, cparams.fused_qsa_rows, true);
+        cparams.auto_qsa_rows = false;
     }
 }
 

@@ -277,6 +277,10 @@ bool llama_batch_allocr::init(
     // kept empty if no entry has one
     for (int32_t i = 0; i < n_tok; ++i) {
         const auto & tok = batch_inp.tokens[i];
+        if (tok.is_prompt) {
+            is_prompt.resize(n_tok, 0);
+            is_prompt[i] = true;
+        }
         if (tok.span != 0) {
             span.resize(n_tok, 0);
             span_type.resize(n_tok, LLAMA_POOL_SPAN_TYPE_DEFAULT);
@@ -951,6 +955,7 @@ void llama_batch_allocr::clear() {
     seq_id      .clear();
     seq_id_unq  .clear();
     output      .clear();
+    is_prompt   .clear();
     span        .clear();
     n_spans = 0;
     span_type   .clear();
@@ -1018,8 +1023,10 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
     udata->seq_id_data.reserve(n_tokens);
 
     seq_set_t seq_set_unq;
+    bool has_prompt = false;
 
     for (size_t i = 0; i < idxs.size(); ++i) {
+        has_prompt |= !is_prompt.empty() && is_prompt[idxs[i]];
         if (use_token) {
             udata->token[i] = batch.token[idxs[i]];
         }
@@ -1107,6 +1114,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
         /*.span_type    =*/ udata->span_type.empty() ? nullptr : udata->span_type.data(),
         /*.attn_scope   =*/ udata->attn_scope.empty() ? nullptr : udata->attn_scope.data(),
         /*.data         =*/ std::move(udata),
+        /*.has_prompt   =*/ has_prompt,
     };
 
     if (debug > 0) {
@@ -1616,6 +1624,14 @@ bool llama_batch_ext_set_pool_span_type(llama_batch_ext * batch, int32_t span, l
 
 bool llama_batch_ext_set_attn_scope(llama_batch_ext * batch, int32_t idx, int32_t scope) {
     return batch->set_attn_scope(idx, scope);
+}
+
+bool llama_batch_ext_mark_prompt(llama_batch_ext * batch, int32_t idx) {
+    if (idx < 0 || idx >= (int32_t) batch->tokens.size()) {
+        return false;
+    }
+    batch->tokens[idx].is_prompt = true;
+    return true;
 }
 
 // llama_batch_compat
