@@ -144,7 +144,14 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
         return false;
     }
 
-    if (GGML_CUDA_CC_IS_GCN(cc)) {
+    // SHURA (QWEN4-PORT, TILE-SPARSE): SHURA_FA_TILE_SPARSE_RDNA3=1 also lets RDNA3 take the sparse tile kernel (QSA decode with an
+    // f16 KV cache: the selection of ~2k cells instead of every cell). The kernel is compiled for every HIP target; upstream tuned
+    // the thresholds below on GCN only. Off by default.
+    static const bool rdna3_sparse = [] {
+        const char * v = getenv("SHURA_FA_TILE_SPARSE_RDNA3");
+        return v != nullptr && v[0] == '1';
+    }();
+    if (GGML_CUDA_CC_IS_GCN(cc) || (rdna3_sparse && GGML_CUDA_CC_IS_RDNA3(cc))) {
         // Sparse compaction is not beneficial when the selected positions exceed 25% of the KV cache.
         if (n_kv_max > n_kv/4) {
             return false;

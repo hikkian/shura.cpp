@@ -383,3 +383,9 @@ feature = "idx-type"
 file = "src/llama-memory-hybrid-idx.cpp"
 probe = "model, no_alloc, hparams_idx, llama_idx_cache_type(type_k), type_v, v_trans, offload, unified,"
 note = "SHURA_IDX_TYPE: the indexer cache of qwen4exp/glm5-next gets its own type"
+
+[[hook]]
+feature = "tile-sparse-rdna3"
+file = "ggml/src/ggml-cuda/fattn.cu"
+probe = "if (GGML_CUDA_CC_IS_GCN(cc) || (rdna3_sparse && GGML_CUDA_CC_IS_RDNA3(cc))) {"
+note = "ggml_cuda_flash_attn_ext_tile_shall_use_sparse: SHURA_FA_TILE_SPARSE_RDNA3"
