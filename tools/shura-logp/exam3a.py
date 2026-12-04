@@ -444,13 +444,16 @@ class Matrix:
                 run("cpu-experts", env={"GGML_OP_OFFLOAD_MIN_BATCH": "1000000"}),
             )
 
+        # the cache size of the "on" side: EXAM_A5_CACHE_MIB (Qwen4 on a 16 GB card: 256; Inkling: 770)
+        cache_mib = os.environ.get("EXAM_A5_CACHE_MIB", "770")
+
         def cache():
             self.rounding_pair(
                 "A5",
-                "кэш экспертов 770 МиБ против 0",
+                f"кэш экспертов {cache_mib} МиБ против 0",
                 "A5.moe-cache",
                 run("moe-cache0", change={"--moe-cache-mib": "0"}),
-                run("moe-cache770", change={"--moe-cache-mib": "770"}),
+                run(f"moe-cache{cache_mib}", change={"--moe-cache-mib": cache_mib}),
             )
 
         def loop():
