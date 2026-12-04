@@ -12,6 +12,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
+#include <limits>
+#include <numeric>
 #include <ctime>
 #include <fstream>
 #include <mutex>
@@ -1672,6 +1675,197 @@ static void multiple_choice_score(llama_context * ctx, const common_params & par
     LOG_INF("\n");
 }
 
+static int kl_topk(llama_context * ctx, const common_params & params, int n_ctx, int topk) {
+    const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
+    const int n_vocab = llama_vocab_n_tokens(vocab);
+    const int window = 1024;
+    const bool reading = params.kl_divergence;
+    if (params.logits_file.empty() || params.ppl_stride > 0 || topk > n_vocab) {
+        LOG_ERR("%s: top-K requires a logits file, no stride, and K <= vocabulary size\n", __func__);
+        return 1;
+    }
+
+    std::ifstream in;
+    std::ofstream out;
+    int n_chunk = 0;
+    std::vector<llama_token> tokens;
+    if (reading) {
+        in.open(params.logits_file, std::ios::binary);
+        char magic[8];
+        int file_ctx, file_vocab, file_k, file_window;
+        if (!in.read(magic, 8) || std::memcmp(magic, "_kl_top_", 8) != 0 ||
+            !in.read((char *) &file_ctx, sizeof(file_ctx)) || !in.read((char *) &file_vocab, sizeof(file_vocab)) ||
+            !in.read((char *) &n_chunk, sizeof(n_chunk)) || !in.read((char *) &file_k, sizeof(file_k)) ||
+            !in.read((char *) &file_window, sizeof(file_window))) {
+            LOG_ERR("%s: invalid top-K header\n", __func__);
+            return 1;
+        }
+        if (file_ctx < 2 || file_ctx > (int) llama_n_ctx(ctx) || file_vocab != n_vocab || n_chunk <= 0 ||
+            file_k != topk || file_window != window || size_t(n_chunk) > tokens.max_size()/size_t(file_ctx)) {
+            LOG_ERR("%s: incompatible top-K header\n", __func__);
+            return 1;
+        }
+        n_ctx = file_ctx;
+        tokens.resize(size_t(n_ctx)*n_chunk);
+        if (!in.read((char *) tokens.data(), tokens.size()*sizeof(tokens[0]))) {
+            LOG_ERR("%s: failed to read tokens\n", __func__);
+            return 1;
+        }
+    } else {
+        tokens = common_tokenize(ctx, params.prompt, true);
+        n_chunk = tokens.size()/n_ctx;
+        if (params.n_chunks >= 0) {
+            n_chunk = std::min(n_chunk, params.n_chunks);
+        }
+        if (n_ctx < 2 || n_chunk < 1) {
+            LOG_ERR("%s: not enough tokens for a context chunk\n", __func__);
+            return 1;
+        }
+        out.open(params.logits_file, std::ios::binary);
+        out.write("_kl_top_", 8);
+        out.write((const char *) &n_ctx, sizeof(n_ctx));
+        out.write((const char *) &n_vocab, sizeof(n_vocab));
+        out.write((const char *) &n_chunk, sizeof(n_chunk));
+        out.write((const char *) &topk, sizeof(topk));
+        out.write((const char *) &window, sizeof(window));
+        out.write((const char *) tokens.data(), size_t(n_ctx)*n_chunk*sizeof(tokens[0]));
+        if (!out) {
+            LOG_ERR("%s: failed to write header\n", __func__);
+            return 1;
+        }
+    }
+
+    const int first = std::max(0, n_ctx - window);
+    const int n_batch = std::min(params.n_batch, n_ctx);
+    const int n_rows = n_ctx - first;
+    common_batch batch(ctx);
+    std::vector<int> ids(n_vocab);
+    std::vector<float> base_logp(topk);
+    std::vector<char> selected(n_vocab);
+    double sum_kld = 0, sum_kld2 = 0, sum_nll = 0;
+    std::vector<float> all_kld;
+    size_t count = 0, same = 0, nll_count = 0;
+
+    for (int chunk = 0; chunk < n_chunk; ++chunk) {
+        int stored = n_rows;
+        if (reading) {
+            if (!in.read((char *) &stored, sizeof(stored)) || stored != n_rows) {
+                LOG_ERR("%s: invalid position count in chunk %d\n", __func__, chunk);
+                return 1;
+            }
+        } else {
+            out.write((const char *) &stored, sizeof(stored));
+        }
+        llama_memory_clear(llama_get_memory(ctx), true);
+        for (int offset = 0; offset < n_ctx; offset += n_batch) {
+            const int size = std::min(n_batch, n_ctx - offset);
+            batch.clear();
+            for (int j = 0; j < size; ++j) {
+                const int pos = offset + j;
+                llama_token token = tokens[size_t(chunk)*n_ctx + pos];
+                if (pos == 0 && llama_vocab_get_add_bos(vocab)) {
+                    token = llama_vocab_bos(vocab);
+                }
+                batch.add(token, pos, 0, pos >= first);
+            }
+            if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                LOG_ERR("%s: failed to decode\n", __func__);
+                return 1;
+            }
+            const float * logits = llama_get_logits(ctx);
+            for (int pos = std::max(first, offset); pos < offset + size; ++pos) {
+                const float * row = logits + size_t(pos - std::max(first, offset))*n_vocab;
+                const int imax = std::max_element(row, row + n_vocab) - row;
+                const double max_logit = row[imax];
+                double total = 0;
+                for (int v = 0; v < n_vocab; ++v) {
+                    total += std::exp(double(row[v]) - max_logit);
+                }
+                const double log_total = std::log(total);
+                if (!reading) {
+                    std::iota(ids.begin(), ids.end(), 0);
+                    std::partial_sort(ids.begin(), ids.begin() + topk, ids.end(), [row] (int a, int b) {
+                        return row[a] == row[b] ? a < b : row[a] > row[b];
+                    });
+                    std::fill(selected.begin(), selected.end(), 0);
+                    for (int k = 0; k < topk; ++k) {
+                        selected[ids[k]] = 1;
+                        const float lp = row[ids[k]] - max_logit - log_total;
+                        out.write((const char *) &ids[k], sizeof(ids[k]));
+                        out.write((const char *) &lp, sizeof(lp));
+                    }
+                    double tail = 0;
+                    for (int v = 0; v < n_vocab; ++v) {
+                        if (!selected[v]) tail += std::exp(double(row[v]) - max_logit);
+                    }
+                    const float log_tail = tail > 0 ? std::log(tail) - log_total : -std::numeric_limits<float>::infinity();
+                    out.write((const char *) &log_tail, sizeof(log_tail));
+                    if (pos + 1 < n_ctx) {
+                        sum_nll += max_logit + log_total - row[tokens[size_t(chunk)*n_ctx + pos + 1]];
+                        ++nll_count;
+                    }
+                } else {
+                    std::fill(selected.begin(), selected.end(), 0);
+                    for (int k = 0; k < topk; ++k) {
+                        if (!in.read((char *) &ids[k], sizeof(ids[k])) || !in.read((char *) &base_logp[k], sizeof(base_logp[k])) ||
+                            ids[k] < 0 || ids[k] >= n_vocab || selected[ids[k]] || !std::isfinite(base_logp[k]) || base_logp[k] > 0) {
+                            LOG_ERR("%s: invalid top-K entry in chunk %d\n", __func__, chunk);
+                            return 1;
+                        }
+                        selected[ids[k]] = 1;
+                    }
+                    float base_tail;
+                    if (!in.read((char *) &base_tail, sizeof(base_tail)) || std::isnan(base_tail) || base_tail > 0) {
+                        LOG_ERR("%s: invalid tail in chunk %d\n", __func__, chunk);
+                        return 1;
+                    }
+                    double tail = 0, value = 0;
+                    for (int v = 0; v < n_vocab; ++v) {
+                        if (!selected[v]) tail += std::exp(double(row[v]) - max_logit);
+                    }
+                    for (int k = 0; k < topk; ++k) {
+                        value += std::exp(double(base_logp[k]))*(base_logp[k] - (row[ids[k]] - max_logit - log_total));
+                    }
+                    if (std::isfinite(base_tail)) {
+                        value += std::exp(double(base_tail))*(base_tail - (tail > 0 ? std::log(tail) - log_total : -std::numeric_limits<double>::infinity()));
+                    }
+                    sum_kld += value;
+                    sum_kld2 += value*value;
+                    all_kld.push_back(float(value));
+                    same += ids[0] == imax;
+                    ++count;
+                }
+            }
+        }
+        if (!reading && !out) {
+            LOG_ERR("%s: failed to write chunk %d\n", __func__, chunk);
+            return 1;
+        }
+        if (!reading && nll_count) LOG("[%d]%.4lf,", chunk + 1, std::exp(sum_nll/nll_count));
+    }
+    if (reading) {
+        const double mean = sum_kld/count;
+        const double variance = std::max(0.0, sum_kld2/count - mean*mean);
+        const double uncertainty = count > 1 ? std::sqrt(variance/(count - 1)) : 0;
+        const double fraction = double(same)/count;
+        const double same_unc = count > 1 ? std::sqrt(fraction*(1 - fraction)/(count - 1)) : 0;
+        LOG("====== KL divergence statistics ======\n");
+        LOG("Mean    KLD: %10.6lf ± %10.6lf\n", mean, uncertainty);
+        LOG("Same top p: %6.3lf ± %5.3lf %%\n", 100*fraction, 100*same_unc);
+        std::sort(all_kld.begin(), all_kld.end());
+        if (!all_kld.empty()) LOG("KLD p99: %10.6f\n", all_kld[size_t(0.99*(all_kld.size() - 1))]);
+        LOG("KL_TOPK K=%d positions=%zu\n", topk, count);
+    } else {
+        out.close();
+        if (!out) {
+            LOG_ERR("%s: failed to close logits file\n", __func__);
+            return 1;
+        }
+        LOG("\n");
+    }
+    return 0;
+}
+
 static void kl_divergence(llama_context * ctx, const common_params & params) {
     const llama_model * model = llama_get_model(ctx);
     const llama_vocab * vocab = llama_model_get_vocab(model);
@@ -2054,6 +2248,19 @@ int llama_perplexity(int argc, char ** argv) {
     {
         LOG_INF("\n");
         LOG_INF("%s\n", common_params_get_system_info(params).c_str());
+    }
+
+    const char * topk_env = std::getenv("SHURA_KL_TOPK");
+    if (topk_env && (params.kl_divergence || !params.logits_file.empty())) {
+        char * end = nullptr;
+        const long parsed = std::strtol(topk_env, &end, 10);
+        if (end == topk_env || *end || parsed < 1 || parsed > std::numeric_limits<int>::max()) {
+            LOG_ERR("%s: invalid SHURA_KL_TOPK value\n", __func__);
+            return 1;
+        }
+        const int result = kl_topk(ctx, params, n_ctx, parsed == 1 ? 64 : int(parsed));
+        llama_backend_free();
+        return result;
     }
 
     struct results_perplexity results;
