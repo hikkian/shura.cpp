@@ -2182,7 +2182,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             posix_madvise((void *) beg, (uintptr_t) t->data + ggml_nbytes(t) - beg, POSIX_MADV_NORMAL);
 #endif
         }
-        llama_prefetch(std::move(mr));
+        // SHURA_EXPERTS_PREFETCH=0: no load-time WILLNEED (a run under a memory ceiling far below the expert bytes, e.g. a Q8_0
+        // reference; the per-portion WILLNEED in sched_copy_experts stays)
+        const char * pf = getenv("SHURA_EXPERTS_PREFETCH");
+        if (!(pf && pf[0] == '0')) {
+            llama_prefetch(std::move(mr));
+        }
         LLAMA_LOG_INFO("%s: SHURA_EXPERTS_FILE / SHURA_TOKEN_EMBD_FILE: %.1f MiB mapped from the model file, not pinned (%zu expert tensors)\n",
                 __func__, ml.lazy.forced_bytes / 1048576.0, file_experts.size());
     }
