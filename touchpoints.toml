@@ -3,6 +3,11 @@
 # is still present in its file; a missing one means upstream moved the code and the hook has to be re-placed. Each carried-over part
 # adds its hooks here.
 
+[[hook]]
+feature = "fa-edge"
+file = "ggml/src/ggml-cuda/fattn-mma-f16.cuh"
+probe = 'getenv("SHURA_FA_EDGE")'
+
 # ---- step 1: small parts ----
 
 [[hook]]

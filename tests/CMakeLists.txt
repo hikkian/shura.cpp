@@ -380,6 +380,7 @@ if (GGML_METAL AND NOT GGML_BACKEND_DL)
 endif()
 
 llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
+llama_build(test-fa-edge.cpp LINK ggml)
 llama_build(test-sched-loop-experts.cpp LINK ggml)
 
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)
