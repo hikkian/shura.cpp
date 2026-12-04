@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <iterator>
 #include <stdexcept>
 #include <type_traits>
@@ -15,6 +17,28 @@
 //
 // llama_memory_hybrid_idx
 //
+
+// SHURA (QWEN4-PORT, IDX-TYPE): SHURA_IDX_TYPE=<f16|q8_0|...> gives the indexer cache its own type. Without it the indexer keys
+// take the attention cache's type_k, so `-ctk q4_0` also quantizes the keys that choose the attended blocks (written without a
+// Hadamard rotation). Unset or invalid: the upstream behaviour.
+static ggml_type llama_idx_cache_type(ggml_type type_k) {
+    const char * value = std::getenv("SHURA_IDX_TYPE");
+    if (value == nullptr || value[0] == '\0') {
+        return type_k;
+    }
+    static const ggml_type allowed[] = {
+        GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1, GGML_TYPE_Q5_0,
+        GGML_TYPE_Q4_1, GGML_TYPE_Q4_0, GGML_TYPE_IQ4_NL,
+    };
+    for (ggml_type t : allowed) {
+        if (std::strcmp(ggml_type_name(t), value) == 0) {
+            LLAMA_LOG_INFO("%s: SHURA_IDX_TYPE: indexer cache in %s (attention cache K in %s)\n", __func__, value, ggml_type_name(type_k));
+            return t;
+        }
+    }
+    LLAMA_LOG_WARN("%s: SHURA_IDX_TYPE=%s is not a KV cache type, the indexer cache keeps %s\n", __func__, value, ggml_type_name(type_k));
+    return type_k;
+}
 
 llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         const llama_model & model,
@@ -68,7 +92,7 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         // Padded k-pool writes can choose any row that is not a pool representative.
         const bool allow_vmm = hparams_idx.indexer_kpool == 0;
         return new llama_kv_cache(
-            model, no_alloc, hparams_idx, type_k, type_v, v_trans, offload, unified,
+            model, no_alloc, hparams_idx, llama_idx_cache_type(type_k), type_v, v_trans, offload, unified,
             kv_size, n_seq_max, n_swa, swa_type,
             nullptr, filter_idx, nullptr, nullptr, "idx_", false, allow_vmm);
     }()) {}
