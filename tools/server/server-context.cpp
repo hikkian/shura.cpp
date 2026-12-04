@@ -1,5 +1,9 @@
 #include "server-context.h"
+#include "server-ckpt-spill.h"
 #include <atomic>
+#include <chrono>
+#include <cerrno>
+#include <cstring>
 #include <thread>
 #include "base64.hpp"
 #include "server-chat.h"
@@ -276,6 +280,7 @@ struct server_batch {
 
 struct server_slot {
     int id;
+    uint64_t ckpt_spill_bytes_written = 0;
 
     llama_context * ctx_tgt = nullptr;
     llama_context * ctx_dft = nullptr;
@@ -1149,6 +1154,11 @@ public:
     std::atomic<int> busy_flag{0};
     std::atomic<int> big_prefill_flag{0};
     std::atomic<int64_t> ckpt_bytes{0};
+    std::atomic<int64_t> ckpt_spill_cache_bytes{0};
+    std::unique_ptr<server_ckpt_spill_store> ckpt_spill;
+    bool ckpt_spill_enabled = false;
+    size_t ckpt_spill_keep = 4;
+    uint64_t ckpt_spill_bytes_written = 0;
 
     void start_vram() {
         if (!params_base.vram_governor || ctx_tgt == nullptr) {
@@ -1181,7 +1191,8 @@ public:
         vram->set_host_callback([this]() {
             server_vram::host_parts hp;
             hp.checkpoints_mib = (int32_t) (ckpt_bytes.load() / (1024 * 1024));
-            hp.prompt_cache_mib = prompt_cache ? (int32_t) (prompt_cache->size() / (1024 * 1024)) : 0;
+            hp.prompt_cache_mib = ckpt_spill_enabled ? (int32_t) (ckpt_spill_cache_bytes.load() / (1024 * 1024)) :
+                (prompt_cache ? (int32_t) (prompt_cache->size() / (1024 * 1024)) : 0);
             return hp;
         });
         vram->set_big_prefill_callback([this]() { return big_prefill_flag.load() != 0; });
@@ -1208,6 +1219,7 @@ public:
     }
 
     ~server_context_impl() {
+        if (ckpt_spill_enabled) { SRV_INF("checkpoint spill bytes written: %" PRIu64 "\n", ckpt_spill_bytes_written); }
         if (!sleeping) {
             // destroy() is already called when entering sleeping state
             // we don't call it again here to avoid double free
@@ -1365,6 +1377,28 @@ private:
         const bool is_resume = sleeping;
 
         params_base = params;
+        const char * spill_switch = std::getenv("SHURA_CKPT_SPILL");
+        if (!is_resume && spill_switch && std::strcmp(spill_switch, "1") == 0) {
+            ckpt_spill_enabled = true;
+            const char * keep = std::getenv("SHURA_CKPT_SPILL_KEEP");
+            if (keep && *keep && *keep != '-') {
+                char * end = nullptr;
+                errno = 0;
+                unsigned long long value = std::strtoull(keep, &end, 10);
+                if (!errno && *end == '\0' && value <= SIZE_MAX) { ckpt_spill_keep = (size_t) value; }
+            }
+            const char * dir = std::getenv("SHURA_CKPT_SPILL_DIR");
+            std::string path;
+            if (dir && *dir) { path = dir; }
+            else if (!params.slot_save_path.empty()) {
+                server_ckpt_spill_store::cleanup_process_dirs(params.slot_save_path);
+                path = params.slot_save_path + "/shura-ckpt-" + std::to_string(server_ckpt_spill_store::process_id());
+            }
+            else if (const char * state = std::getenv("XDG_STATE_HOME"); state && *state) { path = std::string(state) + "/shura/ckpt"; }
+            else if (const char * home = std::getenv("HOME")) { path = std::string(home) + "/.local/state/shura/ckpt"; }
+            if (!path.empty()) { ckpt_spill = std::make_unique<server_ckpt_spill_store>(path); }
+            if (!ckpt_spill || !ckpt_spill->ready()) { SRV_WRN("%s", "checkpoint spill directory unavailable; keeping checkpoints in memory\n"); }
+        }
         const auto output_limits = server_output_limits(params_base);
         params_base.n_outputs_max = output_limits.total;
         params_base.n_outputs_max_per_seq = output_limits.per_seq;
@@ -2014,6 +2048,7 @@ private:
             }
         }
 
+        spill_checkpoints(slot);
         prompt_cache->update();
 
         SRV_TRC("prompt cache update took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
@@ -2843,6 +2878,72 @@ private:
         return true;
     }
 
+    bool load_spilled_checkpoint(const server_slot & slot, const common_prompt_checkpoint & src, common_prompt_checkpoint & dst) const {
+        const auto start = std::chrono::steady_clock::now();
+        std::array<std::vector<uint8_t>, 3> data;
+        if (!server_ckpt_spill_store::read(*src.spill_file, data)) {
+            SLT_WRN(slot, "failed to read context checkpoint at n_tokens = %" PRId64 "\n", src.n_tokens);
+            return false;
+        }
+        try {
+            dst.n_tokens = src.n_tokens;
+            dst.pos_min = src.pos_min;
+            dst.pos_max = src.pos_max;
+            dst.id_task = src.id_task;
+            dst.data_tgt.assign(data[0].begin(), data[0].end());
+            dst.data_dft.assign(data[1].begin(), data[1].end());
+            dst.data_spec = std::move(data[2]);
+        } catch (const std::bad_alloc &) {
+            SLT_WRN(slot, "%s", "failed to allocate spilled checkpoint\n");
+            return false;
+        }
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        SLT_INF(slot, "loaded context checkpoint n_tokens = %" PRId64 ", %.3f MiB, %.1f ms\n", src.n_tokens, dst.size() / 1048576.0, ms);
+        return true;
+    }
+
+    void spill_checkpoints(server_slot & slot) {
+        if (!ckpt_spill || !ckpt_spill->ready()) { return; }
+        server_ckpt_spill_older(slot.prompt.checkpoints, ckpt_spill_keep, [&](auto & ptr) {
+            const auto & src = *ptr;
+            if (src.spill_file) { return; }
+            const auto start = std::chrono::steady_clock::now();
+            const std::array<server_ckpt_spill_buffer, 3> buffers = {{{src.data_tgt.data(), src.data_tgt.size()}, {src.data_dft.data(), src.data_dft.size()}, {src.data_spec.data(), src.data_spec.size()}}};
+            uint64_t written = 0;
+            auto file = ckpt_spill->write(slot.id, buffers, written);
+            slot.ckpt_spill_bytes_written += written;
+            ckpt_spill_bytes_written += written;
+            if (!file) {
+                SLT_WRN(slot, "failed to spill context checkpoint at n_tokens = %" PRId64 "\n", src.n_tokens);
+                return;
+            }
+            auto dst = std::make_shared<common_prompt_checkpoint>();
+            dst->n_tokens = src.n_tokens;
+            dst->pos_min = src.pos_min;
+            dst->pos_max = src.pos_max;
+            dst->id_task = src.id_task;
+            dst->spill_file = std::move(file);
+            const double mib = src.size() / 1048576.0;
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+            SLT_INF(slot, "spilled context checkpoint n_tokens = %" PRId64 ", %.3f MiB, %.1f ms\n", src.n_tokens, mib, ms);
+            // Cached prompts can share the old checkpoint; active slots retain their own KEEP window.
+            if (prompt_cache) {
+                for (auto & state : prompt_cache->states) {
+                    for (auto & cached : state.prompt.checkpoints) {
+                        if (cached.get() == ptr.get()) { cached = dst; }
+                    }
+                }
+            }
+            ptr = std::move(dst);
+        });
+        size_t remaining = std::min(ckpt_spill_keep, slot.prompt.checkpoints.size());
+        for (auto it = slot.prompt.checkpoints.rbegin(); remaining > 0; ++it, --remaining) {
+            if (!(*it)->spill_file) { continue; }
+            auto loaded = std::make_shared<common_prompt_checkpoint>();
+            if (load_spilled_checkpoint(slot, **it, *loaded)) { *it = std::move(loaded); }
+        }
+    }
+
     // n_tokens_cur: the number of tokens added to the batch for the current slot
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
         const int id_task = slot.task->id;
@@ -2911,6 +3012,7 @@ private:
                 "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                 (int) slot.prompt.checkpoints.size(), params_base.n_ctx_checkpoints, cur.pos_min,
                 cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
+        spill_checkpoints(slot);
     }
 
     // checkpoints are appended to the slot save file, after the llama state payload
@@ -2969,7 +3071,9 @@ private:
         ckpt_write(ofs, &version, sizeof(version), n_written);
         ckpt_write(ofs, &count,   sizeof(count),   n_written);
         for (const auto & ckpt : slot.prompt.checkpoints) {
-            const auto & cur = *ckpt;
+            common_prompt_checkpoint loaded;
+            if (ckpt->spill_file && !load_spilled_checkpoint(slot, *ckpt, loaded)) { return false; }
+            const auto & cur = ckpt->spill_file ? loaded : *ckpt;
             ckpt_write(ofs, &cur.n_tokens, sizeof(cur.n_tokens), n_written);
             ckpt_write(ofs, &cur.pos_min,  sizeof(cur.pos_min),  n_written);
             ckpt_write(ofs, &cur.pos_max,  sizeof(cur.pos_max),  n_written);
@@ -2988,7 +3092,7 @@ private:
     }
 
     // returns the number of bytes consumed, 0 if there is no usable appendix
-    size_t load_slot_checkpoints(const std::string & filepath, size_t offset, server_slot & slot) const {
+    size_t load_slot_checkpoints(const std::string & filepath, size_t offset, server_slot & slot) {
         std::ifstream ifs(filepath, std::ios::binary | std::ios::ate);
         const size_t file_size = ifs ? (size_t) ifs.tellg() : 0;
         if (!ifs || file_size < offset || !ifs.seekg(offset)) {
@@ -3043,6 +3147,7 @@ private:
             }
         }
         slot.prompt.checkpoints.assign(checkpoints.begin(), checkpoints.end());
+        spill_checkpoints(slot);
         SLT_INF(slot, "restored %zu context checkpoint(s) from '%s'\n", slot.prompt.checkpoints.size(), filepath.c_str());
         return n_read;
     }
@@ -3064,7 +3169,7 @@ private:
             for (const auto & cp : slot.prompt.checkpoints) {
                 const auto & cur = *cp;
                 checkpoint_bytes += sizeof(cur.n_tokens) + sizeof(cur.pos_min) + sizeof(cur.pos_max) +
-                    3 * sizeof(uint64_t) + cur.data_tgt.size() + cur.data_dft.size() + cur.data_spec.size();
+                    3 * sizeof(uint64_t) + (cur.spill_file ? cur.spill_file->sizes[0] + cur.spill_file->sizes[1] + cur.spill_file->sizes[2] : cur.data_tgt.size() + cur.data_dft.size() + cur.data_spec.size());
             }
         }
         size_t draft_bytes = 0;
@@ -3078,6 +3183,7 @@ private:
             draft_bytes += 2 * sizeof(uint32_t) + 2 * sizeof(uint64_t);
         }
         res["n_context_checkpoints"]       = slot.prompt.checkpoints.size();
+        if (ckpt_spill_enabled) { res["ckpt_spill_bytes_written"] = slot.ckpt_spill_bytes_written; }
         res["n_context_checkpoint_bytes"]  = checkpoint_bytes;
         res["n_slot_save_state_bytes"]     = state_bytes + token_bytes;
         res["n_slot_save_draft_bytes"]     = draft_bytes;
@@ -3830,6 +3936,7 @@ private:
                     for (const auto & ckpt : slot.prompt.checkpoints) { cb += ckpt ? (int64_t) ckpt->size() : 0; }
                 }
                 ckpt_bytes.store(cb);
+                if (ckpt_spill_enabled) { ckpt_spill_cache_bytes.store(prompt_cache ? (int64_t) prompt_cache->size() : 0); }
             }
 
 
@@ -4524,12 +4631,15 @@ private:
                                 auto reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min);
 
                                 if (reuse.ckpt) {
-                                    const auto & cur = *reuse.ckpt;
+                                    common_prompt_checkpoint loaded;
+                                    const bool spilled = (bool) reuse.ckpt->spill_file;
+                                    const bool read_ok = !spilled || load_spilled_checkpoint(slot, *reuse.ckpt, loaded);
+                                    const auto & cur = spilled && read_ok ? loaded : *reuse.ckpt;
 
                                     // restore the context checkpoint
-                                    if (!cur.load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
+                                    if (!read_ok || !cur.load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
                                         !cur.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
-                                        if (cur.id_task != -1) {
+                                        if (cur.id_task != -1 && !spilled) {
                                             GGML_ABORT("failed to restore context checkpoint\n");
                                         }
                                         // restored from a slot file, not guaranteed to load - fall back to full prompt re-processing
@@ -4563,6 +4673,7 @@ private:
                                         ++it;
                                     }
                                 }
+                                spill_checkpoints(slot);
                             }
                         }
 
@@ -4961,6 +5072,7 @@ private:
                     slot.prompt.tokens.keep_first(n - info.second);
                     const int64_t keep = (int64_t) slot.prompt.tokens.size();
                     slot.prompt.checkpoints.remove_if([keep](const std::shared_ptr<const common_prompt_checkpoint> & c) { return c && c->n_tokens > keep; });
+                    spill_checkpoints(slot);
                 }
             }
         }

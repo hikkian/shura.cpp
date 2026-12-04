@@ -16,6 +16,8 @@ add_library(${TARGET} STATIC
     server-decision.cpp
     server-decision.h
     server-context.cpp
+    server-ckpt-spill.cpp
+    server-ckpt-spill.h
     server-vram.cpp
     server-vram.h
     server-vram-governor.h

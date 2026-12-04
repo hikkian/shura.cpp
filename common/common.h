@@ -1371,6 +1371,8 @@ struct common_no_init_allocator : std::allocator<T> {
 // sequence state data, filled by llama_state_seq_get_data_ext()
 using common_state_data = std::vector<uint8_t, common_no_init_allocator<uint8_t>>;
 
+struct server_ckpt_spill_file;
+
 struct common_prompt_checkpoint {
     int64_t n_tokens;
 
@@ -1379,6 +1381,9 @@ struct common_prompt_checkpoint {
 
     llama_pos pos_min;
     llama_pos pos_max;
+
+    // Spill files follow shared checkpoints through slot and prompt cache copies.
+    std::shared_ptr<server_ckpt_spill_file> spill_file;
 
     common_state_data data_tgt;
     common_state_data data_dft;

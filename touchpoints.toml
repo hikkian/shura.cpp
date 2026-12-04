@@ -425,3 +425,8 @@ feature = "ple-window"
 file = "src/llama-mmap.cpp"
 probe = 'std::getenv("SHURA_PLE_WINDOW")'
 note = "Opt-in window for qwen4exp per-layer embedding pages"
+
+[[hook]]
+feature = "ckpt-spill"
+file = "tools/server/server-context.cpp"
+probe = 'std::getenv("SHURA_CKPT_SPILL")'
