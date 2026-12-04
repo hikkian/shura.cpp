@@ -9,8 +9,10 @@ Rows (green / red / not checked):
   A1  server: a request in a fresh server against the same request after another one (shorter, longer);
       A1k the same with SHURA_KV_ZERO_REMOVED=0, so that the kernels are checked and not only the zeroing patch
   A2  two texts with a common start that ends at a position not divisible by 4: equal bytes on the common positions
-  A3  server: a request twice, with the prompt cache against a full read; two processes;
-      the same tokens with other output positions
+  A3  server: a request twice, with the prompt cache against a full read; a request restored from the checkpoint of another
+      text with the same start against a fresh read with the same piece borders (172 | 1196 | 1200); two processes;
+      the same tokens with other output positions. Comparisons across different piece borders are not A3: a Qwen4 answer
+      depends on the borders by itself (chunked recurrent scan, MoE kernels by batch size), see the -ub control.
   A4  one prompt read with ubatches 64 / 256 / 1024
   A5  experts on the CPU against the GPU, expert cache on / off, a loop layer in host memory, expert prefetch 0 / 3
   A6  the fast attention kernel against the tile kernel at 1k and 28k (100k with --deep), the log must name both kernels
@@ -697,6 +699,7 @@ class Matrix:
 
     def row_a1(self, rows):
         want1, want3 = "A1" in rows, "A3" in rows
+        code = self.tokens()[0] if want3 else None
         lengths = X_LENGTHS if want1 and self.args.deep else X_LENGTHS[:1]
         variants = [("A1", {}, "как есть")]
         if want1:
@@ -708,7 +711,12 @@ class Matrix:
                 marks = len(requests)
                 cache_rows = want3 and row_name == "A1" and length == lengths[0]
                 if cache_rows:
-                    requests += [body(x), body(x), body(x, cache=True), half, body(x, cache=True)]
+                    # A3 "after another tail" (Opus 04.12): the restored request is compared with a fresh read that has the same
+                    # piece borders. A fresh prompt of N tokens is read as N-4-ub | ub | 4 (server checkpoint offsets), so the
+                    # 1200-token "half" leaves a checkpoint at 172, and the 1200-token request x1200 restored from it is read as
+                    # 172 | 1196 | 1200 - the borders of its own fresh read. Byte equality is required.
+                    x1200 = code[:len(half["prompt"])]
+                    requests += [body(x), body(x), body(x, cache=True), body(x1200), half, body(x1200, cache=True)]
                 try:
                     r = self.server(f"{row_name.lower()}-{length}", env_extra, requests)
                 except (RuntimeError, OSError) as e:
@@ -720,14 +728,14 @@ class Matrix:
                 if cache_rows:
                     q = r[marks:]
                     self.server_rows("A3", "тот же запрос дважды подряд", q[0], q[1])
-                    for i, name in (
-                        (2, "повтор из кэша подсказки против полного чтения"),
-                        (4, "кэш после другого хвоста против полного чтения"),
+                    for i, ref, name in (
+                        (2, 0, "повтор из кэша подсказки против полного чтения"),
+                        (5, 3, "кэш после другого хвоста против свежего чтения с теми же границами порций"),
                     ):
                         if not q[i]["cache_n"]:
                             self.add("A3", name, SKIP, note="сервер ничего не взял из кэша: проверка пустая")
                             continue
-                        self.server_rows("A3", name, q[0], q[i], f"из кэша взято {q[i]['cache_n']} токенов")
+                        self.server_rows("A3", name, q[ref], q[i], f"из кэша взято {q[i]['cache_n']} токенов")
 
     # ---------------------------------------------------------------- A8
 
