@@ -744,12 +744,13 @@ static __global__ void flash_attn_tile(
 
     // Skip unused kernel variants for faster compilation:
 
-#ifndef GCN
+    // SHURA (TILE-SPARSE): RDNA3 keeps the sparse variant too, for SHURA_FA_TILE_SPARSE_RDNA3 (it had no device code there)
+#if !defined(GCN) && !defined(RDNA3)
     if constexpr (use_sparse) {
         NO_DEVICE_CODE;
         return;
     }
-#endif // GCN
+#endif // !defined(GCN) && !defined(RDNA3)
 
     static_assert(!use_sparse || (ncols1 == 1 && !bias_indexed && !use_kv_rows), "bad sparse configuration");
 
