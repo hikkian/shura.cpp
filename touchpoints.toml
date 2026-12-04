@@ -1,0 +1,4 @@
+# Hook points of shura.cpp in upstream llama.cpp files (QWEN4-PORT: the fork restarted from upstream master 59b716523 on 04.12.2026,
+# with only the parts Qwen4 and the Shura gateway need carried over). `scripts/shura-touchpoints.py` checks that every `probe` string
+# is still present in its file; a missing one means upstream moved the code and the hook has to be re-placed. Each carried-over part
+# adds its hooks here.

@@ -1,0 +1,7 @@
+cf966a5d3bfdb4c3dab146c0b12a22b85a30aa449ed010a5ee3cf04ddeb5302e  .info/version
+5f6db6a4649a4f75d1a40f4a21fafa9e1448fdadc0c530726759af3c5dc8869e  lib/libamdhip64.so.7.17.26434-0000000
+af69df3c272062c729f31103e6f47350664824c02bcf3b4dd64bd73e07f4bb1b  lib/librocblas.so.5.8
+add4ca5f0e9f27e58375d36b73b2a989faa420540801156e5b524b8d1076bfa4  lib/libhipblas.so.3.8
+2a10b4ff871bb7f502d5113f7f6b3c3968d451a9dfdb0c07d22be46aedff08de  lib/libhipblaslt.so.1.5
+7c0bca5771a9a9748ccf22aece01169f5e2dacbd64e9e4c2cfbe6678a6b405d5  lib/llvm/bin/clang-24
+1ba5b9853cac116654fccc98dbda33021b2e40a311ee778846327bc1b3ee4dff  bin/hipconfig
