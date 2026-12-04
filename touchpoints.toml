@@ -2,3 +2,378 @@
 # with only the parts Qwen4 and the Shura gateway need carried over). `scripts/shura-touchpoints.py` checks that every `probe` string
 # is still present in its file; a missing one means upstream moved the code and the hook has to be re-placed. Each carried-over part
 # adds its hooks here.
+
+# ---- step 1: small parts ----
+
+[[hook]]
+feature = "abort-backtrace"
+file = "common/common.cpp"
+probe = "common_install_abort_backtrace"
+
+[[hook]]
+feature = "abort-backtrace"
+file = "tools/server/server.cpp"
+probe = "common_install_abort_backtrace(); // SHURA (HEAPBUG1)"
+note = "inside server_install_signal_handlers()"
+
+[[hook]]
+feature = "op-failure-diagnostic"
+file = "ggml/src/ggml-cuda/ggml-cuda.cu"
+probe = "PFAULT1 op=%s"
+note = "after cudaGetLastError() in ggml_cuda_compute_forward"
+
+[[hook]]
+feature = "slot-save-checkpoints-noop"
+file = "common/arg.cpp"
+probe = '{"--slot-save-checkpoints"}'
+
+[[hook]]
+feature = "pinned-limit"
+file = "ggml/src/ggml-cuda/ggml-cuda.cu"
+probe = "g_host_pinned_max_bytes"
+note = "ggml_backend_cuda_host_buffer_type_alloc_buffer: over the limit after the pools were frozen -> pageable fallback"
+
+[[hook]]
+feature = "pinned-limit"
+file = "ggml/src/ggml-cuda/ggml-cuda.cu"
+probe = '"ggml_backend_cuda_host_set_limit"'
+note = "ggml_backend_cuda_reg_get_proc_address; also host_stats, pool_freeze, pool_stats"
+
+[[hook]]
+feature = "pinned-limit"
+file = "common/arg.cpp"
+probe = '{"--host-pinned-max-mib"}'
+
+[[hook]]
+feature = "pinned-limit"
+file = "tools/server/server.cpp"
+probe = "params.host_pinned_max_mib > 0"
+note = "after load_model: set the limit and freeze the pools (until the VRAM governor does it after its own warm-up)"
+
+[[hook]]
+feature = "pool-accounting"
+file = "ggml/src/ggml-cuda/ggml-cuda.cu"
+probe = "ggml_cuda_pool_note_growth(\"legacy\""
+note = "ggml_cuda_pool_leg::alloc; the vmm pool has the same call"
+
+[[hook]]
+feature = "alloc-log"
+file = "ggml/src/ggml-cuda/ggml-cuda.cu"
+probe = "GGML_CUDA_LOG_ALLOCS"
+
+# ---- step 2: expert cache, the part without threads (design §3.3 A, B, E, Ж) ----
+
+[[hook]]
+feature = "moe-cache"
+file = "src/llama-moe-cache.cpp"
+probe = "void resize_slots(int32_t n)"
+note = "moe_cache_lru: slots rebuilt, CRF/last use/clocks kept; init() calls it"
+
+[[hook]]
+feature = "moe-cache"
+file = "src/llama-moe-cache.cpp"
+probe = "std::vector<int32_t> layout(size_t size, bool quiet = false) const"
+note = "the slot computation of upstream's constructor, as a function; device split fixed at creation"
+
+[[hook]]
+feature = "moe-cache"
+file = "src/llama-moe-cache.cpp"
+probe = "void apply_layout(const std::vector<int32_t> & n_slots, bool check_vram = false)"
+note = "banks, views, bindings and the snapshot; host slot maps exist for all candidate groups"
+
+[[hook]]
+feature = "moe-cache"
+file = "src/llama-moe-cache.h"
+probe = "bool resizable = false"
+note = "constructor argument; empty state instead of the 'too small' exception"
+
+[[hook]]
+feature = "moe-cache"
+file = "src/llama-context.cpp"
+probe = "cparams.moe_cache_size > 0 || (cparams.moe_cache_resizable && model.hparams.n_expert > 0)"
+
+[[hook]]
+feature = "moe-cache"
+file = "src/llama-context.cpp"
+probe = "ret[buft].moe_cache += size"
+note = "memory breakdown: the cache is a part of `context`, also reported on its own"
+
+[[hook]]
+feature = "moe-cache"
+file = "src/llama-ext.h"
+probe = "size_t moe_cache = 0;"
+
+[[hook]]
+feature = "moe-cache"
+file = "include/llama.h"
+probe = "llama_moe_cache_get_info"
+note = "also llama_moe_cache_set_cpu_share; moe_cache_resizable in llama_context_params"
+
+[[hook]]
+feature = "moe-cache"
+file = "common/arg.cpp"
+probe = '{"--moe-cache-live-resize"}'
+
+# ---- step 3: CUDA/HIP hooks for the governor (abort check; the pool freeze/stats and allocation log came in step 1) ----
+
+[[hook]]
+feature = "governor"
+file = "ggml/src/ggml-cuda/common.cuh"
+probe = "cudaEvent_t abort_marks[2]"
+note = "ggml_backend_cuda_context: abort callback, aborted flag, two marks"
+
+[[hook]]
+feature = "governor"
+file = "ggml/src/ggml-cuda/ggml-cuda.cu"
+probe = "ggml_cuda_graph_wants_abort_checks"
+note = "checked in the node loop of ggml_cuda_graph_evaluate_and_capture; graph_compute returns GGML_STATUS_ABORTED"
+
+[[hook]]
+feature = "governor"
+file = "ggml/src/ggml-cuda/ggml-cuda.cu"
+probe = '"ggml_backend_set_abort_callback"'
+note = "proc address; llama_context::set_abort_callback already passes the callback to every backend that has it"
+
+[[hook]]
+feature = "governor"
+file = "tests/CMakeLists.txt"
+probe = "test-vram-abort.cpp"
+note = "built, not run by ctest: needs a model (test-llama-archs -a llama -o DIR)"
+
+# ---- step 4: expert cache live resize (design §3.3 В, Г, Д, З) ----
+
+[[hook]]
+feature = "moe-cache"
+file = "src/llama-moe-cache.cpp"
+probe = "bool resize(size_t size)"
+note = "release banks -> release wait -> allocate (test hook, rollback to the old size, then empty) -> warm fill"
+
+[[hook]]
+feature = "moe-cache"
+file = "src/llama-moe-cache.cpp"
+probe = "GGML_MOE_CACHE_TEST_FAIL_RESIZE_ALLOCS_ONCE"
+
+[[hook]]
+feature = "moe-cache"
+file = "src/llama-graph.h"
+probe = "moe_cache_gen != other.moe_cache_gen"
+note = "llm_graph_params::allow_reuse; the field is set in llama_context::graph_params"
+
+[[hook]]
+feature = "moe-cache"
+file = "src/llama-context.cpp"
+probe = "moe_reserve_after_resize()"
+note = "process_ubatch: micro-batch lock with yield to a waiting resize, lazy reserve with rollback"
+
+[[hook]]
+feature = "moe-cache"
+file = "src/llama-context.cpp"
+probe = "moe_gen_reserved = moe_gen;"
+note = "end of sched_reserve; sched_reserve takes the micro-batch lock (recursive)"
+
+[[hook]]
+feature = "moe-cache"
+file = "include/llama.h"
+probe = "llama_moe_cache_resize"
+note = "also resize_pending, set_release_wait, invalidate, test_fail_allocs, self_check"
+
+[[hook]]
+feature = "moe-cache"
+file = "tests/CMakeLists.txt"
+probe = "test-moe-cache-resize.cpp"
+note = "built, not run by ctest: needs a GPU and a small MoE model (test-llama-archs -a qwen35moe -o DIR)"
+
+# ---- step 5: the VRAM governor on the new cache API (design §3.4) ----
+
+[[hook]]
+feature = "governor"
+file = "tools/server/server-vram.cpp"
+probe = "llama_moe_cache_resize(ctx_, bytes)"
+note = "the actuator; chunk 1 = llama_moe_cache_size_for_tokens(verify batch), then --vram-chunk-mib steps; CPU share table after a resize"
+
+[[hook]]
+feature = "governor"
+file = "src/llama-moe-cache.cpp"
+probe = "size_t size_for_tokens(int64_t n_tokens) const"
+
+[[hook]]
+feature = "governor"
+file = "tools/server/server-context.cpp"
+probe = "void start_vram()"
+note = "server_context_impl members; started after init() in load_model; fixed parts leave the cache out (moe_cache)"
+
+[[hook]]
+feature = "governor"
+file = "tools/server/server-context.cpp"
+probe = "case SERVER_TASK_TYPE_VRAM_PAUSE:"
+note = "before SERVER_TASK_TYPE_SLOT_SAVE: save slots + sidecar, error to clients, exit 75"
+
+[[hook]]
+feature = "governor"
+file = "tools/server/server-context.cpp"
+probe = "busy_flag.store(all_idle ? 0 : 1);"
+note = "update_slots, before `if (all_idle)`"
+
+[[hook]]
+feature = "governor"
+file = "tools/server/server-context.cpp"
+probe = "if (ret == 2 && vram && vram->pause_pending())"
+note = "decode(): an interrupted slice is rolled back for a pause or retried (rewind_slice / rewind_for_pause)"
+
+[[hook]]
+feature = "governor"
+file = "tools/server/server-context.cpp"
+probe = "VRAMLOGIC1 resume: continue a request"
+note = "handle_completions_impl; task.resume_base_text, seeded in server-queue.cpp post_tasks"
+
+[[hook]]
+feature = "governor"
+file = "tools/server/server-context.cpp"
+probe = "this->get_vram = [this]"
+note = "init_routes; registered in server.cpp server_register_routes when --vram-governor"
+
+[[hook]]
+feature = "governor"
+file = "tools/server/server.cpp"
+probe = "--vram-governor and --moe-cache-live-resize require a single-model server bound to loopback"
+
+[[hook]]
+feature = "governor"
+file = "common/arg.cpp"
+probe = '{"--vram-chunk-mib"}'
+note = "with the other --vram-* flags and --moe-cache-cpu-share-table"
+
+[[hook]]
+feature = "mtp-lora"
+file = "tools/server/server-context.cpp"
+probe = "an MTP draft context shares the target model, so it gets the same adapters"
+
+# ---- step 7: THINK3b on upstream's reasoning-budget sampler ----
+
+[[hook]]
+feature = "think3b"
+file = "common/reasoning-budget.cpp"
+probe = "if (match >= 0 || ctx->force_pos >= ctx->forcing_seq().size())"
+note = "upstream's end-tag-from-the-prompt rule (#31374) kept together with the THINK3b forcing sequence"
+
+[[hook]]
+feature = "think3b"
+file = "common/sampling.cpp"
+probe = "common_sampler_reasoning_budget_info"
+
+[[hook]]
+feature = "think3b"
+file = "tools/server/server-context.cpp"
+probe = "void update_reasoning_stats()"
+
+[[hook]]
+feature = "think3b"
+file = "tools/server/server-schema.cpp"
+probe = "think_brake_margin"
+
+[[hook]]
+feature = "think3b"
+file = "tools/server/server-common.cpp"
+probe = "reasoning_budget"
+
+[[hook]]
+feature = "governor"
+file = "src/llama-context.cpp"
+probe = "SHURA (VRAMLOGIC3): stop between ubatches as well"
+note = "llama_context::decode ubatch loop: the abort callback is also checked before every ubatch but the first"
+
+# ---- second pass (after A/B), prefill arm 1: overlap of the expert upload with compute ----
+
+[[hook]]
+feature = "sched-prefetch"
+file = "ggml/src/ggml-backend.cpp"
+probe = "GGML_SCHED_PREFETCH_EXPERTS"
+note = "sched fields, prefetch init/disable, the host-weight copy loop of ggml_backend_sched_compute_splits (full-tensor upload through a second backend instance for large-batch MUL_MAT_ID), sched_free, sched_synchronize"
+
+# ---- PERF262: KV on GPU virtual memory (one adaptive 262k profile) ----
+
+[[hook]]
+feature = "kv-vmm"
+file = "ggml/src/ggml-cuda/ggml-cuda.cu"
+probe = "struct ggml_backend_cuda_vmm_kv_context"
+note = "HIP buffer type: an address range for the whole KV, 2 MiB granules mapped on demand (zeroed); set_prefix / rebase (fresh range, old ranges stay reserved) / mapped_size through get_proc_address"
+
+[[hook]]
+feature = "kv-vmm"
+file = "src/llama-kv-cache.cpp"
+probe = "bool llama_kv_cache::vmm_ensure(uint32_t n_cells, bool allow_shrink)"
+note = "SHURA_KV_VMM=1: K/V in the VMM buffer (HIP, >= 65536 cells, one stream, V not transposed); mapping in steps of 8192 cells in prepare() for the whole batch, apply(), state_read and the K-shift; reclaim from the expert cache + retries on failure; vmm_shrink_if_empty moves an emptied KV to fresh addresses"
+
+[[hook]]
+feature = "kv-vmm"
+file = "src/llama-graph.h"
+probe = "kv_vmm_gen"
+note = "graph reuse is refused after the KV moved to fresh addresses"
+
+[[hook]]
+feature = "kv-vmm"
+file = "src/llama-memory-hybrid.cpp"
+probe = "if (!ctx_attn->apply()) {"
+note = "the recurrent part is not applied when the attention part failed (it fails only before changing anything)"
+
+[[hook]]
+feature = "kv-vmm"
+file = "src/llama-context.cpp"
+probe = "llama_kv_vmm_grow_failed()"
+note = "decode: a failed KV mapping in prepare() returns -3 at once (no smaller-batch retry); the reclaim callback is registered at the end of the constructor; MoE reserve after a resize inside apply()"
+
+[[hook]]
+feature = "kv-vmm"
+file = "tools/server/server-context.cpp"
+probe = "kv_grow_no_memory"
+note = "the server pauses (slot saved, exit 75, the gateway resumes) instead of failing the request"
+
+# SHURA (VRAMLOGIC4): a resume continues exactly where the pause stopped
+[[hook]]
+feature = "vram-resume"
+file = "tools/server/server-context.cpp"
+probe = "side[\"pending_token\"] = (int64_t) slot.sampled;"
+note = "the pause sidecar keeps the token sampled last (not yet decoded); the resume appends it and decodes one step (no rollback to a checkpoint)"
+
+[[hook]]
+feature = "vram-resume"
+file = "tools/server/server-context.cpp"
+probe = "common_sampler_accept(smpl.get(), id, i >= i_gen);"
+note = "init_sampler: after a pause the generated tokens are accepted as generated (grammar, reasoning budget)"
+
+[[hook]]
+feature = "vram-resume"
+file = "tools/server/server-context.cpp"
+probe = "task.resume_held_text = task.resume_base_text.substr(held);"
+note = "a tail held back as a possible stop-string start opens the new answer text (stop strings across the pause)"
+
+[[hook]]
+feature = "vram-resume"
+file = "tools/server/server.cpp"
+probe = "ctx_http.post(\"/test/pause\","
+note = "POST /test/pause (only --vram-test-hooks): the pause task at once or after the n-th generated token (CPU tests)"
+
+# ---- QWEN4-PORT (04.12): parts carried over after the restart ----
+
+[[hook]]
+feature = "slot-save-estimate"
+file = "tools/server/server-context.cpp"
+probe = "res[\"n_slot_save_estimated_bytes\"]"
+note = "/slots: the gateway refuses a slot save (game-mode parking, session checkpoints) without this estimate"
+
+[[hook]]
+feature = "prefetch-failures"
+file = "ggml/src/ggml-backend.cpp"
+probe = "sched->prefetch_retry   = GGML_SCHED_PREFETCH_RETRY_RESETS;"
+note = "ggml_backend_sched_prefetch_disable(); the retry countdown runs in ggml_backend_sched_reset()"
+
+[[hook]]
+feature = "prefetch-failures"
+file = "tools/server/server-context.cpp"
+probe = "{ \"shura_prefetch_failures\",     ggml_shura_prefetch_failures() },"
+note = "/props"
+
+[[hook]]
+feature = "vram-governor"
+file = "tools/server/server.cpp"
+probe = "ctx_http.post(\"/vram/pause\","
