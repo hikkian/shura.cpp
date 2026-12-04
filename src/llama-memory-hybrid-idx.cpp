@@ -105,12 +105,28 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
         // follow the recurrent pattern for creating the ubatch splits
         std::vector<llama_ubatch> ubatches;
 
+        // SHURA (QWEN4-PORT, 04.12): SHURA_TAIL_UB4=N reads a remainder of 5..N tokens in ubatches of 4. On gfx1101 a ubatch of
+        // 5..25+ tokens lets later tokens of the ubatch change the outputs of earlier ones (A2 probe, source not found yet); 4 is clean.
+        static const uint32_t tail_ub4 = [] {
+            const char * v = getenv("SHURA_TAIL_UB4");
+            return v ? (uint32_t) std::max(0, atoi(v)) : 0u;
+        }();
+
         while (true) {
             llama_ubatch ubatch;
 
+            uint32_t n_ub = n_ubatch;
+            if (tail_ub4 > 0) {
+                const uint32_t left = balloc.get_n_tokens() - balloc.get_n_used();
+                const uint32_t step = std::max<uint32_t>(4, get_mem_recr()->n_rs_seq + 1);
+                if (left > step && left <= tail_ub4) {
+                    n_ub = std::min(n_ubatch, step);
+                }
+            }
+
             if (embd_all) {
                 // if all tokens are output, split by sequence
-                ubatch = balloc.split_seq(n_ubatch);
+                ubatch = balloc.split_seq(n_ub);
             } else {
                 // Use non-sequential split when KV cache is unified (needed for hellaswag/winogrande/multiple-choice)
                 const bool unified = (get_mem_attn()->get_n_stream() == 1);
@@ -120,7 +136,7 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
                 //   so that the rollback snapshots remain valid
                 const uint32_t n_rs_seq = get_mem_recr()->n_rs_seq;
 
-                ubatch = balloc.split_equal(n_ubatch, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
+                ubatch = balloc.split_equal(n_ub, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
             }
 
             if (ubatch.n_tokens == 0) {
