@@ -544,7 +544,12 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hy
         GGML_ASSERT(n_pool_max <= UINT32_MAX - 64);
         st.n_pool_real = std::max(st.n_pool_real, uint32_t(n_pool_max));
         st.n_pool_ub   = st.n_pool_real;
-        st.n_new   = st.n_pool_real;
+        static const bool qsa_compact = []() {
+            const char * e = std::getenv("SHURA_QSA_COMPACT");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+        // SHURA (CTXMEM1 #5): a single ubatch cannot close all n_pool_max pools at once; cap reserve at 2048 pools
+        st.n_new   = qsa_compact ? std::min(st.n_pool_real, uint32_t(2048)) : st.n_pool_real;
         st.n_new_g = std::max(st.n_new, 1u);
         kpool_st = std::make_unique<kpool_state>(std::move(st));
         i_kpool  = 0;

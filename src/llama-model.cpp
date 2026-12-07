@@ -3494,7 +3494,28 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             filter_attn = [&](uint32_t il) { return il >= hparams.n_layer(); };
                             filter_recr = [&](uint32_t)    { return false; };
                             if (filter_idx) {
-                                filter_idx = [&](uint32_t il) { return il >= hparams.n_layer(); };
+                                static const bool qsa_compact = []() {
+                                    const char * e = std::getenv("SHURA_QSA_COMPACT");
+                                    return e && e[0] != '\0' && e[0] != '0';
+                                }();
+                                if (qsa_compact) {
+                                    // SHURA (D-3): skip empty indexer plane when MTP block has compress_ratio == 0
+                                    bool has_mtp_qsa = false;
+                                    for (uint32_t il = hparams.n_layer(); il < hparams.n_layer_all; ++il) {
+                                        if (il < hparams.dsv4_compress_ratios.size() && hparams.dsv4_compress_ratios[il] > 0) {
+                                            has_mtp_qsa = true;
+                                        }
+                                    }
+                                    if (!has_mtp_qsa) {
+                                        filter_idx = nullptr;
+                                    } else {
+                                        filter_idx = [&](uint32_t il) {
+                                            return il >= hparams.n_layer() && il < hparams.dsv4_compress_ratios.size() && hparams.dsv4_compress_ratios[il] > 0;
+                                        };
+                                    }
+                                } else {
+                                    filter_idx = [&](uint32_t il) { return il >= hparams.n_layer(); };
+                                }
                             }
                         }
                     }
