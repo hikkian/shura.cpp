@@ -224,6 +224,24 @@ llama_kv_cache::llama_kv_cache(
             auto * dev = model.dev_layer(il);
             buft = ggml_backend_dev_buffer_type(dev);
 
+            // SHURA (S2-KV): SHURA_KV_HOST=1 places main attention KV (not indexer, not MTP blk.40) in ROCm_Host pinned RAM
+            // for direct PCIe UVA reads with SHURA_QSA_ROWS=1 (0 GiB VRAM for main KV), off by default.
+            static const bool shura_kv_host = []() {
+                const char * e = std::getenv("SHURA_KV_HOST");
+                return e && e[0] != '\0' && e[0] != '0';
+            }();
+            if (shura_kv_host && !is_indexer && (!name_tag || name_tag[0] == '\0') && il < hparams.n_layer() && kv_size >= 65536 && !other) {
+                if (ggml_backend_buffer_type_t hbuft = ggml_backend_dev_host_buffer_type(dev)) {
+                    buft = hbuft;
+                    static bool logged = false;
+                    if (!logged) {
+                        logged = true;
+                        LLAMA_LOG_INFO("%s: SHURA_KV_HOST=1: main attention KV placed in %s (pinned host UVA, kv_size=%u)\n",
+                                __func__, ggml_backend_buft_name(buft), kv_size);
+                    }
+                }
+            }
+
             // SHURA (PERF262): a long context on virtual memory: mapped as it grows (contiguous cell rows: no transposed V, one stream)
             const bool vmm_wanted = llama_kv_vmm_mutex() != nullptr;
             if (vmm_wanted && allow_vmm && (v_trans || n_stream != 1) && kv_size >= 65536 && !other) {

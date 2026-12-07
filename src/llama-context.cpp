@@ -16,8 +16,11 @@
 #include "llama.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cinttypes>
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <thread>
 #include <cmath>
 #include <cstring>
@@ -3435,6 +3438,78 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
             bool                  busy[N_SLOTS] = {};
             int                   cur = 0;
 
+            // Persistent 3-worker pool (+ calling thread = 4 threads) for fast mmap->pinned memcpy
+            enum : int { N_WORKERS = 3, N_TOTAL = 4 };
+            std::thread             workers[N_WORKERS];
+            std::mutex              mtx;
+            std::condition_variable cv_go;
+            std::condition_variable cv_done;
+            uint8_t *               job_dst = nullptr;
+            const uint8_t *         job_src = nullptr;
+            size_t                  job_len = 0;
+            uint64_t                job_gen = 0;
+            int                     job_rem = 0;
+            bool                    stop    = false;
+            bool                    pool_up = false;
+
+            void start_pool() {
+                if (pool_up) return;
+                pool_up = true;
+                for (int w = 0; w < N_WORKERS; ++w) {
+                    workers[w] = std::thread([this, w]() {
+                        uint64_t my_gen = 0;
+                        for (;;) {
+                            uint8_t *       d = nullptr;
+                            const uint8_t * s = nullptr;
+                            size_t          n = 0;
+                            {
+                                std::unique_lock<std::mutex> lk(mtx);
+                                cv_go.wait(lk, [&]() { return stop || job_gen != my_gen; });
+                                if (stop) return;
+                                my_gen = job_gen;
+                                d = job_dst;
+                                s = job_src;
+                                n = job_len;
+                            }
+                            const size_t b0 = (n * (size_t) (w + 1)) / (size_t) N_TOTAL;
+                            const size_t b1 = (n * (size_t) (w + 2)) / (size_t) N_TOTAL;
+                            if (b1 > b0) {
+                                std::memcpy(d + b0, s + b0, b1 - b0);
+                            }
+                            {
+                                std::lock_guard<std::mutex> lk(mtx);
+                                if (--job_rem == 0) {
+                                    cv_done.notify_one();
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+
+            void copy_4t(uint8_t * dst_p, const uint8_t * src_p, size_t len) {
+                if (len < 2ULL * 1024ULL * 1024ULL) {
+                    std::memcpy(dst_p, src_p, len);
+                    return;
+                }
+                start_pool();
+                {
+                    std::lock_guard<std::mutex> lk(mtx);
+                    job_dst = dst_p;
+                    job_src = src_p;
+                    job_len = len;
+                    job_rem = N_WORKERS;
+                    ++job_gen;
+                }
+                cv_go.notify_all();
+                const size_t b1 = len / (size_t) N_TOTAL;
+                if (b1 > 0) {
+                    std::memcpy(dst_p, src_p, b1);
+                }
+                std::unique_lock<std::mutex> lk(mtx);
+                cv_done.wait(lk, [&]() { return job_rem == 0; });
+            }
+
             bool ensure(ggml_backend_t b) {
                 ggml_backend_dev_t d = ggml_backend_get_device(b);
                 if (buf && dev == d) {
@@ -3463,10 +3538,21 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                     busy[i] = false;
                 }
                 cur = 0;
-                LLAMA_LOG_INFO("SHURA_S2_PINNED_RING: allocated %d x %zu MiB pinned staging ring\n", N_SLOTS, SLOT_BYTES / (1024 * 1024));
+                start_pool();
+                LLAMA_LOG_INFO("SHURA_S2_PINNED_RING: allocated %d x %zu MiB pinned staging ring (4 persistent threads)\n", N_SLOTS, SLOT_BYTES / (1024 * 1024));
                 return true;
             }
             ~s2_pinned_ring_t() {
+                if (pool_up) {
+                    {
+                        std::lock_guard<std::mutex> lk(mtx);
+                        stop = true;
+                    }
+                    cv_go.notify_all();
+                    for (int w = 0; w < N_WORKERS; ++w) {
+                        if (workers[w].joinable()) workers[w].join();
+                    }
+                }
                 for (int i = 0; i < N_SLOTS; ++i) {
                     if (ev[i]) ggml_backend_event_free(ev[i]);
                 }
@@ -3482,7 +3568,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                 size_t size;
             };
             std::vector<staged_item> batch;
-            batch.reserve(cold_runs.size());
+            batch.reserve(cold_runs.size() + 4);
             size_t batch_bytes = 0;
 
             auto flush_batch = [&]() {
@@ -3492,24 +3578,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                     ggml_backend_event_synchronize(ring.ev[s]);
                 }
                 uint8_t * sptr = ring.base + (size_t) s * s2_pinned_ring_t::SLOT_BYTES;
-                const size_t n_items = batch.size();
-                if (n_items >= 4 && batch_bytes >= 2ULL * 1024ULL * 1024ULL) {
-                    const int n_thr = 4;
-                    std::thread workers[4];
-                    for (int t = 0; t < n_thr; ++t) {
-                        const size_t i0 = (n_items * (size_t) t) / (size_t) n_thr;
-                        const size_t i1 = (n_items * (size_t) (t + 1)) / (size_t) n_thr;
-                        workers[t] = std::thread([&, i0, i1, sptr]() {
-                            for (size_t i = i0; i < i1; ++i) {
-                                std::memcpy(sptr + batch[i].slot_off, batch[i].src_ptr, batch[i].size);
-                            }
-                        });
-                    }
-                    for (int t = 0; t < n_thr; ++t) workers[t].join();
-                } else {
-                    for (const auto & it : batch) {
-                        std::memcpy(sptr + it.slot_off, it.src_ptr, it.size);
-                    }
+                for (const auto & it : batch) {
+                    ring.copy_4t(sptr + it.slot_off, it.src_ptr, it.size);
                 }
                 for (const auto & it : batch) {
                     ggml_backend_tensor_set_async(backend, dst, sptr + it.slot_off, it.dst_off, it.size);
@@ -3524,16 +3594,23 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
             };
 
             for (const auto & r : cold_runs) {
-                if (r.size > s2_pinned_ring_t::SLOT_BYTES) {
-                    flush_batch();
-                    ggml_backend_tensor_set_async(backend, dst, r.src_ptr, r.dst_offset, r.size);
-                    continue;
+                size_t rem = r.size;
+                size_t pos = 0;
+                while (rem > 0) {
+                    size_t avail = s2_pinned_ring_t::SLOT_BYTES - batch_bytes;
+                    if (avail == 0) {
+                        flush_batch();
+                        avail = s2_pinned_ring_t::SLOT_BYTES;
+                    }
+                    size_t take = std::min(rem, avail);
+                    batch.push_back({ r.src_ptr + pos, batch_bytes, r.dst_offset + pos, take });
+                    batch_bytes += take;
+                    pos += take;
+                    rem -= take;
+                    if (batch_bytes == s2_pinned_ring_t::SLOT_BYTES) {
+                        flush_batch();
+                    }
                 }
-                if (batch_bytes + r.size > s2_pinned_ring_t::SLOT_BYTES) {
-                    flush_batch();
-                }
-                batch.push_back({ r.src_ptr, batch_bytes, r.dst_offset, r.size });
-                batch_bytes += r.size;
             }
             flush_batch();
         } else {
