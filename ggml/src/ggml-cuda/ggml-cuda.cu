@@ -92,7 +92,9 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
@@ -3342,6 +3344,185 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+
+    // SHURA (SPEED-ALL #1): SHURA_HIP_COPY_STREAM=1|2 stages large H2D uploads (>= 2 MiB) through a dedicated
+    // non-blocking HIP copy stream + 4x32 MiB pinned host ring + 4 persistent memcpy threads. Off by default.
+    static const int copy_stream_mode = []() {
+        const char * e = std::getenv("SHURA_HIP_COPY_STREAM");
+        if (!e || e[0] == '\0' || e[0] == '0') return 0;
+        return std::atoi(e);
+    }();
+    if (copy_stream_mode > 0 && size >= 2ULL * 1024ULL * 1024ULL) {
+        struct shura_hip_copy_ring_t {
+            enum : size_t { N_SLOTS = 4, SLOT_BYTES = 32ULL * 1024ULL * 1024ULL };
+            enum : int    { N_WORKERS = 3, N_TOTAL = 4 };
+            int          device      = -1;
+            cudaStream_t copy_stream = nullptr;
+            cudaEvent_t  ev_pre      = nullptr;
+            cudaEvent_t  ev_done     = nullptr;
+            cudaEvent_t  slot_ev[N_SLOTS] = {};
+            bool         busy[N_SLOTS]    = {};
+            uint8_t *    base        = nullptr;
+            int          cur         = 0;
+            bool         ready       = false;
+            int          log_cnt     = 0;
+            enum : int   { N_HIST = 8 };
+            uintptr_t    hist_lo[N_HIST] = {};
+            uintptr_t    hist_hi[N_HIST] = {};
+            cudaEvent_t  hist_ev[N_HIST] = {};
+            bool         hist_valid[N_HIST] = {};
+            int          hist_cur = 0;
+
+            std::thread             workers[N_WORKERS];
+            std::mutex              mtx;
+            std::condition_variable cv_go;
+            std::condition_variable cv_done;
+            uint8_t *               job_dst = nullptr;
+            const uint8_t *         job_src = nullptr;
+            size_t                  job_len = 0;
+            uint64_t                job_gen = 0;
+            int                     job_rem = 0;
+            bool                    stop    = false;
+            bool                    pool_up = false;
+
+            void start_pool() {
+                if (pool_up) return;
+                pool_up = true;
+                for (int w = 0; w < N_WORKERS; ++w) {
+                    workers[w] = std::thread([this, w]() {
+                        uint64_t my_gen = 0;
+                        for (;;) {
+                            uint8_t * d = nullptr; const uint8_t * s = nullptr; size_t n = 0;
+                            {
+                                std::unique_lock<std::mutex> lk(mtx);
+                                cv_go.wait(lk, [&]() { return stop || job_gen != my_gen; });
+                                if (stop) return;
+                                my_gen = job_gen; d = job_dst; s = job_src; n = job_len;
+                            }
+                            const size_t b0 = (n * (size_t)(w + 1)) / (size_t) N_TOTAL;
+                            const size_t b1 = (n * (size_t)(w + 2)) / (size_t) N_TOTAL;
+                            if (b1 > b0) std::memcpy(d + b0, s + b0, b1 - b0);
+                            {
+                                std::lock_guard<std::mutex> lk(mtx);
+                                if (--job_rem == 0) cv_done.notify_one();
+                            }
+                        }
+                    });
+                }
+            }
+
+            void copy_4t(uint8_t * d, const uint8_t * s, size_t n) {
+                if (n < 2ULL * 1024ULL * 1024ULL) {
+                    std::memcpy(d, s, n);
+                    return;
+                }
+                start_pool();
+                {
+                    std::lock_guard<std::mutex> lk(mtx);
+                    job_dst = d; job_src = s; job_len = n; job_rem = N_WORKERS; ++job_gen;
+                }
+                cv_go.notify_all();
+                const size_t b1 = n / (size_t) N_TOTAL;
+                if (b1 > 0) std::memcpy(d, s, b1);
+                std::unique_lock<std::mutex> lk(mtx);
+                cv_done.wait(lk, [&]() { return job_rem == 0; });
+            }
+
+            bool ensure(int dev) {
+                if (ready && device == dev) return true;
+                if (ready) return false;
+                ggml_cuda_set_device(dev);
+                if (cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking) != cudaSuccess) return false;
+                if (cudaMallocHost((void **)&base, (size_t) N_SLOTS * SLOT_BYTES) != cudaSuccess) {
+                    (void)cudaStreamDestroy(copy_stream); copy_stream = nullptr; return false;
+                }
+                CUDA_CHECK(cudaEventCreateWithFlags(&ev_pre,  cudaEventDisableTiming));
+                CUDA_CHECK(cudaEventCreateWithFlags(&ev_done, cudaEventDisableTiming));
+                for (int i = 0; i < N_SLOTS; ++i) {
+                    CUDA_CHECK(cudaEventCreateWithFlags(&slot_ev[i], cudaEventDisableTiming));
+                    busy[i] = false;
+                }
+                for (int i = 0; i < N_HIST; ++i) {
+                    CUDA_CHECK(cudaEventCreateWithFlags(&hist_ev[i], cudaEventDisableTiming));
+                    hist_valid[i] = false;
+                }
+                device = dev; cur = 0; hist_cur = 0; ready = true;
+                start_pool();
+                GGML_LOG_INFO("SHURA_HIP_COPY_STREAM=%d: dedicated async copy stream + %d x %zu MiB pinned ring (4t) on dev %d\n",
+                        copy_stream_mode, (int) N_SLOTS, SLOT_BYTES / (1024 * 1024), dev);
+                return true;
+            }
+            ~shura_hip_copy_ring_t() {
+                if (pool_up) {
+                    { std::lock_guard<std::mutex> lk(mtx); stop = true; }
+                    cv_go.notify_all();
+                    for (int w = 0; w < N_WORKERS; ++w) if (workers[w].joinable()) workers[w].join();
+                }
+                if (ready) {
+                    ggml_cuda_set_device(device);
+                    if (ev_pre)  (void)cudaEventDestroy(ev_pre);
+                    if (ev_done) (void)cudaEventDestroy(ev_done);
+                    for (int i = 0; i < N_SLOTS; ++i) if (slot_ev[i]) (void)cudaEventDestroy(slot_ev[i]);
+                    for (int i = 0; i < N_HIST; ++i) if (hist_ev[i]) (void)cudaEventDestroy(hist_ev[i]);
+                    if (copy_stream) (void)cudaStreamDestroy(copy_stream);
+                    if (base) (void)cudaFreeHost(base);
+                }
+            }
+        };
+        static shura_hip_copy_ring_t ring;
+        if (ring.ensure(cuda_ctx->device)) {
+            ggml_cuda_set_device(cuda_ctx->device);
+            const uintptr_t dst_lo = (uintptr_t)((char *) tensor->data + offset);
+            const uintptr_t dst_hi = dst_lo + size;
+            bool had_overlap = false;
+            if (copy_stream_mode == 1) {
+                CUDA_CHECK(cudaEventRecord(ring.ev_pre, cuda_ctx->stream()));
+                CUDA_CHECK(cudaStreamWaitEvent(ring.copy_stream, ring.ev_pre, 0));
+                had_overlap = true;
+            } else {
+                // Mode 2: only wait on compute_stream if [dst_lo, dst_hi) overlaps a previously used dst range
+                for (int i = 0; i < shura_hip_copy_ring_t::N_HIST; ++i) {
+                    if (ring.hist_valid[i] && dst_lo < ring.hist_hi[i] && dst_hi > ring.hist_lo[i]) {
+                        CUDA_CHECK(cudaEventRecord(ring.ev_pre, cuda_ctx->stream()));
+                        CUDA_CHECK(cudaStreamWaitEvent(ring.copy_stream, ring.ev_pre, 0));
+                        had_overlap = true;
+                        break;
+                    }
+                }
+            }
+            if (ring.log_cnt < 8) {
+                GGML_LOG_INFO("SHURA_HIP_COPY_STREAM: #%d dst=0x%llx size=%.1f MiB overlap=%d\n",
+                        ring.log_cnt, (unsigned long long) dst_lo, size / (1024.0 * 1024.0), (int) had_overlap);
+                ++ring.log_cnt;
+            }
+
+            const uint8_t * src_bytes = (const uint8_t *) data;
+            char *          dst_bytes = (char *) tensor->data + offset;
+            size_t pos = 0;
+            while (pos < size) {
+                const size_t chunk = std::min(size - pos, (size_t) shura_hip_copy_ring_t::SLOT_BYTES);
+                const int s = ring.cur;
+                if (ring.busy[s]) {
+                    CUDA_CHECK(cudaEventSynchronize(ring.slot_ev[s]));
+                }
+                uint8_t * sptr = ring.base + (size_t) s * shura_hip_copy_ring_t::SLOT_BYTES;
+                ring.copy_4t(sptr, src_bytes + pos, chunk);
+                CUDA_CHECK(cudaMemcpyAsync(dst_bytes + pos, sptr, chunk, cudaMemcpyHostToDevice, ring.copy_stream));
+                CUDA_CHECK(cudaEventRecord(ring.slot_ev[s], ring.copy_stream));
+                ring.busy[s] = true;
+                ring.cur = (s + 1) % (int) shura_hip_copy_ring_t::N_SLOTS;
+                pos += chunk;
+            }
+            CUDA_CHECK(cudaEventRecord(ring.ev_done, ring.copy_stream));
+            CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), ring.ev_done, 0));
+            const int h = ring.hist_cur;
+            ring.hist_lo[h] = dst_lo;
+            ring.hist_hi[h] = dst_hi;
+            ring.hist_valid[h] = true;
+            ring.hist_cur = (h + 1) % shura_hip_copy_ring_t::N_HIST;
+            return;
+        }
+    }
 
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
 }

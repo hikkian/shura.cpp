@@ -1045,12 +1045,32 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     ggml_tensor * v = mctx_cur->get_v(ctx0, il);
 
     ggml_tensor * cur;
+    static const bool shura_kv_gather = []() {
+        const char * e = std::getenv("SHURA_KV_GATHER");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
     if (sel_rows) {
         // Each token becomes a single-query slice over its own list in the shared cache.
         GGML_ASSERT(k->ne[3] == 1 && v->ne[3] == 1 && sel_rows->ne[1] == q->ne[2]);
         sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], 1, 1, sel->ne[1]);
         cb(sel, "kq_mask_qsa", il);
-        cur = build_attn_mha(q, k, v, sel, sel_rows, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
+        if (shura_kv_gather && ggml_is_contiguous(k) && ggml_is_contiguous(v)) {
+            // SHURA (S2-KV): coalesce PCIe reads by gathering the selected 2048+ rows ONCE into a tiny VRAM
+            // working set via ggml_get_rows, eliminating 8x GQA-head PCIe amplification in fattn-vec.
+            const int64_t n_res = sel_rows->ne[0];
+            const int64_t n_tok = sel_rows->ne[1];
+            ggml_tensor * rows_1d = ggml_reshape_1d(ctx0, sel_rows, n_res * n_tok);
+            ggml_tensor * rows_ok = ggml_cast(ctx0,
+                    ggml_clamp(ctx0, ggml_cast(ctx0, rows_1d, GGML_TYPE_F32), 0.0f, (float) (k->ne[2] - 1)),
+                    GGML_TYPE_I32);
+            ggml_tensor * k_2d = ggml_view_2d(ctx0, k, k->ne[0] * k->ne[1], k->ne[2], k->nb[2], 0);
+            ggml_tensor * v_2d = ggml_view_2d(ctx0, v, v->ne[0] * v->ne[1], v->ne[2], v->nb[2], 0);
+            ggml_tensor * k_g  = ggml_reshape_4d(ctx0, ggml_get_rows(ctx0, k_2d, rows_ok), k->ne[0], k->ne[1], n_res, n_tok);
+            ggml_tensor * v_g  = ggml_reshape_4d(ctx0, ggml_get_rows(ctx0, v_2d, rows_ok), v->ne[0], v->ne[1], n_res, n_tok);
+            cur = build_attn_mha(q, k_g, v_g, sel, nullptr, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
+        } else {
+            cur = build_attn_mha(q, k, v, sel, sel_rows, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
+        }
     } else {
         // the selection replaces the kq_mask: split it into the streams of the K view
         const int64_t n_stream = k->ne[3];

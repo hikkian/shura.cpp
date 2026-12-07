@@ -3336,21 +3336,33 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     const int64_t n_expert    = src->ne[2];
     const size_t  expert_size = src->nb[2];
 
+    static const bool prefill_all_exps = []() {
+        const char * e = std::getenv("SHURA_PREFILL_ALL_EXPS");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+
     if (ids != st.ids || (int64_t) st.used.size() != n_expert) {
-        st.ids_data.resize(ggml_nbytes(ids)/sizeof(int32_t));
-        ggml_backend_tensor_get_async(backend, ids, st.ids_data.data(), 0, ggml_nbytes(ids));
-        ggml_backend_synchronize(backend);
+        if (prefill_all_exps && ids->ne[1] >= 256) {
+            // SHURA (SPEED-ALL Н7): on prefill >= 256 tokens (256*8=2048+ selections over 256 experts),
+            // virtually all experts are active; skip D2H ids copy + 40 full GPU pipeline drains per ubatch.
+            st.used.assign(n_expert, true);
+            st.ids = ids;
+        } else {
+            st.ids_data.resize(ggml_nbytes(ids)/sizeof(int32_t));
+            ggml_backend_tensor_get_async(backend, ids, st.ids_data.data(), 0, ggml_nbytes(ids));
+            ggml_backend_synchronize(backend);
 
-        st.used.assign(n_expert, false);
-        for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
-            for (int64_t i0 = 0; i0 < ids->ne[0]; i0++) {
-                const int32_t id = st.ids_data[i1*ids->nb[1]/sizeof(int32_t) + i0*ids->nb[0]/sizeof(int32_t)];
-                GGML_ASSERT(id >= 0 && id < n_expert);
-                st.used[id] = true;
+            st.used.assign(n_expert, false);
+            for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
+                for (int64_t i0 = 0; i0 < ids->ne[0]; i0++) {
+                    const int32_t id = st.ids_data[i1*ids->nb[1]/sizeof(int32_t) + i0*ids->nb[0]/sizeof(int32_t)];
+                    GGML_ASSERT(id >= 0 && id < n_expert);
+                    st.used[id] = true;
+                }
             }
-        }
 
-        st.ids = ids;
+            st.ids = ids;
+        }
     }
 
     // SHURA (D-1): experts mapped from the file: ask for the pages of the used COLD slices before the uploads touch them
