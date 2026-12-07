@@ -15,12 +15,19 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <map>
 #include <mutex>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <vector>
+#ifdef __linux__
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -434,6 +441,12 @@ struct llama_moe_cache::impl {
     // LLAMA_MOE_CACHE_TRACE: the selected experts of each slot lookup, for a simulator of the cache
     FILE * trace = nullptr;
 
+    // SHURA_S2_HOT_MAP: static global hot-expert order per layer (off by default)
+    // When set, hot experts live strictly in VRAM (dropped from OS PageCache via MADV_DONTNEED),
+    // cold experts stay only in file-backed mmap (D-1) and run on CPU without dynamic LRU/uploads.
+    bool s2_static_mode = false;
+    std::vector<std::vector<int32_t>> s2_hot_order;
+
     // slot maps in host memory
     ggml_context_ptr ctx_host;
     ggml_backend_buffer_ptr buf_host;
@@ -531,6 +544,43 @@ struct llama_moe_cache::impl {
         if (groups.empty()) {
             LLAMA_LOG_WARN("%s: no layer has all of its experts in host memory, MoE cache is disabled\n", __func__);
             return;
+        }
+
+        if (const char * hot_map_path = std::getenv("SHURA_S2_HOT_MAP"); hot_map_path && hot_map_path[0] != '\0') {
+            std::ifstream f(hot_map_path);
+            if (!f) {
+                throw std::runtime_error(std::string("SHURA_S2_HOT_MAP: cannot open ") + hot_map_path);
+            }
+            s2_hot_order.assign(model.layers.size(), {});
+            std::string line;
+            int loaded_layers = 0;
+            while (std::getline(f, line)) {
+                if (line.empty() || line[0] == '#') {
+                    continue;
+                }
+                std::istringstream iss(line);
+                int32_t il = -1;
+                if (!(iss >> il) || il < 0 || il >= (int32_t) s2_hot_order.size()) {
+                    continue;
+                }
+                std::vector<int32_t> order;
+                int32_t e = -1;
+                while (iss >> e) {
+                    if (e >= 0 && e < (int32_t) model.hparams.n_expert) {
+                        order.push_back(e);
+                    }
+                }
+                if (!order.empty()) {
+                    s2_hot_order[il] = std::move(order);
+                    loaded_layers++;
+                }
+            }
+            if (loaded_layers > 0) {
+                s2_static_mode = true;
+                cpu_share = 1.0f;
+                cpu_share_q = 65536u;
+                LLAMA_LOG_INFO("%s: SHURA_S2_HOT_MAP enabled (%d layers loaded from %s)\n", __func__, loaded_layers, hot_map_path);
+            }
         }
 
         n_zero = cpu_share.load() > 0.0f ? std::min<int32_t>(n_expert_used, 64) : 0;
@@ -828,6 +878,156 @@ struct llama_moe_cache::impl {
                     std::fill(slots, slots + layers[il].slot_map->ne[1], g.lru.empty);
                     layers[il].cpu_acc = 0;
                 }
+                if (s2_static_mode && g.n_slots > 0 && n_zero > 0) {
+                    ggml_backend_t backend = devices[g.id].backend;
+                    const int32_t n_glayers = (int32_t) g.layers.size();
+                    const int32_t per_layer = g.n_slots / n_glayers;
+                    const int32_t rem       = g.n_slots % n_glayers;
+                    int32_t next_slot = 0;
+                    size_t uploaded_bytes = 0;
+                    size_t dropped_bytes  = 0;
+#ifdef __linux__
+                    const uintptr_t page_sz = (uintptr_t) sysconf(_SC_PAGESIZE);
+#endif
+                    for (int32_t idx = 0; idx < n_glayers; ++idx) {
+                        const int32_t il = g.layers[idx];
+                        layer & l = layers[il];
+                        const int32_t n_exp = (int32_t) l.slot_map->ne[1];
+                        int32_t * slots   = (int32_t *) l.slot_map->data;
+                        int32_t * cpu_map = (int32_t *) l.cpu_map->data;
+                        std::fill(slots, slots + n_exp, g.n_slots); // cold -> zero slot on GPU
+                        for (int32_t e = 0; e < n_exp; ++e) {
+                            cpu_map[e] = e; // cold -> computed on CPU from D-1 mmap
+                        }
+                        l.cpu_experts.clear();
+
+                        const auto & order = (il >= 0 && il < (int32_t) s2_hot_order.size() && !s2_hot_order[il].empty())
+                            ? s2_hot_order[il] : std::vector<int32_t>{};
+                        const int32_t take = std::min<int32_t>(per_layer + (idx < rem ? 1 : 0), n_exp);
+                        std::vector<uint8_t> is_hot(n_exp, 0);
+                        int32_t assigned = 0;
+                        for (int32_t k = 0; k < (int32_t) order.size() && assigned < take; ++k) {
+                            const int32_t e = order[k];
+                            if (e < 0 || e >= n_exp || is_hot[e]) {
+                                continue;
+                            }
+                            is_hot[e] = 1;
+                            const int32_t slot = next_slot++;
+                            slots[e]   = slot;
+                            cpu_map[e] = -1; // hot -> skipped on CPU
+                            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                                const ggml_tensor * w    = l.experts[ip];
+                                ggml_tensor       * bank = g.banks[ip];
+                                const size_t expert_size = w->nb[2];
+                                ggml_backend_tensor_set_async(backend, bank, (const uint8_t *) w->data + (size_t) e * expert_size, (size_t) slot * expert_size, expert_size);
+                                uploaded_bytes += expert_size;
+                                for (int sc = 0; sc < LLAMA_MOE_CACHE_SCALE_COUNT; ++sc) {
+                                    if (ggml_tensor * scale_bank = g.scale_banks[ip][sc]) {
+                                        const int64_t rows = g.scale_rows[ip][sc];
+                                        const size_t scale_size = (size_t) rows * sizeof(float);
+                                        ggml_backend_tensor_set_async(backend, scale_bank, l.scales[ip][sc].data() + (size_t) e * rows, (size_t) slot * scale_size, scale_size);
+                                    }
+                                }
+                            }
+                            assigned++;
+                        }
+                        for (int32_t e = 0; e < n_exp; ++e) {
+                            if (!is_hot[e]) {
+                                l.cpu_experts.push_back(e);
+                            }
+                        }
+                    }
+                    ggml_backend_synchronize(backend);
+#ifdef __linux__
+                    // Drop OS PageCache / RSS pages of uploaded hot experts so they live strictly in VRAM (no RAM / PageCache copy)
+                    struct vma_entry {
+                        uintptr_t start = 0;
+                        uintptr_t end   = 0;
+                        uint64_t  off   = 0;
+                        std::string path;
+                    };
+                    std::vector<vma_entry> vmas;
+                    {
+                        std::ifstream mf("/proc/self/maps");
+                        std::string mline;
+                        while (std::getline(mf, mline)) {
+                            uintptr_t s = 0, e = 0;
+                            uint64_t off = 0;
+                            char perms[8] = {}, dev[16] = {};
+                            unsigned long inode = 0;
+                            int npos = 0;
+                            if (std::sscanf(mline.c_str(), "%lx-%lx %7s %lx %15s %lu %n", &s, &e, perms, &off, dev, &inode, &npos) >= 6 && npos > 0) {
+                                std::string p = mline.substr((size_t) npos);
+                                size_t first = p.find_first_not_of(" \t");
+                                if (first != std::string::npos) {
+                                    p = p.substr(first);
+                                    if (!p.empty() && p[0] == '/') {
+                                        vmas.push_back({ s, e, off, std::move(p) });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    std::unordered_map<std::string, int> fadv_fds;
+                    size_t fadv_bytes = 0;
+                    for (int32_t il : g.layers) {
+                        layer & l = layers[il];
+                        const int32_t n_exp = (int32_t) l.slot_map->ne[1];
+                        const int32_t * slots = (const int32_t *) l.slot_map->data;
+                        for (int32_t e = 0; e < n_exp; ++e) {
+                            if (slots[e] >= g.n_slots) {
+                                continue;
+                            }
+                            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                                const ggml_tensor * w = l.experts[ip];
+                                const uintptr_t p0 = (uintptr_t) w->data + (size_t) e * w->nb[2];
+                                const uintptr_t p1 = p0 + w->nb[2];
+                                const uintptr_t a0 = (p0 + page_sz - 1) & ~(page_sz - 1);
+                                const uintptr_t a1 = p1 & ~(page_sz - 1);
+                                if (a1 > a0) {
+                                    const size_t len = (size_t) (a1 - a0);
+                                    if (madvise((void *) a0, len, MADV_DONTNEED) == 0) {
+                                        dropped_bytes += len;
+                                    }
+                                    for (const auto & v : vmas) {
+                                        if (a0 >= v.start && a1 <= v.end) {
+                                            auto it_fd = fadv_fds.find(v.path);
+                                            int fd = -1;
+                                            if (it_fd == fadv_fds.end()) {
+                                                fd = open(v.path.c_str(), O_RDONLY);
+                                                fadv_fds[v.path] = fd;
+                                            } else {
+                                                fd = it_fd->second;
+                                            }
+                                            if (fd >= 0) {
+                                                const off_t foff = (off_t) (v.off + (uint64_t) (a0 - v.start));
+                                                if (posix_fadvise(fd, foff, (off_t) len, POSIX_FADV_DONTNEED) == 0) {
+                                                    fadv_bytes += len;
+                                                }
+                                            }
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for (const auto & kv : fadv_fds) {
+                        if (kv.second >= 0) {
+                            close(kv.second);
+                        }
+                    }
+#endif
+                    g.lru.n_filled = next_slot;
+                    LLAMA_LOG_INFO("%s: SHURA_S2_HOT_MAP preloaded %d slots across %d layers (%.2f MiB VRAM, %.2f MiB MADV_DONTNEED, %.2f MiB POSIX_FADV_DONTNEED)\n",
+                        __func__, next_slot, n_glayers, uploaded_bytes / 1048576.0, dropped_bytes / 1048576.0,
+#ifdef __linux__
+                        fadv_bytes / 1048576.0
+#else
+                        0.0
+#endif
+                    );
+                }
             }
         }
 
@@ -1011,6 +1211,20 @@ struct llama_moe_cache::impl {
         return it != bindings.end() ? it->second.scales[kind] : nullptr;
     }
 
+    bool is_cached(const ggml_tensor * w, int64_t e) const {
+        const auto it = bindings.find(w);
+        if (it == bindings.end()) {
+            return false;
+        }
+        const binding & b = it->second;
+        if (layers[b.il].ig < 0) {
+            return false;
+        }
+        const group & g = groups[layers[b.il].ig];
+        const int32_t * slots = g.lru.slot_map[b.il];
+        return slots != nullptr && e >= 0 && e < layers[b.il].slot_map->ne[1] && slots[e] < g.n_slots;
+    }
+
     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
         const auto it = bindings.find(w);
         if (it == bindings.end()) {
@@ -1086,6 +1300,13 @@ struct llama_moe_cache::impl {
             }
         }
         GGML_ASSERT(ggml_is_contiguous(sel));
+
+        if (s2_static_mode && has_cpu) {
+            // Static S2 fast path: slot_map and cpu_map are fixed, hot experts are resident in VRAM,
+            // cold experts run on CPU from D-1 mmap — zero GPU->CPU sync, zero LRU, zero PCIe fills.
+            ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
+            return true;
+        }
 
         // a copy of the 1D ids has no source to read the shape from
         const int32_t n_used = l.n_used;
@@ -1577,6 +1798,10 @@ bool llama_moe_cache::copy(ggml_backend_t backend, const ggml_tensor * src, ggml
 
 int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
     return pimpl->copy_experts(backend, w, dst, e, last);
+}
+
+bool llama_moe_cache::is_cached(const ggml_tensor * w, int64_t e) const {
+    return pimpl->is_cached(w, e);
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown() const {

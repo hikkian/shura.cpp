@@ -3322,16 +3322,29 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         st.ids = ids;
     }
 
-    // SHURA (D-1): experts mapped from the file: ask for the pages of the used slices before the uploads touch them
+    // SHURA (D-1): experts mapped from the file: ask for the pages of the used COLD slices before the uploads touch them
     if (lctx->model.file_experts.count(src) > 0) {
         llama_memory_ranges mr;
         for (int64_t e = 0; e < n_expert; e++) {
-            if (st.used[e]) {
+            if (st.used[e] && !(lctx->moe_cache && lctx->moe_cache->is_cached(src, e))) {
                 mr.push_back({ (const uint8_t *) src->data + e*expert_size, expert_size });
             }
         }
-        llama_prefetch(std::move(mr));
+        if (!mr.empty()) {
+            llama_prefetch(std::move(mr));
+        }
     }
+
+    struct cold_run {
+        const uint8_t * src_ptr;
+        size_t dst_offset;
+        size_t size;
+    };
+    static const bool use_pinned_ring = []() {
+        const char * e1 = std::getenv("SHURA_S2_PINNED_RING");
+        return e1 && e1[0] != '\0' && e1[0] != '0';
+    }();
+    std::vector<cold_run> cold_runs;
 
     // group consecutive experts and copy them together
     for (int64_t first = 0; first < n_expert; ) {
@@ -3353,7 +3366,13 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                 continue;
             }
             if (next < e) {
-                ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + next*expert_size, next*expert_size, (e - next)*expert_size);
+                const size_t off = next*expert_size;
+                const size_t sz  = (e - next)*expert_size;
+                if (use_pinned_ring) {
+                    cold_runs.push_back({ (const uint8_t *) src->data + off, off, sz });
+                } else {
+                    ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + off, off, sz);
+                }
             }
             e   += n;
             next = e;
@@ -3364,10 +3383,136 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         const size_t padding = last < n_expert - 1 ? std::min<size_t>(expert_size, 512) : 0;
         const size_t size    = (last + 1 - next)*expert_size + padding;
         if (size > 0) {
-            ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
+            if (use_pinned_ring) {
+                cold_runs.push_back({ (const uint8_t *) src->data + offset, offset, size });
+            } else {
+                ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
+            }
         }
 
         first = last + 1;
+    }
+
+    if (use_pinned_ring && !cold_runs.empty()) {
+        // 4-slot x 32 MiB pinned host ring buffer with 4-thread parallel memcpy for fast PCIe 4.0 H2D
+        struct s2_pinned_ring_t {
+            enum : size_t {
+                N_SLOTS    = 4,
+                SLOT_BYTES = 32ULL * 1024ULL * 1024ULL,
+            };
+            ggml_backend_dev_t    dev  = nullptr;
+            ggml_backend_buffer_t buf  = nullptr;
+            uint8_t *             base = nullptr;
+            ggml_backend_event_t  ev[N_SLOTS] = {};
+            bool                  busy[N_SLOTS] = {};
+            int                   cur = 0;
+
+            bool ensure(ggml_backend_t b) {
+                ggml_backend_dev_t d = ggml_backend_get_device(b);
+                if (buf && dev == d) {
+                    return true;
+                }
+                if (buf) {
+                    for (int i = 0; i < N_SLOTS; ++i) {
+                        if (ev[i]) { ggml_backend_event_free(ev[i]); ev[i] = nullptr; }
+                        busy[i] = false;
+                    }
+                    ggml_backend_buffer_free(buf);
+                    buf = nullptr; base = nullptr; dev = nullptr;
+                }
+                ggml_backend_buffer_type_t hbuft = ggml_backend_dev_host_buffer_type(d);
+                if (!hbuft) {
+                    return false;
+                }
+                buf = ggml_backend_buft_alloc_buffer(hbuft, (size_t) N_SLOTS * SLOT_BYTES);
+                if (!buf) {
+                    return false;
+                }
+                base = (uint8_t *) ggml_backend_buffer_get_base(buf);
+                dev  = d;
+                for (int i = 0; i < N_SLOTS; ++i) {
+                    ev[i]   = ggml_backend_event_new(d);
+                    busy[i] = false;
+                }
+                cur = 0;
+                LLAMA_LOG_INFO("SHURA_S2_PINNED_RING: allocated %d x %zu MiB pinned staging ring\n", N_SLOTS, SLOT_BYTES / (1024 * 1024));
+                return true;
+            }
+            ~s2_pinned_ring_t() {
+                for (int i = 0; i < N_SLOTS; ++i) {
+                    if (ev[i]) ggml_backend_event_free(ev[i]);
+                }
+                if (buf) ggml_backend_buffer_free(buf);
+            }
+        };
+        static s2_pinned_ring_t ring;
+        if (ring.ensure(backend)) {
+            struct staged_item {
+                const uint8_t * src_ptr;
+                size_t slot_off;
+                size_t dst_off;
+                size_t size;
+            };
+            std::vector<staged_item> batch;
+            batch.reserve(cold_runs.size());
+            size_t batch_bytes = 0;
+
+            auto flush_batch = [&]() {
+                if (batch.empty()) return;
+                const int s = ring.cur;
+                if (ring.busy[s] && ring.ev[s]) {
+                    ggml_backend_event_synchronize(ring.ev[s]);
+                }
+                uint8_t * sptr = ring.base + (size_t) s * s2_pinned_ring_t::SLOT_BYTES;
+                const size_t n_items = batch.size();
+                if (n_items >= 4 && batch_bytes >= 2ULL * 1024ULL * 1024ULL) {
+                    const int n_thr = 4;
+                    std::thread workers[4];
+                    for (int t = 0; t < n_thr; ++t) {
+                        const size_t i0 = (n_items * (size_t) t) / (size_t) n_thr;
+                        const size_t i1 = (n_items * (size_t) (t + 1)) / (size_t) n_thr;
+                        workers[t] = std::thread([&, i0, i1, sptr]() {
+                            for (size_t i = i0; i < i1; ++i) {
+                                std::memcpy(sptr + batch[i].slot_off, batch[i].src_ptr, batch[i].size);
+                            }
+                        });
+                    }
+                    for (int t = 0; t < n_thr; ++t) workers[t].join();
+                } else {
+                    for (const auto & it : batch) {
+                        std::memcpy(sptr + it.slot_off, it.src_ptr, it.size);
+                    }
+                }
+                for (const auto & it : batch) {
+                    ggml_backend_tensor_set_async(backend, dst, sptr + it.slot_off, it.dst_off, it.size);
+                }
+                if (ring.ev[s]) {
+                    ggml_backend_event_record(ring.ev[s], backend);
+                    ring.busy[s] = true;
+                }
+                ring.cur = (s + 1) % s2_pinned_ring_t::N_SLOTS;
+                batch.clear();
+                batch_bytes = 0;
+            };
+
+            for (const auto & r : cold_runs) {
+                if (r.size > s2_pinned_ring_t::SLOT_BYTES) {
+                    flush_batch();
+                    ggml_backend_tensor_set_async(backend, dst, r.src_ptr, r.dst_offset, r.size);
+                    continue;
+                }
+                if (batch_bytes + r.size > s2_pinned_ring_t::SLOT_BYTES) {
+                    flush_batch();
+                }
+                batch.push_back({ r.src_ptr, batch_bytes, r.dst_offset, r.size });
+                batch_bytes += r.size;
+            }
+            flush_batch();
+        } else {
+            for (const auto & r : cold_runs) {
+                ggml_backend_tensor_set_async(backend, dst, r.src_ptr, r.dst_offset, r.size);
+            }
+        }
     }
 
     return true;
