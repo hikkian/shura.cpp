@@ -18,6 +18,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdarg>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <list>
@@ -2900,6 +2901,57 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.moe_cache_cpu_share = share;
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_CPU_SHARE"));
+    add_opt(common_arg(
+        {"--tartib"},
+        "enable Shura Tartib (S2-PACK): zero-duplicate horizontal hot/cold expert split (0..N-1 in VRAM, cold file-backed on CPU), sparse QSA rows, 32k MTP window, and prefill optimizations in one flag",
+        [](common_params & params) {
+            auto set_env_default = [](const char * k, const char * v) {
+                if (std::getenv(k) == nullptr) {
+#ifdef _WIN32
+                    _putenv_s(k, v);
+#else
+                    setenv(k, v, 0);
+#endif
+                }
+            };
+            set_env_default("SHURA_EXPERTS_FILE",     "1");
+            set_env_default("SHURA_S2_HOT_MAP",       "identity");
+            set_env_default("SHURA_QSA_ROWS",         "1");
+            set_env_default("SHURA_MTP_WINDOW",       "32768");
+            set_env_default("SHURA_QSA_COMPACT",      "1");
+            set_env_default("SHURA_PREFILL_ALL_EXPS", "1");
+            set_env_default("SHURA_FA_FORCE_TILE",    "3");
+            set_env_default("GGML_CPU_TILED_MM",      "0");
+
+            params.fit_params = false;
+            if (params.n_gpu_layers < 0) {
+                params.n_gpu_layers = 999;
+            }
+#if defined(__linux__)
+            if (params.load_mode == LLAMA_LOAD_MODE_AUTO) {
+                params.load_mode = LLAMA_LOAD_MODE_DIRECT_IO;
+            }
+#endif
+            if (params.lazy_mode == LLAMA_LAZY_MODE_AUTO) {
+                params.lazy_mode = LLAMA_LAZY_MODE_ON;
+            }
+            if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO) {
+                params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+            }
+            params.moe_cache_cpu_share = 1.0f;
+
+            bool has_exps_override = false;
+            for (const auto & ov : params.tensor_buft_overrides) {
+                if (ov.pattern != nullptr && (std::strstr(ov.pattern, "ffn_") != nullptr || std::strstr(ov.pattern, "exps") != nullptr)) {
+                    has_exps_override = true;
+                    break;
+                }
+            }
+            if (!has_exps_override) {
+                parse_tensor_buffer_overrides("per_layer_token_embd=CPU,blk\\..*\\.ffn_(up|down|gate|gate_up)_exps\\.weight=CPU", params.tensor_buft_overrides);
+            }
+        }
+    ).set_env("SHURA_TARTIB"));
     add_opt(common_arg(
         {"-ncffn", "--n-cpu-ffn"}, "N",
         "keep the dense FFN weights of the first N layers in the CPU\n"

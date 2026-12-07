@@ -547,39 +547,56 @@ struct llama_moe_cache::impl {
         }
 
         if (const char * hot_map_path = std::getenv("SHURA_S2_HOT_MAP"); hot_map_path && hot_map_path[0] != '\0') {
-            std::ifstream f(hot_map_path);
-            if (!f) {
-                throw std::runtime_error(std::string("SHURA_S2_HOT_MAP: cannot open ") + hot_map_path);
-            }
-            s2_hot_order.assign(model.layers.size(), {});
-            std::string line;
-            int loaded_layers = 0;
-            while (std::getline(f, line)) {
-                if (line.empty() || line[0] == '#') {
-                    continue;
-                }
-                std::istringstream iss(line);
-                int32_t il = -1;
-                if (!(iss >> il) || il < 0 || il >= (int32_t) s2_hot_order.size()) {
-                    continue;
-                }
-                std::vector<int32_t> order;
-                int32_t e = -1;
-                while (iss >> e) {
-                    if (e >= 0 && e < (int32_t) model.hparams.n_expert) {
-                        order.push_back(e);
+            if (std::strcmp(hot_map_path, "identity") == 0 ||
+                    std::strcmp(hot_map_path, "tartib") == 0 ||
+                    std::strcmp(hot_map_path, "packed") == 0) {
+                s2_hot_order.assign(model.layers.size(), {});
+                for (size_t il = 0; il < s2_hot_order.size(); ++il) {
+                    s2_hot_order[il].resize(model.hparams.n_expert);
+                    for (uint32_t e = 0; e < model.hparams.n_expert; ++e) {
+                        s2_hot_order[il][e] = (int32_t) e;
                     }
                 }
-                if (!order.empty()) {
-                    s2_hot_order[il] = std::move(order);
-                    loaded_layers++;
-                }
-            }
-            if (loaded_layers > 0) {
                 s2_static_mode = true;
                 cpu_share = 1.0f;
                 cpu_share_q = 65536u;
-                LLAMA_LOG_INFO("%s: SHURA_S2_HOT_MAP enabled (%d layers loaded from %s)\n", __func__, loaded_layers, hot_map_path);
+                LLAMA_LOG_INFO("%s: SHURA_S2_HOT_MAP enabled (identity 0..%u-1 for Shura Tartib packed layout across %zu layers)\n",
+                        __func__, model.hparams.n_expert, s2_hot_order.size());
+            } else {
+                std::ifstream f(hot_map_path);
+                if (!f) {
+                    throw std::runtime_error(std::string("SHURA_S2_HOT_MAP: cannot open ") + hot_map_path);
+                }
+                s2_hot_order.assign(model.layers.size(), {});
+                std::string line;
+                int loaded_layers = 0;
+                while (std::getline(f, line)) {
+                    if (line.empty() || line[0] == '#') {
+                        continue;
+                    }
+                    std::istringstream iss(line);
+                    int32_t il = -1;
+                    if (!(iss >> il) || il < 0 || il >= (int32_t) s2_hot_order.size()) {
+                        continue;
+                    }
+                    std::vector<int32_t> order;
+                    int32_t e = -1;
+                    while (iss >> e) {
+                        if (e >= 0 && e < (int32_t) model.hparams.n_expert) {
+                            order.push_back(e);
+                        }
+                    }
+                    if (!order.empty()) {
+                        s2_hot_order[il] = std::move(order);
+                        loaded_layers++;
+                    }
+                }
+                if (loaded_layers > 0) {
+                    s2_static_mode = true;
+                    cpu_share = 1.0f;
+                    cpu_share_q = 65536u;
+                    LLAMA_LOG_INFO("%s: SHURA_S2_HOT_MAP enabled (%d layers loaded from %s)\n", __func__, loaded_layers, hot_map_path);
+                }
             }
         }
 
