@@ -2903,7 +2903,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_MOE_CACHE_CPU_SHARE"));
     add_opt(common_arg(
         {"--tartib"},
-        "enable Shura Tartib (S2-PACK): zero-duplicate horizontal hot/cold expert split (0..N-1 in VRAM, cold file-backed on CPU), sparse QSA rows, 32k MTP window, and prefill optimizations in one flag",
+        "enable Shura Tartib (S2-PACK): zero-duplicate horizontal hot/cold expert split (0..N-1 in VRAM, cold file-backed on CPU), sparse QSA rows, compact QSA, and 32k MTP window in one flag",
         [](common_params & params) {
             auto set_env_default = [](const char * k, const char * v) {
                 if (std::getenv(k) == nullptr) {
@@ -2919,7 +2919,6 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             set_env_default("SHURA_QSA_ROWS",         "1");
             set_env_default("SHURA_MTP_WINDOW",       "32768");
             set_env_default("SHURA_QSA_COMPACT",      "1");
-            set_env_default("SHURA_PREFILL_ALL_EXPS", "1");
             set_env_default("SHURA_FA_FORCE_TILE",    "3");
             set_env_default("GGML_CPU_TILED_MM",      "0");
 
