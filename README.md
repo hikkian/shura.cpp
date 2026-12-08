@@ -1,103 +1,149 @@
-# llama.cpp
+<h1 align="center">
+  <img src="docs/assets/shura-banner.svg" alt="shura.cpp — Shura Tartib inference engine for large MoE models on 16 GB consumer GPUs" width="880">
+</h1>
 
-![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
+<p align="center">
+  <b>The inference engine of <a href="https://github.com/hikkian/shura">Shura</a>.</b><br>
+  Run 20+ GB Mixture-of-Experts models on one consumer GPU alongside your desktop — without locking system RAM.
+</p>
 
-<div align="center">
+<p align="center">
+  <a href="https://github.com/hikkian/shura.cpp/releases/tag/shura-engine-1.1.1"><img src="https://img.shields.io/badge/Release-v1.1.1%20(Shura%20Tartib)-0e9384.svg" alt="Release v1.1.1"></a>
+  <a href="https://github.com/hikkian/shura.cpp/blob/s2-hotcold/LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT"></a>
+  <a href="#shura-tartib---tartib"><img src="https://img.shields.io/badge/Flag---tartib-10b981.svg" alt="--tartib flag"></a>
+</p>
 
-<b>LLM inference in C/C++</b>
+<p align="center">
+  <a href="#shura-tartib---tartib">Shura Tartib</a> ·
+  <a href="#what-it-adds-to-llamacpp">Features</a> ·
+  <a href="#measurements">Measurements</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#limits">Limits</a> ·
+  <a href="docs/SHURA.md">Architecture notes</a>
+</p>
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/licenses/MIT)
-[![Release](https://img.shields.io/github/v/release/ggml-org/llama.cpp?color=brightgreen)](https://github.com/ggml-org/llama.cpp/releases?q=tag:v1)
-[![Nightly](https://img.shields.io/github/v/release/ggml-org/llama.cpp?label=nightly&filter=b*&color=orange)](https://github.com/ggml-org/llama.cpp/releases?q=b)
-[![Server](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/server.yml?label=Server)](https://github.com/ggml-org/llama.cpp/actions/workflows/server.yml)
-[![Docker](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/docker.yml?label=Docker)](https://github.com/ggml-org/llama.cpp/actions/workflows/docker.yml)
-[![Winget](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/winget.yml?label=Winget)](https://github.com/ggml-org/llama.cpp/actions/workflows/winget.yml)
+---
 
-[v1.0.0](https://huggingface.co/blog/ggml-org/llama-cpp-v1) / [ggml](https://github.com/ggml-org/ggml) / [ops](https://github.com/ggml-org/llama.cpp/blob/master/docs/ops.md) / [maintainer PRs](https://github.com/ggml-org/llama.cpp/pulls?q=is%3Apr%20is%3Aopen%20draft%3AFalse%20(author%3Asanmai%20OR%20author%3Argerganov%20OR%20author%3AKitaitiMakoto%20OR%20author%3Adanbev%20OR%20author%3Aaldehir%20OR%20author%3Amax-krasnyansky%20OR%20author%3ACISC%20OR%20author%3Aggerganov%20OR%20author%3Aam17an%20OR%20author%3Ajhen0409%20OR%20author%3Abartowski1182%20OR%20author%3Anikwen%20OR%20author%3Ahipudding%20OR%20author%3Aravi9%20OR%20author%3AServeurpersoCom%20OR%20author%3Athelittlefireman%20OR%20author%3Apwilkin%20OR%20author%3Areeselevine%20OR%20author%3Angxson%20OR%20author%3Ajeffbolznv%20OR%20author%3Amarty1885%20OR%20author%3A0cc4m%20OR%20author%3ATitaniumtown%20OR%20author%3Aangt%20OR%20author%3AIMbackK%20OR%20author%3Aarthw%20OR%20author%3AJohannesGaessler%20OR%20author%3AORippler%20OR%20author%3Aruixiang63%20OR%20author%3Axctan%20OR%20author%3AmasterFoad%20OR%20author%3Aallozaur%20OR%20author%3AAndreas-Krebbel%20OR%20author%3Ayomaytk%20OR%20author%3Aaendk%20OR%20author%3Awine99%20OR%20author%3Agaugarg-nv%20OR%20author%3Ataronaeo%20OR%20author%3Aforforever73%20OR%20author%3Achaxu01%20OR%20author%3Alhez%20OR%20author%3AAlekseiNikiforovIBM%20OR%20author%3Anetrunnereve%20OR%20author%3Afairydreaming%20OR%20author%3Aynankani)%20sort%3Aupdated-desc) / [dev stats](https://github.com/ggml-org/llama.cpp-dev) / [lib llama API](https://github.com/ggml-org/llama.cpp/issues/9289) / [llama-server REST API](https://github.com/ggml-org/llama.cpp/issues/9291)
+**shura.cpp 1.1.1** builds on [llama.cpp](https://github.com/ggml-org/llama.cpp) v1.0.0 with two core innovations for consumer PCs (16 GB VRAM / 32 GB RAM): **Shura Tartib (`--tartib`)** horizontal hot/cold expert placement and a **live VRAM governor** that returns GPU memory to browsers, IDEs, and games in a fraction of a second.
 
-</div>
+<p align="center">
+  <img src="docs/assets/tartib-architecture.svg" alt="Horizontal hot/cold expert placement (--tartib) keeps top hot experts across all 40 layers in VRAM and cold experts mmap-backed in reclaimable Linux PageCache, reducing non-reclaimable RAM from 6.66-9.27 GiB down to 1.13-1.53 GiB" width="880">
+</p>
 
-## Description
+## Shura Tartib (`--tartib`)
 
-The main goal of `llama.cpp` is to enable LLM (and MLLM) inference with minimal setup and state-of-the-art performance on a wide range of hardware - locally and in the cloud.
+Standard MoE offloading splits whole layers vertically (layers `0..17` on GPU, `18..39` locked in host RAM), which freezes `~7–9 GiB` of desktop RAM and forces every token through `100%` CPU execution on the upper half of the network.
 
-The `llama.cpp` project is built on top of the [ggml](https://github.com/ggml-org/ggml) library.
+**Shura Tartib** (*order / arrangement* in Arabic) orders each layer's 256 routed experts `[hot | cold]` offline (`S2-PACK`) and activates `shura.cpp`'s zero-duplicate horizontal placement with one CLI flag (`--tartib`):
+
+- **Hot experts in VRAM across all 40 layers:** Static top-50% (`128/256`) covers `89.9%–92.6%` of routed expert calls (`ru/en/code`).
+- **Zero-duplicate RAM (`D-1` + `FADV_DONTNEED`):** After hot slices load into VRAM, `shura.cpp` drops their host copies via `MADV_DONTNEED` + `POSIX_FADV_DONTNEED`.
+- **Reclaimable cold tail (`0` SSD writes):** Cold experts stay read-only `mmap`-backed on NVMe (`<1` missed expert per layer on average runs on CPU). Non-reclaimable RAM (`Anon + Shmem`, `VmLck=0.00`) stays **`1.13–1.53 GiB`** even on a **20.52 GB** `UD-IQ4_XS` GGUF.
+- **No external map files needed:** `--tartib` enables `SHURA_S2_HOT_MAP=identity` (`0..255` packed order), `SHURA_EXPERTS_FILE=1`, `SHURA_QSA_ROWS=1`, `SHURA_QSA_COMPACT=1`, `SHURA_MTP_WINDOW=32768`, `SHURA_FA_FORCE_TILE=3`, `GGML_CPU_TILED_MM=0`, Direct I/O, and CPU expert overrides in a single switch.
+
+## What it adds to llama.cpp
+
+**Sharing the card with your desktop**
+
+<p align="center">
+  <img src="docs/assets/vram-sharing.svg" alt="Two states of 16 GB VRAM: when desktop is idle the hot expert cache grows; when desktop apps need VRAM, 1 GiB returns in 0.14 to 0.31 seconds while inference keeps running" width="880">
+</p>
+
+- **Live resize of the expert cache & VRAM governor:** Watches free GPU memory, grows the hot expert cache into idle VRAM, and shrinks it within **0.14–0.31 s** when a game or browser needs VRAM (`/vram`, `/vram/policy`, `/vram/pause`, `/vram/journal`).
+- **Graph-level abort + pause/resume:** Interrupts non-recurrent graphs cleanly between nodes/ubatches when desktop memory pressure spikes; parks/restores slots in `52–60 ms`.
+
+**Long-context speed & RDNA3 kernels**
+
+- **Sparse QSA row lists (`SHURA_QSA_ROWS=1`, `SHURA_QSA_COMPACT=1`):** Decode flash-attention attends only over selected K/V rows (`+60.1%` decode speed at `200k/180k`: `22.62 -> 36.22 tok/s`) and skips empty MTP `blk.40` indexer planes.
+- **MTP draft window (`SHURA_MTP_WINDOW=32768`):** Limits draft attention to the recent window while target verification covers full context (`96.9%` acceptance at `28k`).
+- **HIP decode & prefill kernels:** GQA-vectorised decode (`q8_0`, `q4_0`, `q5_0`), `SHURA_FA_FORCE_TILE=3`, `SHURA_FA_EDGE=1`, `SHURA_KV_VMM=1` virtual-memory KV growth, and persistent pinned host rings (`SHURA_S2_PINNED_RING=1`).
+
+## Measurements
+
+All numbers below were measured directly on **Ryzen 5 5600, Radeon RX 7800 XT 16 GB VRAM (`gfx1101`), 32 GB DDR4, Fedora Linux (`zram`)** running `Qwen4-35B-A3B` (`UD-IQ4_XS` `S2-PACK` 20.52 GB + `engram-Q8_0` `--ple` + `q5_0` KV + `MTP f16`):
+
+<p align="center">
+  <img src="docs/assets/tartib-benchmarks.svg" alt="Shura Tartib benchmarks: 1.13-1.22 GiB non-reclaimable RAM vs 6.66-9.27 GiB layer split, and 59.46 to 67.60 tok/s decode speed on 16 GB RX 7800 XT" width="880">
+</p>
+
+| Benchmark / Scenario | Baseline | shura.cpp v1.1.1 (`--tartib`) | Conditions |
+|---|---|---|---|
+| **Decode @ `128k / 28k`** (`mmproj` + governor) | `38.7 tok/s` (`IQ3` layer-split) | **`59.46 tok/s`** (`96.9%` acc) | `-ub 2048`, Dec 7 MTP `n=3`, `0` pauses `>250 ms`, `1.96 GiB` free VRAM |
+| **Decode @ `16k` code** (text-only) | — | **`67.60 tok/s`** (`80.0%` acc) | `MTP n=3`, `~1.13 GiB` non-reclaimable RAM |
+| **Decode @ `200k / 180k`** (`mmproj` + governor) | `22.62 tok/s` (dense mask `S2`) | **`36.22 tok/s`** (**`+60.1%`**) | `SHURA_QSA_ROWS=1`, `MTP_WINDOW=32768`, `-ub 512` |
+| **Prefill @ `128k / 28k`** / **`100k`** | `874.6` / `668.7` (unsorted `S2`) | **`993.4–999.7`** / **`808.5 tok/s`** | `-ub 2048`, sorted `[hot \| cold]` `S2-PACK` |
+| **Non-reclaimable RAM (`128k` / `200k`)** | `6.66` / `7.86 GiB` (`9.27` `IQ3`) | **`1.13` / `1.22 GiB`** (`VmLck=0.00`) | `5.9×–7.6×` less locked desktop RAM (`0` SSD writes) |
+| **`7G` cgroup stress test (`MemorySwapMax=0`)** | — | **`57.40`** (`ru`) / **`53.62 tok/s`** (`code`) | `fincore_before = 0.0 GiB`, `9.83 GiB` page steals forced, `0` pauses `>250 ms` |
+| **`--tartib` KL vs `Q8_0`** (`en` / `ru` / `code`) | `0.06398 / 0.07285 / 0.04249` | **`0.06399 / 0.07264 / 0.04239`** | Identical within `<= 0.2 SE` (`-c 1024`, top-64, exact attn) |
+
+*Note on `121`-task general evaluation:* `--tartib` single-flag KL (`en/ru/code`) and a 24/24 multi-turn chat stability check (`2.75–4.37 s/turn`, 0 hangs) passed in full; on `manifest-general-v2.json` (`--ctx-checkpoints 0 --judge off`), the first `17` completed tasks achieved `14/16` (`87.5%`) non-judge precheck pass rate (`50–57 tok/s` live, `0` engine hangs) before an external session `SIGTERM` paused the run (remaining tasks can resume cleanly via `--resume`).
 
 ## Quick start
 
-A few options to get `llama.cpp` installed on your machine:
+### Option 1: Prebuilt Linux binaries
+
+Download prebuilt archives for **AMD ROCm (`hip`)**, **NVIDIA (`cuda`)**, **Vulkan**, **Intel (`sycl`)**, or **CPU** from [**Releases (`shura-engine-1.1.1`)**](https://github.com/hikkian/shura.cpp/releases/tag/shura-engine-1.1.1).
+
+### Option 2: Build from source
 
 ```bash
-# curl
-curl -LsSf https://llama.app/install.sh | sh
-
-# powershell
-irm https://llama.app/install.ps1 | iex
+git clone https://github.com/hikkian/shura.cpp.git
+cd shura.cpp
 ```
 
-- Visit https://llama.app and follow the instructions
-- Run with Docker - see our [Docker documentation](docs/docker.md)
-- Download pre-built binaries from the [releases page](https://github.com/ggml-org/llama.cpp/releases)
-- Build from source by cloning this repository - check out [our build guide](docs/build.md)
+AMD (ROCm / HIP, set `GPU_TARGETS` to your GPU, e.g. `gfx1101` for RX 7800 XT):
 
-Once installed:
-
-```sh
-# Download and run a model directly from Hugging Face
-llama cli -hf ggml-org/Qwen3.5-0.8B-GGUF
-
-# Launch OpenAI-compatible API server
-llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
+```bash
+cmake -S . -B build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DGGML_HIP=ON -DGPU_TARGETS=gfx1101 -DLLAMA_BUILD_MTMD=ON \
+  -DGGML_CUDA_FA_QUANTS="q8_0-q8_0;f16-f16;q5_0-q5_0;q8_0-q5_0;q4_0-q4_0"
+cmake --build build-hip --target llama-server llama-perplexity
 ```
 
-<table align="center">
-    <tr>
-        <td align="center" width=50%>
-            <img width="1310" height="888" alt="VLM session with `llama cli`" src="https://github.com/user-attachments/assets/88726b48-1713-48aa-a525-95a02e78afc4" />
-            <i>VLM session with <b>llama cli</b></i>
-        </td>
-        <td align="center">
-            <img width="1392" height="958" alt="Llama Chat, the built-in chat app, against `llama serve` running Qwen 3.6" src="https://github.com/user-attachments/assets/b402f972-2e32-4def-8771-8d849f08cf2e" />
-            <i>Llama Chat, the built-in chat app, against <b>llama serve</b></i>
-        </td>
-    </tr>
-<table>
+NVIDIA (CUDA):
+
+```bash
+cmake -S . -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=<arch> -DLLAMA_BUILD_MTMD=ON \
+  -DGGML_CUDA_FA_QUANTS="q8_0-q8_0;f16-f16;q5_0-q5_0;q8_0-q5_0;q4_0-q4_0"
+cmake --build build-cuda --target llama-server llama-perplexity
+```
+
+### Run with `--tartib` (16 GB VRAM / 32 GB RAM)
+
+Use with any Shura Tartib (`S2-PACK`) GGUF — no manual environment variables or external `hot_map` files required:
+
+```bash
+./build-hip/bin/llama-server \
+  --tartib \
+  -m Qwen4-35B-A3B-UD-IQ4_XS-S2PACK-00001-of-00002.gguf \
+  --ple Qwen4-35B-A3B-engram-Q8_0.gguf_file \
+  --mmproj mmproj-F16.gguf \
+  -c 131072 --moe-cache-mib 5700 \
+  --vram-governor --moe-cache-live-resize --vram-reserve-mib 1536 \
+  --spec-type draft-mtp --spec-draft-n-max 3 --spec-draft-n-ubatch 64 \
+  -b 2048 -ub 2048 -ctk q5_0 -ctv q5_0 -t 6 -tb 6 --image-max-tokens 2048 \
+  --host 127.0.0.1 --port 8080
+```
+
+- **6–8 GB VRAM GPUs:** lower `--moe-cache-mib` (e.g. `--moe-cache-mib 3000 -ub 512`) and omit `--mmproj` for text-only. Because `S2-PACK` stores experts hot-to-cold in every layer, shrinking `--moe-cache-mib` automatically keeps the hottest subset in VRAM.
+
+## Limits
+
+- **Primary measurements on AMD ROCm (`gfx1101`):** CUDA/Vulkan/SYCL/CPU builds are verified by CI compilation; `--vram-governor` requires Linux `amdgpu` sysfs (on other GPUs it safely disables itself).
+- **Direct I/O (`--load-mode dio`):** Automatically enabled by `--tartib` on Linux; Windows/macOS use standard memory mapping.
+- **Checkpoints under extreme zram pressure:** When host physical RAM is heavily compressed in `zram`, frequent server prompt checkpoints (`--ctx-checkpoints`) can stall `hipMemcpyAsync` D2H copies; `--ctx-checkpoints 0` avoids checkpoint D2H traffic during batch runs.
 
 ## Documentation
 
-#### Tools
-
-- [cli](tools/cli/README.md)
-- [completion](tools/completion/README.md)
-- [server](tools/server/README.md)
-- [Text-to-speech (TTS) models](docs/multimodal/tts.md)
-- [GBNF grammars](grammars/README.md)
-
-#### Development
-
-- [How to build](docs/build.md)
-- [Running on Docker](docs/docker.md)
-- [Build on Android](docs/android.md)
-- [Multi-GPU usage](docs/multi-gpu.md)
-- [Performance troubleshooting](docs/development/token_generation_performance_tips.md)
-- [GGML tips & tricks](https://github.com/ggml-org/llama.cpp/wiki/GGML-Tips-&-Tricks)
-- [XCFramework](docs/xcframework.md)
-- [Completions](docs/completions.md)
-- [Models](docs/models.md)
-- [Release process](docs/release.md)
-
-## Contributing
-
-- Contributors can open PRs
-- Collaborators will be invited based on contributions
-- Maintainers can push to branches in the `llama.cpp` repo and merge PRs into the `master` branch
-- Any help with managing issues, PRs and projects is very appreciated!
-- Read the [CONTRIBUTING.md](CONTRIBUTING.md) for more information
+- [docs/SHURA.md](docs/SHURA.md) — detailed diff from upstream `llama.cpp` v1.0.0
+- [docs/UPSTREAM-README.md](docs/UPSTREAM-README.md) — original upstream `llama.cpp` README
+- [touchpoints.toml](touchpoints.toml) — tracked upstream hook points (`scripts/shura-touchpoints.py`)
 
 ## Acknowledgements
 
-- [yhirose/cpp-httplib](https://github.com/yhirose/cpp-httplib) - Single-header HTTP server, used by `llama-server` - MIT license
-- [nothings/stb](https://github.com/nothings/stb) - Single-header image format decoder, used by multimodal subsystem - Public domain
-- [nlohmann/json](https://github.com/nlohmann/json) - Single-header JSON library, used by various tools/examples - MIT License
-- [mackron/miniaudio](https://github.com/mackron/miniaudio) - Single-header audio format decoder, used by multimodal subsystem - Public domain
-- [sheredom/subprocess.h](https://github.com/sheredom/subprocess.h) - Single-header process launching solution for C and C++ - Public domain
+Built upon **[llama.cpp](https://github.com/ggml-org/llama.cpp)** and **ggml**, with model support and weight ecosystem from **[Qwen](https://huggingface.co/Qwen)** and **[Unsloth](https://huggingface.co/unsloth)**. Earlier fork history derives from **[thecodacus/llama.cpp](https://github.com/thecodacus/llama.cpp)** and **[TheTom/llama-cpp-turboquant](https://github.com/TheTom/llama-cpp-turboquant)** (see [NOTICE](NOTICE)).
+
+## License
+
+MIT, following upstream `llama.cpp` (see [LICENSE](LICENSE) and [NOTICE](NOTICE)).
