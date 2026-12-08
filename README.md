@@ -24,19 +24,22 @@
 
 ---
 
-**shura.cpp 1.1.1** builds on [llama.cpp](https://github.com/ggml-org/llama.cpp) v1.0.0 with two core innovations for consumer PCs (16 GB VRAM / 32 GB RAM): **Shura Tartib (`--tartib`)** horizontal hot/cold expert placement and a **live VRAM governor** that returns GPU memory to browsers, IDEs, and games in a fraction of a second.
+**shura.cpp 1.1.1** builds on [llama.cpp](https://github.com/ggml-org/llama.cpp) v1.0.0 with two core innovations for consumer PCs (16 GB VRAM / 32 GB RAM): **Shura Tartib (`--tartib`)** static zero-duplicate hot/cold expert placement and a **live VRAM governor** that returns GPU memory to browsers, IDEs, and games in a fraction of a second.
 
 <p align="center">
-  <img src="docs/assets/tartib-architecture.svg" alt="Horizontal hot/cold expert placement (--tartib) keeps top hot experts across all 40 layers in VRAM and cold experts mmap-backed in reclaimable Linux PageCache, reducing non-reclaimable RAM from 6.66-9.27 GiB down to 1.13-1.53 GiB" width="880">
+  <img src="docs/assets/tartib-architecture.svg" alt="Shura Tartib (--tartib) vs upstream llama.cpp dynamic expert cache (--moe-cache-mib): static frequency-sorted [hot | cold] layout eliminates runtime GPU-to-CPU syncs, LRU churn, and host RAM duplicates while keeping 1.13-1.53 GiB non-reclaimable RAM" width="880">
 </p>
 
 ## Shura Tartib (`--tartib`)
 
-Standard MoE offloading splits whole layers vertically (layers `0..17` on GPU, `18..39` locked in host RAM), which freezes `~7–9 GiB` of desktop RAM and forces every token through `100%` CPU execution on the upper half of the network.
+Upstream `llama.cpp` gives you two ways to run MoE models larger than VRAM, and both leave performance or desktop RAM on the table:
 
-**Shura Tartib** (*order / arrangement* in Arabic) orders each layer's 256 routed experts `[hot | cold]` offline (`S2-PACK`) and activates `shura.cpp`'s zero-duplicate horizontal placement with one CLI flag (`--tartib`):
+- **Upstream dynamic expert cache (`--moe-cache-mib`, `ClassLRU`):** Keeps unsorted `0..255` experts in host memory (`~17.5 GiB`) and swaps missed experts into VRAM over PCIe at runtime (`GPU→CPU` `ids` sync + H2D uploads on misses, scattered host reads).
+- **Vertical layer split (`-ncmoe`):** Locks upper layers (`18..39`) 100% on CPU (`6.66–9.27 GiB` locked RAM) so every token runs the entire upper half of the network on CPU.
 
-- **Hot experts in VRAM across all 40 layers:** Static top-50% (`128/256`) covers `89.9%–92.6%` of routed expert calls (`ru/en/code`).
+**Shura Tartib** (*order / arrangement* in Arabic) solves both by sorting each layer's 256 routed experts `[hot | cold]` offline (`S2-PACK`) and activating `shura.cpp`'s static zero-duplicate path with one CLI flag (`--tartib`):
+
+- **Zero LRU, zero runtime PCIe fills, zero GPU→CPU sync:** `slot_map` and `cpu_map` are fixed at startup. The top-50% hot experts (`128/256` across all 40 layers) handle `89.9%–92.6%` of routed calls directly in VRAM, while unsorted `S2` -> sorted `S2-PACK` lifts prefill by `+14%–21%` (`874.6 → 993.4–999.7 tok/s` @ `28k`, `668.7 → 808.5 tok/s` @ `100k`).
 - **Zero-duplicate RAM (`D-1` + `FADV_DONTNEED`):** After hot slices load into VRAM, `shura.cpp` drops their host copies via `MADV_DONTNEED` + `POSIX_FADV_DONTNEED`.
 - **Reclaimable cold tail (`0` SSD writes):** Cold experts stay read-only `mmap`-backed on NVMe (`<1` missed expert per layer on average runs on CPU). Non-reclaimable RAM (`Anon + Shmem`, `VmLck=0.00`) stays **`1.13–1.53 GiB`** even on a **20.52 GB** `UD-IQ4_XS` GGUF.
 - **No external map files needed:** `--tartib` enables `SHURA_S2_HOT_MAP=identity` (`0..255` packed order), `SHURA_EXPERTS_FILE=1`, `SHURA_QSA_ROWS=1`, `SHURA_QSA_COMPACT=1`, `SHURA_MTP_WINDOW=32768`, `SHURA_FA_FORCE_TILE=3`, `GGML_CPU_TILED_MM=0`, Direct I/O, and CPU expert overrides in a single switch.
