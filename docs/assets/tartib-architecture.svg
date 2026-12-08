@@ -1,17 +1,18 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 350" width="880" height="350" role="img" aria-labelledby="t d">
-  <title id="t">Horizontal Hot/Cold Placement (Shura Tartib vs Standard Layer Split)</title>
-  <desc id="d">Side-by-side comparison showing standard layer splitting locking 6.66 to 9.27 GiB RAM across upper MoE layers, versus Shura Tartib keeping top hot experts across all 40 layers in VRAM and cold experts mmap-backed in reclaimable PageCache with 1.13 to 1.53 GiB non-reclaimable RAM.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 390" width="880" height="390" role="img" aria-labelledby="t d">
+  <title id="t">Horizontal Shura Tartib Placement vs Standard Layer-Split Offloading</title>
+  <desc id="d">Side-by-side comparison. Left shows vertical layer split where layers 0..17 sit in VRAM and layers 18..39 are locked 100% on CPU RAM. Right shows Shura Tartib horizontal split across all 40 layers: 128 hot experts stay in VRAM covering ~90-93% of calls, while cold experts remain in reclaimable PageCache with less than 1 miss per layer.</desc>
   <style>
     .card { fill: #f6f8fa; stroke: #d0d7de; }
     .subcard { fill: #ffffff; stroke: #d8dee4; }
     .ink { fill: #1f2328; }
     .muted { fill: #59636e; }
     .gpu { fill: #0e9384; }
-    .hot { fill: #10b981; }
-    .cpu-lock { fill: #d1242f; fill-opacity: 0.85; }
-    .cold-mmap { fill: #7c8b9b; fill-opacity: 0.25; stroke: #7c8b9b; stroke-dasharray: 4 3; }
-    .flow-dot { fill: #f59e0b; }
-    .flow-hot { fill: #34d399; }
+    .cpu-box { fill: #cf222e; }
+    .hot-bg { fill: #0e9384; fill-opacity: 0.12; stroke: #0e9384; }
+    .cold-bg { fill: #7c8b9b; fill-opacity: 0.10; stroke: #7c8b9b; stroke-dasharray: 4 3; }
+    .tile-idle { fill: #94a3b8; fill-opacity: 0.30; }
+    .tile-hot { fill: #10b981; }
+    .tile-cold { fill: #f59e0b; }
     .good-pill { fill: #dafbe1; stroke: #1a7f37; }
     .good-txt { fill: #116329; }
     .bad-pill { fill: #ffebe9; stroke: #cf222e; }
@@ -19,15 +20,33 @@
     .on-dark { fill: #ffffff; }
     .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; }
     .mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace; }
+    @keyframes cpuPulse {
+      0%, 100% { fill-opacity: 0.78; }
+      50% { fill-opacity: 1.0; }
+    }
+    @keyframes hotFlash {
+      0%, 100% { fill-opacity: 0.78; }
+      50% { fill-opacity: 1.0; }
+    }
+    @keyframes coldRare {
+      0%, 65%, 100% { fill-opacity: 0.20; }
+      80% { fill-opacity: 0.95; }
+    }
+    .cpu-anim { animation: cpuPulse 2.4s ease-in-out infinite; }
+    .hot-anim { animation: hotFlash 1.8s ease-in-out infinite; }
+    .cold-anim { animation: coldRare 3.8s ease-in-out infinite; }
     @media (prefers-color-scheme: dark) {
       .card { fill: #0d1117; stroke: #30363d; }
       .subcard { fill: #161b22; stroke: #30363d; }
       .ink { fill: #e6edf3; }
       .muted { fill: #9198a1; }
       .gpu { fill: #0f9e8e; }
-      .hot { fill: #059669; }
-      .cpu-lock { fill: #f85149; fill-opacity: 0.85; }
-      .cold-mmap { fill: #8b949e; fill-opacity: 0.16; stroke: #8b949e; }
+      .cpu-box { fill: #da3633; }
+      .hot-bg { fill: #10b981; fill-opacity: 0.12; stroke: #2dd4bf; }
+      .cold-bg { fill: #8b949e; fill-opacity: 0.08; stroke: #6e7681; }
+      .tile-idle { fill: #6e7681; fill-opacity: 0.28; }
+      .tile-hot { fill: #34d399; }
+      .tile-cold { fill: #fbbf24; }
       .good-pill { fill: #0f2d27; stroke: #2dd4bf; }
       .good-txt { fill: #5eead4; }
       .bad-pill { fill: #3c1418; stroke: #f85149; }
@@ -35,53 +54,79 @@
     }
   </style>
 
-  <rect class="card" x="1" y="1" width="878" height="348" rx="12" stroke-width="1"/>
+  <rect class="card" x="1" y="1" width="878" height="388" rx="12" stroke-width="1"/>
   <text x="28" y="34" class="ink sans" font-size="18" font-weight="700">Why Horizontal Split (--tartib) Beats Layer-Split Offloading</text>
-  <text x="28" y="55" class="muted sans" font-size="13.5">Qwen4-35B-A3B (40 MoE layers × 256 experts, top-8 routed): top-50% hot experts carry 89.9%–92.6% of all routed calls</text>
+  <text x="28" y="55" class="muted sans" font-size="13.5">Qwen4-35B-A3B has 40 MoE layers × 256 experts (top-8 active/token). Top-50% hot experts carry 89.9%–92.6% of all routed calls.</text>
 
-  <!-- Left: Standard Layer Split -->
-  <rect class="subcard" x="24" y="74" width="404" height="252" rx="10" stroke-width="1"/>
-  <text x="42" y="100" class="ink sans" font-size="15.5" font-weight="700">Standard Layer Split (-ncmoe 18..21)</text>
-  <text x="42" y="120" class="muted sans" font-size="12.5">Vertical cut: upper layers sit 100% on CPU/RAM</text>
+  <!-- LEFT PANEL: Vertical Layer Split -->
+  <rect class="subcard" x="24" y="74" width="404" height="292" rx="10" stroke-width="1"/>
+  <text x="42" y="101" class="ink sans" font-size="15.5" font-weight="700">Standard Layer Split (-ncmoe 18..21)</text>
+  <text x="42" y="121" class="muted sans" font-size="12.5">Vertical cut: upper half of the network sits 100% on CPU/RAM</text>
 
-  <!-- Layer bars 0..39 stacked in 2 blocks -->
-  <rect class="gpu" x="42" y="140" width="180" height="86" rx="6"/>
-  <text x="132" y="176" text-anchor="middle" class="on-dark sans" font-size="13.5" font-weight="700">Layers 0..17</text>
-  <text x="132" y="196" text-anchor="middle" class="on-dark sans" font-size="12">All 256 experts in VRAM</text>
+  <rect class="gpu" x="42" y="138" width="368" height="58" rx="7"/>
+  <text x="58" y="162" class="on-dark sans" font-size="13.5" font-weight="700">Layers 0..17 · GPU VRAM</text>
+  <text x="58" y="181" class="on-dark sans" font-size="12">All 256 experts (including rarely used cold ones)</text>
 
-  <rect class="cpu-lock" x="230" y="140" width="180" height="86" rx="6"/>
-  <text x="320" y="176" text-anchor="middle" class="on-dark sans" font-size="13.5" font-weight="700">Layers 18..39</text>
-  <text x="320" y="196" text-anchor="middle" class="on-dark sans" font-size="12">100% stuck on CPU RAM</text>
+  <text x="226" y="213" text-anchor="middle" class="muted sans" font-size="12">↓ every token must pass sequentially through layers 18..39</text>
 
-  <!-- Animated bottleneck pulse on CPU half -->
-  <circle class="flow-dot" cx="132" cy="240" r="4">
-    <animate attributeName="cx" values="55;215;240;395;55" dur="3.4s" repeatCount="indefinite"/>
-  </circle>
-  <text x="226" y="256" text-anchor="middle" class="muted sans" font-size="12">Every token forces 100% CPU pass on upper layers</text>
+  <rect class="cpu-box cpu-anim" x="42" y="224" width="368" height="68" rx="7"/>
+  <text x="58" y="249" class="on-dark sans" font-size="13.5" font-weight="700">Layers 18..39 · Locked Host RAM (100% CPU)</text>
+  <text x="58" y="269" class="on-dark sans" font-size="12">Even hot frequent experts here run slowly on CPU RAM</text>
 
-  <rect class="bad-pill" x="42" y="274" width="368" height="36" rx="6" stroke-width="1"/>
-  <text x="226" y="297" text-anchor="middle" class="bad-txt mono" font-size="12.5" font-weight="700">6.66 – 9.27 GiB Locked RAM · Slower Decode</text>
+  <rect class="bad-pill" x="42" y="308" width="368" height="40" rx="7" stroke-width="1"/>
+  <text x="226" y="333" text-anchor="middle" class="bad-txt mono" font-size="12.5" font-weight="700">6.66 – 9.27 GiB Locked RAM · 38.7 tok/s</text>
 
-  <!-- Right: Shura Tartib Horizontal Split -->
-  <rect class="subcard" x="452" y="74" width="404" height="252" rx="10" stroke-width="1"/>
-  <text x="470" y="100" class="ink sans" font-size="15.5" font-weight="700">Shura Tartib (--tartib + S2-PACK)</text>
-  <text x="470" y="120" class="muted sans" font-size="12.5">Horizontal cut: layers 0..39 keep [hot | cold] order</text>
+  <!-- RIGHT PANEL: Shura Tartib Horizontal Split -->
+  <rect class="subcard" x="452" y="74" width="404" height="292" rx="10" stroke-width="1"/>
+  <text x="470" y="101" class="ink sans" font-size="15.5" font-weight="700">Shura Tartib (--tartib + S2-PACK)</text>
+  <text x="470" y="121" class="muted sans" font-size="12.5">Horizontal cut across ALL 40 layers: [ Hot 0..K-1 | Cold K..255 ]</text>
 
-  <!-- Top hot half across all 40 layers -->
-  <rect class="hot" x="470" y="140" width="368" height="48" rx="6"/>
-  <text x="654" y="162" text-anchor="middle" class="on-dark sans" font-size="13.5" font-weight="700">Hot 0..K-1 across ALL 40 layers (VRAM only)</text>
-  <text x="654" y="179" text-anchor="middle" class="on-dark sans" font-size="11.5">RAM duplicate dropped via MADV/FADV_DONTNEED (0 B RAM)</text>
+  <rect class="hot-bg" x="470" y="138" width="224" height="154" rx="7" stroke-width="1.2"/>
+  <text x="582" y="159" text-anchor="middle" class="ink sans" font-size="13" font-weight="700">Hot 0..127 (VRAM only)</text>
+  <text x="582" y="176" text-anchor="middle" class="muted sans" font-size="11.5">89.9%–92.6% of all expert calls</text>
 
-  <!-- Bottom cold half across all 40 layers -->
-  <rect class="cold-mmap" x="470" y="196" width="368" height="36" rx="6" stroke-width="1.4"/>
-  <text x="654" y="218" text-anchor="middle" class="ink sans" font-size="11" font-weight="600">Cold K..255 (mmap FileCache · &lt;1 miss/layer · 0 B SSD writes)</text>
+  <!-- 5x3 Expert Matrix in Hot VRAM (almost all lit green!) -->
+  <g transform="translate(486 188)">
+    <rect class="tile-hot hot-anim" x="0" y="0" width="34" height="16" rx="3"/>
+    <rect class="tile-hot hot-anim" x="39" y="0" width="34" height="16" rx="3"/>
+    <rect class="tile-hot hot-anim" x="78" y="0" width="34" height="16" rx="3"/>
+    <rect class="tile-hot hot-anim" x="117" y="0" width="34" height="16" rx="3"/>
+    <rect class="tile-hot" x="156" y="0" width="34" height="16" rx="3"/>
 
-  <!-- Animated fast pulse across hot GPU strip -->
-  <circle class="flow-hot" cx="485" cy="245" r="4.5">
-    <animate attributeName="cx" values="485;820;485" dur="1.8s" repeatCount="indefinite"/>
-  </circle>
-  <text x="654" y="256" text-anchor="middle" class="muted sans" font-size="12">89.9%–92.6% hits stay in VRAM · PageCache reclaims cleanly</text>
+    <rect class="tile-hot" x="0" y="22" width="34" height="16" rx="3"/>
+    <rect class="tile-hot hot-anim" x="39" y="22" width="34" height="16" rx="3"/>
+    <rect class="tile-hot hot-anim" x="78" y="22" width="34" height="16" rx="3"/>
+    <rect class="tile-hot" x="117" y="22" width="34" height="16" rx="3"/>
+    <rect class="tile-hot hot-anim" x="156" y="22" width="34" height="16" rx="3"/>
 
-  <rect class="good-pill" x="470" y="274" width="368" height="36" rx="6" stroke-width="1"/>
-  <text x="654" y="297" text-anchor="middle" class="good-txt mono" font-size="11.5" font-weight="700">1.13 – 1.53 GiB RAM · 59.5–67.6 tok/s</text>
+    <rect class="tile-hot hot-anim" x="0" y="44" width="34" height="16" rx="3"/>
+    <rect class="tile-hot" x="39" y="44" width="34" height="16" rx="3"/>
+    <rect class="tile-hot hot-anim" x="78" y="44" width="34" height="16" rx="3"/>
+    <rect class="tile-hot hot-anim" x="117" y="44" width="34" height="16" rx="3"/>
+    <rect class="tile-idle" x="156" y="44" width="34" height="16" rx="3"/>
+  </g>
+  <text x="582" y="275" text-anchor="middle" class="good-txt sans" font-size="11.5" font-weight="600">RAM copy dropped (FADV_DONTNEED)</text>
+
+  <rect class="cold-bg" x="702" y="138" width="136" height="154" rx="7" stroke-width="1.3"/>
+  <text x="770" y="159" text-anchor="middle" class="ink sans" font-size="13" font-weight="700">Cold 128..255</text>
+  <text x="770" y="176" text-anchor="middle" class="muted sans" font-size="11.5">&lt;1 miss/layer avg</text>
+
+  <!-- 3x3 Expert Matrix in Cold Tail (mostly idle, 2 rare amber tiles) -->
+  <g transform="translate(715 188)">
+    <rect class="tile-idle" x="0" y="0" width="32" height="16" rx="3"/>
+    <rect class="tile-cold cold-anim" x="38" y="0" width="32" height="16" rx="3"/>
+    <rect class="tile-idle" x="76" y="0" width="32" height="16" rx="3"/>
+
+    <rect class="tile-idle" x="0" y="22" width="32" height="16" rx="3"/>
+    <rect class="tile-idle" x="38" y="22" width="32" height="16" rx="3"/>
+    <rect class="tile-idle" x="76" y="22" width="32" height="16" rx="3"/>
+
+    <rect class="tile-idle" x="0" y="44" width="32" height="16" rx="3"/>
+    <rect class="tile-idle" x="38" y="44" width="32" height="16" rx="3"/>
+    <rect class="tile-cold cold-anim" x="76" y="44" width="32" height="16" rx="3"/>
+  </g>
+  <text x="770" y="275" text-anchor="middle" class="muted sans" font-size="11.5">mmap · 0 B SSD writes</text>
+
+  <rect class="good-pill" x="470" y="308" width="368" height="40" rx="7" stroke-width="1"/>
+  <text x="654" y="333" text-anchor="middle" class="good-txt mono" font-size="12" font-weight="700">1.13 – 1.53 GiB RAM · 59.5–67.6 tok/s</text>
 </svg>

@@ -1,7 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 330" width="880" height="330" role="img" aria-labelledby="t d">
   <title id="t">How shura.cpp shares the card with the desktop</title>
-  <desc id="d">Two strips of the same 16 GB of VRAM. In the first the desktop is idle and the expert cache is large. In the second the desktop needs memory: the expert cache has shrunk and the memory went back to the desktop within a fraction of a second while the request keeps running.</desc>
+  <desc id="d">Top strip shows desktop idle with a large hot expert cache. Bottom strip animates the VRAM governor resizing the hot expert cache down and returning VRAM to desktop apps in 0.14 to 0.31 seconds while inference keeps running.</desc>
   <style>
+    .card { fill: #f6f8fa; stroke: #d0d7de; }
     .ink { fill: #1f2328; }
     .muted { fill: #59636e; }
     .model { fill: #0e9384; }
@@ -13,6 +14,7 @@
     .arrow { stroke: #0e9384; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
     .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; }
     @media (prefers-color-scheme: dark) {
+      .card { fill: #0d1117; stroke: #30363d; }
       .ink { fill: #e6edf3; }
       .muted { fill: #9198a1; }
       .model { fill: #0f9e8e; }
@@ -22,36 +24,64 @@
       .arrow { stroke: #2dd4bf; }
     }
   </style>
-  <text x="40" y="34" class="ink sans" font-size="17" font-weight="600">Desktop idle</text>
-  <text x="840" y="34" text-anchor="end" class="muted sans" font-size="14">the hot expert cache takes free VRAM</text>
-  <g transform="translate(40 48)">
-    <rect class="model" x="0" y="0" width="540" height="46" rx="6"/>
-    <rect class="cache" x="546" y="0" width="95" height="46" rx="6"/>
-    <rect class="free" x="647" y="1" width="76" height="44" rx="6"/>
-    <rect class="desk" x="729" y="0" width="71" height="46" rx="6"/>
-    <text x="270" y="29" text-anchor="middle" class="on-model sans" font-size="15" font-weight="600">model on GPU + KV + hot layers</text>
-    <text x="593.5" y="29" text-anchor="middle" class="on-light sans" font-size="13" font-weight="600">experts</text>
-    <text x="685" y="29" text-anchor="middle" class="muted sans" font-size="13">free</text>
-    <text x="764" y="29" text-anchor="middle" class="on-light sans" font-size="13" font-weight="600">desktop</text>
+
+  <rect class="card" x="1" y="1" width="878" height="328" rx="12" stroke-width="1"/>
+
+  <!-- Top Strip: Idle Baseline -->
+  <text x="40" y="38" class="ink sans" font-size="16.5" font-weight="700">Desktop idle</text>
+  <text x="840" y="38" text-anchor="end" class="muted sans" font-size="13.5">hot expert cache fills idle VRAM</text>
+  <g transform="translate(40 50)">
+    <rect class="model" x="0" y="0" width="490" height="46" rx="6"/>
+    <text x="245" y="28.5" text-anchor="middle" class="on-model sans" font-size="14.5" font-weight="600">model + KV + 40-layer base</text>
+    <rect class="cache" x="496" y="0" width="136" height="46" rx="6"/>
+    <text x="564" y="28.5" text-anchor="middle" class="on-light sans" font-size="13.5" font-weight="700">hot experts</text>
+    <rect class="free" x="638" y="1" width="76" height="44" rx="6"/>
+    <text x="676" y="28.5" text-anchor="middle" class="muted sans" font-size="13">free</text>
+    <rect class="desk" x="720" y="0" width="80" height="46" rx="6"/>
+    <text x="760" y="28.5" text-anchor="middle" class="on-light sans" font-size="13.5" font-weight="700">desktop</text>
   </g>
-  <g>
-    <animateTransform attributeName="transform" type="translate" values="0 -3; 0 3; 0 -3" dur="2.2s" repeatCount="indefinite"/>
-    <path class="arrow" d="M440 112 v44 M440 156 l-7 -8 M440 156 l7 -8"/>
+
+  <!-- Static Transition Callout -->
+  <path class="arrow" d="M350 114 v42 M350 156 l-6 -7 M350 156 l6 -7"/>
+  <text x="368" y="131" class="ink sans" font-size="14.5" font-weight="600">Browser, IDE, or game requests VRAM</text>
+  <text x="368" y="150" class="muted sans" font-size="13.5">1 GiB returns to the desktop in 0.14–0.31 s while tokens keep streaming</text>
+
+  <!-- Bottom Strip: Live Resizing VRAM Blocks -->
+  <text x="40" y="192" class="ink sans" font-size="16.5" font-weight="700">Live VRAM sharing</text>
+  <text x="840" y="192" text-anchor="end" class="muted sans" font-size="13.5">blocks resize dynamically on pressure</text>
+  <g transform="translate(40 204)">
+    <rect class="model" x="0" y="0" width="490" height="46" rx="6"/>
+    <text x="245" y="28.5" text-anchor="middle" class="on-model sans" font-size="14.5" font-weight="600">model + KV + 40-layer base</text>
+
+    <!-- Experts block shrinks smoothly 136 -> 56 -> 136 -->
+    <rect class="cache" x="496" y="0" width="56" height="46" rx="6">
+      <animate attributeName="width" values="136;56;56;136;136" keyTimes="0;0.35;0.65;0.9;1" dur="6s" repeatCount="indefinite" calcMode="spline" keySplines="0.4 0 0.2 1; 0 0 1 1; 0.4 0 0.2 1; 0 0 1 1"/>
+    </rect>
+    <text x="524" y="28.5" text-anchor="middle" class="on-light sans" font-size="13" font-weight="700">
+      <animate attributeName="x" values="564;524;524;564;564" keyTimes="0;0.35;0.65;0.9;1" dur="6s" repeatCount="indefinite" calcMode="spline" keySplines="0.4 0 0.2 1; 0 0 1 1; 0.4 0 0.2 1; 0 0 1 1"/>
+      hot
+    </text>
+
+    <!-- Free reserve buffer slides cleanly in lockstep -->
+    <rect class="free" x="558" y="1" width="76" height="44" rx="6">
+      <animate attributeName="x" values="638;558;558;638;638" keyTimes="0;0.35;0.65;0.9;1" dur="6s" repeatCount="indefinite" calcMode="spline" keySplines="0.4 0 0.2 1; 0 0 1 1; 0.4 0 0.2 1; 0 0 1 1"/>
+    </rect>
+    <text x="596" y="28.5" text-anchor="middle" class="muted sans" font-size="13">
+      <animate attributeName="x" values="676;596;596;676;676" keyTimes="0;0.35;0.65;0.9;1" dur="6s" repeatCount="indefinite" calcMode="spline" keySplines="0.4 0 0.2 1; 0 0 1 1; 0.4 0 0.2 1; 0 0 1 1"/>
+      free
+    </text>
+
+    <!-- Desktop block grows 80 -> 160 -> 80 -->
+    <rect class="desk" x="640" y="0" width="160" height="46" rx="6">
+      <animate attributeName="x" values="720;640;640;720;720" keyTimes="0;0.35;0.65;0.9;1" dur="6s" repeatCount="indefinite" calcMode="spline" keySplines="0.4 0 0.2 1; 0 0 1 1; 0.4 0 0.2 1; 0 0 1 1"/>
+      <animate attributeName="width" values="80;160;160;80;80" keyTimes="0;0.35;0.65;0.9;1" dur="6s" repeatCount="indefinite" calcMode="spline" keySplines="0.4 0 0.2 1; 0 0 1 1; 0.4 0 0.2 1; 0 0 1 1"/>
+    </rect>
+    <text x="720" y="28.5" text-anchor="middle" class="on-light sans" font-size="13.5" font-weight="700">
+      <animate attributeName="x" values="760;720;720;760;760" keyTimes="0;0.35;0.65;0.9;1" dur="6s" repeatCount="indefinite" calcMode="spline" keySplines="0.4 0 0.2 1; 0 0 1 1; 0.4 0 0.2 1; 0 0 1 1"/>
+      desktop
+    </text>
   </g>
-  <text x="456" y="131" class="ink sans" font-size="15" font-weight="600">a game, a browser tab or a video call asks for VRAM</text>
-  <text x="456" y="151" class="muted sans" font-size="14">1 GiB returns to the desktop in 0.14–0.31 s</text>
-  <text x="40" y="196" class="ink sans" font-size="17" font-weight="600">Desktop needs the card</text>
-  <text x="840" y="196" text-anchor="end" class="muted sans" font-size="14">the request keeps running</text>
-  <g transform="translate(40 210)">
-    <rect class="model" x="0" y="0" width="540" height="46" rx="6"/>
-    <rect class="cache" x="546" y="0" width="57" height="46" rx="6"/>
-    <rect class="free" x="609" y="1" width="76" height="44" rx="6"/>
-    <rect class="desk" x="691" y="0" width="109" height="46" rx="6"/>
-    <text x="270" y="29" text-anchor="middle" class="on-model sans" font-size="15" font-weight="600">model on GPU + KV + hot layers</text>
-    <text x="574.5" y="29" text-anchor="middle" class="on-light sans" font-size="12" font-weight="600">hot</text>
-    <text x="647" y="29" text-anchor="middle" class="muted sans" font-size="13">free</text>
-    <text x="745" y="29" text-anchor="middle" class="on-light sans" font-size="13" font-weight="600">desktop</text>
-  </g>
-  <text x="40" y="286" class="muted sans" font-size="14">Evicted cold experts stay read-only mmap-backed (FADV_DONTNEED). First token after shrink arrives ~55 ms later.</text>
-  <text x="40" y="308" class="muted sans" font-size="14">At least 1.5 GiB stays free when --vram-governor is active; when pressure drops, the expert cache grows back.</text>
+
+  <text x="40" y="282" class="muted sans" font-size="13.5">Evicted cold experts fall back cleanly to read-only mmap PageCache (0 B locked RAM, 0 B SSD writes).</text>
+  <text x="40" y="304" class="muted sans" font-size="13.5">First token after shrink arrives ~55 ms later; when desktop pressure drops, the expert cache grows back automatically.</text>
 </svg>
