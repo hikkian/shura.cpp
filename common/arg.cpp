@@ -2921,6 +2921,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             set_env_default("SHURA_QSA_COMPACT",      "1");
             set_env_default("SHURA_FA_FORCE_TILE",    "3");
             set_env_default("GGML_CPU_TILED_MM",      "0");
+            // TARTIB-GATE layer A (RCA-FABLE.md 6.1): ROCm pins (userptr-registers) pageable sources of large H2D copies; for the
+            // file-backed cold experts this registers page-cache pages, and when the kernel takes one back KFD stops all queues of
+            // the process until the whole range is faulted in again (ROCm/rocm-systems#12528): random multi-minute hangs.
+            // A threshold above any copy makes ROCm stage every pageable copy through its own pinned buffer instead.
+            // ROCm reads these once, at the first HIP call: put -ot / -dev after --tartib (they load the backends while parsing).
+            set_env_default("GPU_PINNED_MIN_XFER_SIZE", "1048576");
+            set_env_default("GPU_PINNED_XFER_SIZE",     "0");
 
             params.fit_params = false;
             if (params.n_gpu_layers < 0) {
