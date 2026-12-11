@@ -2110,10 +2110,108 @@ static bool ggml_backend_buft_is_cuda_host(ggml_backend_buffer_type_t buft) {
     return buft->iface.get_name == ggml_backend_cuda_host_buffer_type_name;
 }
 
+static void ggml_cuda_mlock_own_forget(void * ptr);   // TARTIB-MLOCKBUF, below
+
 static void ggml_backend_cuda_host_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     g_host_pinned_bytes -= ggml_backend_buffer_get_size(buffer);
+    ggml_cuda_mlock_own_forget(buffer->context);
     CUDA_CHECK(cudaFreeHost(buffer->context));
 }
+
+// SHURA TARTIB-MLOCKBUF: ROCm's "pinned" host memory on dGPU Linux is plain shared anonymous memory (rw-s /dev/zero) under a
+// userptr registration. When kcompactd migrates one of its pages, KFD evicts every queue of the process for tens to hundreds of
+// ms (RCA-FABLE.md 6.4). mlock() makes the pages unevictable; with vm.compact_unevictable_allowed=0 compaction leaves them alone.
+// SHURA_MLOCK_XFER=1: mlock our own cudaMallocHost buffers (host buffers, copy ring) at allocation.
+// SHURA_MLOCK_XFER=2 (--tartib sets it): also lock the other rw-s /dev/zero mappings of the process (ROCm's internal staging
+// buffers, ~55 x 4 MiB; locking only ours left them to compaction and the evictions stayed).
+// The maps scan always logs how many such mappings exist and how many are ours. Hard budget SHURA_MLOCK_XFER_MAX_MIB (default
+// 1024: the 6 GiB memlock limit is shared with KV-PLAN); on EAGAIN/ENOMEM/EPERM one clear warning and the buffer stays unlocked.
+#if defined(__linux__)
+#include <sys/mman.h>
+static int ggml_cuda_mlock_xfer_mode() {
+    static const int m = [] { const char * e = getenv("SHURA_MLOCK_XFER"); return e ? atoi(e) : 0; }();
+    return m;
+}
+static std::mutex g_mlock_mtx;
+static std::vector<std::pair<uintptr_t, uintptr_t>> g_mlock_own;   // our allocations [lo, hi)
+static std::vector<std::pair<uintptr_t, uintptr_t>> g_mlock_seen;  // foreign mappings already handled
+static size_t g_mlock_bytes = 0;
+static bool   g_mlock_warned = false;
+
+static bool ggml_cuda_mlock_try(uintptr_t lo, size_t sz, const char * why) {   // g_mlock_mtx held
+    static const size_t max_bytes = [] { const char * e = getenv("SHURA_MLOCK_XFER_MAX_MIB"); return (size_t) (e ? atoll(e) : 1024) << 20; }();
+    if (g_mlock_bytes + sz > max_bytes) {
+        GGML_LOG_WARN("%s (%s): %.1f MiB not locked: over the budget of %zu MiB (locked %.1f MiB)\n", __func__, why,
+                      sz / 1048576.0, max_bytes >> 20, g_mlock_bytes / 1048576.0);
+        return false;
+    }
+    if (mlock((void *) lo, sz) != 0) {
+        if (!g_mlock_warned) {
+            g_mlock_warned = true;
+            GGML_LOG_WARN("%s (%s): mlock of %.1f MiB failed: %s (memlock limit, ulimit -l); continuing with unlocked buffers\n",
+                          __func__, why, sz / 1048576.0, strerror(errno));
+        }
+        return false;
+    }
+    g_mlock_bytes += sz;
+    return true;
+}
+
+static void ggml_cuda_mlock_own(void * ptr, size_t size, const char * why) {
+    if (ggml_cuda_mlock_xfer_mode() < 1 || ptr == nullptr || size == 0) return;
+    std::lock_guard<std::mutex> lk(g_mlock_mtx);
+    const uintptr_t pg = 4096, lo = (uintptr_t) ptr & ~(pg - 1), hi = ((uintptr_t) ptr + size + pg - 1) & ~(pg - 1);
+    if (ggml_cuda_mlock_try(lo, hi - lo, why)) {
+        g_mlock_own.emplace_back(lo, hi);
+        GGML_LOG_WARN("%s (%s): locked %.1f MiB (total %.1f MiB)\n", __func__, why, (hi - lo) / 1048576.0, g_mlock_bytes / 1048576.0);
+    }
+}
+
+static void ggml_cuda_mlock_own_forget(void * ptr) {
+    if (ggml_cuda_mlock_xfer_mode() < 1 || ptr == nullptr) return;
+    std::lock_guard<std::mutex> lk(g_mlock_mtx);
+    const uintptr_t lo = (uintptr_t) ptr & ~(uintptr_t) 4095;
+    for (size_t i = 0; i < g_mlock_own.size(); ++i) {
+        if (g_mlock_own[i].first == lo) {   // the pages go away with the free; only the budget is returned
+            g_mlock_bytes -= g_mlock_own[i].second - g_mlock_own[i].first;
+            g_mlock_own.erase(g_mlock_own.begin() + i);
+            return;
+        }
+    }
+}
+
+static void ggml_cuda_mlock_xfer_scan(const char * why) {
+    const int mode = ggml_cuda_mlock_xfer_mode();
+    if (mode < 1) return;
+    std::lock_guard<std::mutex> lk(g_mlock_mtx);
+    FILE * f = fopen("/proc/self/maps", "r");
+    if (!f) return;
+    char line[512];
+    int n_all = 0, n_own = 0, n_new = 0; size_t b_all = 0, b_own = 0, b_new = 0;
+    while (fgets(line, sizeof(line), f)) {
+        unsigned long lo = 0, hi = 0; char perms[8] = {0};
+        if (sscanf(line, "%lx-%lx %7s", &lo, &hi, perms) != 3) continue;
+        if (perms[0] != 'r' || perms[1] != 'w' || perms[3] != 's' || !strstr(line, "/dev/zero (deleted)")) continue;
+        ++n_all; b_all += hi - lo;
+        bool own = false;
+        for (auto & r : g_mlock_own) if (r.first < hi && lo < r.second) { own = true; break; }
+        if (own) { ++n_own; b_own += hi - lo; continue; }
+        if (mode < 2) continue;
+        bool seen = false;
+        for (auto & r : g_mlock_seen) if (r.first == lo && r.second == hi) { seen = true; break; }
+        if (seen) continue;
+        g_mlock_seen.emplace_back(lo, hi);
+        if (ggml_cuda_mlock_try(lo, hi - lo, why)) { ++n_new; b_new += hi - lo; }
+    }
+    fclose(f);
+    GGML_LOG_WARN("%s (%s): rw-s /dev/zero mappings %d (%.1f MiB), ours %d (%.1f MiB), newly locked foreign %d (%.1f MiB); locked total %.1f MiB\n",
+                  __func__, why, n_all, b_all / 1048576.0, n_own, b_own / 1048576.0, n_new, b_new / 1048576.0, g_mlock_bytes / 1048576.0);
+}
+#else
+static void ggml_cuda_mlock_own(void *, size_t, const char *) {}
+static void ggml_cuda_mlock_own_forget(void *) {}
+static void ggml_cuda_mlock_xfer_scan(const char *) {}
+#endif
 
 static void * ggml_cuda_host_malloc(size_t size) {
     if (ggml_cuda_pinned_memory_disabled()) {
@@ -2129,6 +2227,7 @@ static void * ggml_cuda_host_malloc(size_t size) {
                            size / 1024.0 / 1024.0, cudaGetErrorString(err));
         return nullptr;
     }
+    ggml_cuda_mlock_own(ptr, size, "host buffer");
 
     return ptr;
 }
@@ -3436,6 +3535,7 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
                 if (cudaMallocHost((void **)&base, (size_t) N_SLOTS * SLOT_BYTES) != cudaSuccess) {
                     (void)cudaStreamDestroy(copy_stream); copy_stream = nullptr; return false;
                 }
+                ggml_cuda_mlock_own(base, (size_t) N_SLOTS * SLOT_BYTES, "ring");
                 CUDA_CHECK(cudaEventCreateWithFlags(&ev_pre,  cudaEventDisableTiming));
                 CUDA_CHECK(cudaEventCreateWithFlags(&ev_done, cudaEventDisableTiming));
                 for (int i = 0; i < N_SLOTS; ++i) {
@@ -3465,7 +3565,7 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
                     for (int i = 0; i < N_SLOTS; ++i) if (slot_ev[i]) (void)cudaEventDestroy(slot_ev[i]);
                     for (int i = 0; i < N_HIST; ++i) if (hist_ev[i]) (void)cudaEventDestroy(hist_ev[i]);
                     if (copy_stream) (void)cudaStreamDestroy(copy_stream);
-                    if (base) (void)cudaFreeHost(base);
+                    if (base) { ggml_cuda_mlock_own_forget(base); (void)cudaFreeHost(base); }
                 }
             }
         };
@@ -4128,6 +4228,12 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
     ggml_cuda_set_device(cuda_ctx->device);
+
+    {   // TARTIB-MLOCKBUF: ROCm creates its staging buffers lazily, at the first copies: rescan at computes 1, 2, 4, ... 4096
+        static std::atomic<uint32_t> n_compute{0};
+        const uint32_t k = ++n_compute;
+        if (k <= 4096 && (k & (k - 1)) == 0) ggml_cuda_mlock_xfer_scan("compute");
+    }
 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;

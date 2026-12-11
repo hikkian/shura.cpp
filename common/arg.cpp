@@ -2928,6 +2928,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             // ROCm reads these once, at the first HIP call: put -ot / -dev after --tartib (they load the backends while parsing).
             set_env_default("GPU_PINNED_MIN_XFER_SIZE", "1048576");
             set_env_default("GPU_PINNED_XFER_SIZE",     "0");
+                // TARTIB-MLOCKBUF: mlock ROCm's pinned (rw-s /dev/zero) mappings so compaction cannot migrate them (ggml-cuda.cu).
+                // Mode 2: our buffers alone (mode 1) left ~55 small ROCm staging mappings unlocked, and compaction kept evicting.
+                set_env_default("SHURA_MLOCK_XFER",         "2");
 
             params.fit_params = false;
             if (params.n_gpu_layers < 0) {
